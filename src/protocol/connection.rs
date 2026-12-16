@@ -8,7 +8,8 @@ use tokio::{
 };
 
 use super::{
-    connection_manager::{Bitfield, ManagerMessage},
+    bitfield::Bitfield,
+    connection_manager::ManagerMessage,
     constants::{
         CONNECT_TIMEOUT, HANDSHAKE_MESSAGE, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL,
         MAX_OUTBOUND_REQUESTS, REQUEST_BLOCK_SIZE,

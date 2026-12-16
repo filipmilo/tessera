@@ -19,7 +19,7 @@
   - `from_hex` rejects odd length, non-hex chars, and a byte length ≠ `piece_count.div_ceil(8)`
   - `pub fn hex(bytes: &[u8]) -> String` in `utils.rs` (lowercase, no `%`)
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -42,10 +42,10 @@ fn hex_of_the_wrong_length_is_rejected() {
 fn info_hash_hex_is_plain_lowercase() { assert_eq!(hex(&[0xAB, 0x01]), "ab01"); }
 ```
 
-- [ ] **Step 2: Run `cargo test bitfield::tests` — expect FAIL.**
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run `cargo test` — expect PASS.**
-- [ ] **Step 5: Commit** `refactor: move Bitfield to its own module and add hex encoding`
+- [x] **Step 2: Run `cargo test bitfield::tests` — expect FAIL.**
+- [x] **Step 3: Implement.**
+- [x] **Step 4: Run `cargo test` — expect PASS.**
+- [x] **Step 5: Commit** `refactor: move Bitfield to its own module and add hex encoding`
 
 ### Task 3.2: State file
 
@@ -63,7 +63,7 @@ fn info_hash_hex_is_plain_lowercase() { assert_eq!(hex(&[0xAB, 0x01]), "ab01"); 
   - `pub fn load(path: &Path) -> Result<Option<TorrentState>, String>` (`Ok(None)` when absent, `Err` when unreadable or invalid)
   - `pub fn now_rfc3339() -> String` (`humantime::format_rfc3339_seconds(SystemTime::now())`)
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -112,10 +112,10 @@ fn garbage_json_is_an_error_not_a_panic() {
 
 `sample()` builds a `TorrentState` with `version: STATE_VERSION`, `piece_count: 12`, `have: "8000"` (hex for 12 pieces is 4 chars), `status: Status::Downloading`.
 
-- [ ] **Step 2: Run `cargo test state::tests` — expect FAIL.**
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run `cargo test state::tests` — expect PASS.**
-- [ ] **Step 5: Commit** `feat: per-torrent JSON state file with atomic writes`
+- [x] **Step 2: Run `cargo test state::tests` — expect FAIL.**
+- [x] **Step 3: Implement.**
+- [x] **Step 4: Run `cargo test state::tests` — expect PASS.**
+- [x] **Step 5: Commit** `feat: per-torrent JSON state file with atomic writes`
 
 ### Task 3.3: Resume decision and recheck
 
@@ -132,7 +132,7 @@ fn garbage_json_is_an_error_not_a_panic() {
 
 Rules, in order: `force_recheck` → `Recheck`; `Ok(None)` → `Fresh`; `Err(_)` → `Recheck` (log a warning); `version`/`info_hash`/`destination`/`piece_count` mismatch → `Recheck`; `!files_match` → `Recheck`; `have` fails `from_hex` → `Recheck`; else `Trust(indices)`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -175,10 +175,10 @@ fn recheck_keeps_only_pieces_whose_hash_matches() {
 }
 ```
 
-- [ ] **Step 2: Run `cargo test resume::tests` — expect FAIL.**
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run `cargo test resume::tests` — expect PASS.**
-- [ ] **Step 5: Commit** `feat: decide between fresh, trusted and rechecked resume`
+- [x] **Step 2: Run `cargo test resume::tests` — expect FAIL.**
+- [x] **Step 3: Implement.**
+- [x] **Step 4: Run `cargo test resume::tests` — expect PASS.**
+- [x] **Step 5: Commit** `feat: decide between fresh, trusted and rechecked resume`
 
 ### Task 3.4: Single-instance lock
 
@@ -188,7 +188,7 @@ fn recheck_keeps_only_pieces_whose_hash_matches() {
 **Interfaces:**
 - Produces: `pub fn acquire_lock(path: &Path) -> Result<std::fs::File, String>` — opens/creates the file, `try_lock()`; on `TryLockError::WouldBlock` returns `Err("already running")`. The returned `File` must be held for the life of the download.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```rust
 #[test]
@@ -208,10 +208,10 @@ fn the_lock_is_released_when_dropped() {
 }
 ```
 
-- [ ] **Step 2: Run — expect FAIL.**
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run — expect PASS.**
-- [ ] **Step 5: Commit** `feat: refuse to run the same torrent twice`
+- [x] **Step 2: Run — expect FAIL.**
+- [x] **Step 3: Implement.**
+- [x] **Step 4: Run — expect PASS.**
+- [x] **Step 5: Commit** `feat: refuse to run the same torrent twice`
 
 ### Task 3.5: Resume wired through the download
 
@@ -231,7 +231,7 @@ fn the_lock_is_released_when_dropped() {
 
 The manager's loop becomes a `tokio::select!` over `rx.recv()` and `shutdown.changed()`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -265,10 +265,10 @@ fn selection_seeded_with_downloads_counts_them() {
 
 (Derive `PartialEq, Debug` on `PieceSelection` if not already.)
 
-- [ ] **Step 2: Run `cargo test` — expect FAIL.**
-- [ ] **Step 3: Implement the wiring.** `missing_pieces`/selection already skip pieces set in `self.bitfield`, so seeding it is enough for selection. Record on every verified piece, on completion (`Completed`), and on shutdown (`Stopped`).
-- [ ] **Step 4: Run `cargo test` — expect PASS. Manual: start the Debian torrent, `Esc` at ~30 %, inspect `<state-dir>/<hash>.json` (`status: stopped`), rerun the same command, progress resumes at ~30 %. Repeat but `kill -9` mid-download: resume loses at most 5 s. Truncate the ISO with `truncate -s 100M`, rerun: a recheck runs. When complete, `sha256sum` matches the official checksum.**
-- [ ] **Step 5: Commit** `feat: resume downloads from the state file`
+- [x] **Step 2: Run `cargo test` — expect FAIL.**
+- [x] **Step 3: Implement the wiring.** `missing_pieces`/selection already skip pieces set in `self.bitfield`, so seeding it is enough for selection. Record on every verified piece, on completion (`Completed`), and on shutdown (`Stopped`).
+- [x] **Step 4: Run `cargo test` — expect PASS. Manual: start the Debian torrent, `Esc` at ~30 %, inspect `<state-dir>/<hash>.json` (`status: stopped`), rerun the same command, progress resumes at ~30 %. Repeat but `kill -9` mid-download: resume loses at most 5 s. Truncate the ISO with `truncate -s 100M`, rerun: a recheck runs. When complete, `sha256sum` matches the official checksum.**
+- [x] **Step 5: Commit** `feat: resume downloads from the state file`
 
 ## Verification
 
@@ -294,12 +294,12 @@ Run after the last task, from a clean build. Every check must pass before shippi
 
 ## Definition of Done
 
-- [ ] Tasks 3.1–3.5 are complete, each its own commit.
-- [ ] Every Verification check passed; output in the PR body.
-- [ ] The state file matches the spec's version-1 shape exactly (paste one into the PR body).
-- [ ] Review Focus #3 and #4 are covered by `a_second_lock_on_the_same_torrent_is_refused` and
+- [x] Tasks 3.1–3.5 are complete, each its own commit.
+- [x] Every Verification check passed; output in the PR body.
+- [x] The state file matches the spec's version-1 shape exactly (paste one into the PR body).
+- [x] Review Focus #3 and #4 are covered by `a_second_lock_on_the_same_torrent_is_refused` and
       `a_corrupt_state_file_forces_a_recheck` / `a_foreign_version_or_piece_count_forces_a_recheck`.
-- [ ] A `kill -9` loses at most 5 seconds of progress (step 5 evidence).
+- [x] A `kill -9` loses at most 5 seconds of progress (step 5 evidence).
 
 ## Ship
 

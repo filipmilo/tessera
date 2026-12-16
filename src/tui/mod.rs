@@ -53,6 +53,7 @@ pub struct PeerRow {
 #[derive(Debug)]
 pub enum ProgressEvent {
     Started {
+        already_have: usize,
         total_pieces: usize,
         piece_length: u64,
         output_path: String,

@@ -1,21 +1,19 @@
 use std::collections::HashSet;
 
-use crate::protocol::{
-    connection_manager::Bitfield, constants::RAREST_FIRST_DOWNLOAD_COUNT_THRESHOLD,
-};
+use crate::protocol::{bitfield::Bitfield, constants::RAREST_FIRST_DOWNLOAD_COUNT_THRESHOLD};
 use rand::seq::IndexedRandom;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct PieceSelection {
     piece_availability: Vec<u32>,
     pub downloaded_count: u32,
 }
 
 impl PieceSelection {
-    pub fn from(piece_number: usize) -> Self {
+    pub fn with_downloaded(piece_number: usize, downloaded: usize) -> Self {
         Self {
             piece_availability: vec![0; piece_number],
-            downloaded_count: 0,
+            downloaded_count: downloaded as u32,
         }
     }
 
@@ -82,6 +80,13 @@ impl PieceSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_seeded_with_downloads_counts_them() {
+        let mut selection = PieceSelection::with_downloaded(10, 0);
+        (0..4).for_each(|_| selection.increment_download_count());
+        assert_eq!(PieceSelection::with_downloaded(10, 4), selection);
+    }
 
     fn offered(pieces: &[u32]) -> HashSet<u32> {
         pieces.iter().copied().collect()

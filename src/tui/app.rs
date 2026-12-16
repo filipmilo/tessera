@@ -55,8 +55,10 @@ impl App {
                     total_pieces,
                     piece_length,
                     output_path,
+                    already_have,
                 } => {
                     self.total_pieces = total_pieces;
+                    self.downloaded = already_have;
                     self.piece_length = piece_length;
                     self.output_path = output_path;
                 }
@@ -289,6 +291,19 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn started_with_prior_pieces_shows_them_as_downloaded() {
+        let (mut app, _, start) = app_with_events(vec![ProgressEvent::Started {
+            total_pieces: 10,
+            piece_length: 4,
+            output_path: "x".into(),
+            already_have: 4,
+        }]);
+        app.apply_pending_events(start);
+        assert_eq!(app.summary(start).downloaded_pieces, 4);
+        assert_eq!(app.summary(start).bytes, 0);
+    }
+
     const PIECE_LENGTH: u64 = 262_144;
 
     fn app_with_events(events: Vec<ProgressEvent>) -> (App, Sender<ProgressEvent>, Instant) {
@@ -305,6 +320,7 @@ mod tests {
     fn started() -> ProgressEvent {
         ProgressEvent::Started {
             total_pieces: 100,
+            already_have: 0,
             piece_length: PIECE_LENGTH,
             output_path: "debian.iso".to_string(),
         }

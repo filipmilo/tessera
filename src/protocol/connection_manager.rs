@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::{protocol::piece_selection::PieceSelection, tui::ProgressEvent};
 
+use super::bitfield::Bitfield;
 use super::{
     connection::{Connection, ConnectionHandle, ConnectionMessage},
     constants::{
@@ -12,65 +13,11 @@ use super::{
     },
     peer_roster::{Lifecycle, Roster},
     piece_layout::PieceLayout,
+    state::{StateRecorder, Status},
     storage::Storage,
     tracker::{Peer, TrackerRequest, TrackerResponse},
     utils::sha1,
 };
-
-#[derive(Debug)]
-pub struct Bitfield {
-    value: Vec<u8>,
-    piece_count: usize,
-}
-
-impl Bitfield {
-    pub fn new(piece_count: usize) -> Self {
-        Self {
-            value: vec![0; piece_count.div_ceil(8)],
-            piece_count,
-        }
-    }
-
-    // A peer's bitfield is padded to a byte boundary and arrives from the
-    // network, so it is read through `piece_count` rather than trusted for its
-    // length: spare bits cannot invent pieces and a short one cannot panic.
-    pub fn from(pieces: Vec<u8>, piece_count: usize) -> Self {
-        Self {
-            value: pieces,
-            piece_count,
-        }
-    }
-
-    pub fn check_piece(&self, piece_index: u32) -> bool {
-        let byte_index = (piece_index / 8) as usize;
-        let mask = 1 << (7 - piece_index % 8);
-
-        self.value
-            .get(byte_index)
-            .is_some_and(|byte| byte & mask != 0)
-    }
-
-    pub fn set_downloaded(&mut self, piece_index: usize) {
-        let byte_index = piece_index / 8;
-        let mask = 1 << (7 - piece_index % 8);
-
-        self.value[byte_index] |= mask;
-    }
-
-    fn indexes(&self) -> impl Iterator<Item = u32> {
-        0..self.piece_count as u32
-    }
-
-    pub fn get_available_pieces(&self) -> Vec<u32> {
-        self.indexes()
-            .filter(|index| self.check_piece(*index))
-            .collect()
-    }
-
-    pub fn is_completed(&self) -> bool {
-        self.indexes().all(|index| self.check_piece(index))
-    }
-}
 
 #[derive(Debug, Clone)]
 pub(super) struct Dialer {
@@ -131,10 +78,19 @@ pub enum ManagerMessage {
     ChokeState(String, bool),
 }
 
+pub(super) struct Swarm<'a> {
+    pub dialer: Dialer,
+    pub peers: &'a [Peer],
+    pub tracker_interval: u64,
+    pub tracker_request: TrackerRequest,
+}
+
 #[derive(Debug)]
 pub struct ConnectionManager {
     piece_hashes: Vec<String>,
     bitfield: Bitfield,
+    state: StateRecorder,
+    shutdown: watch::Receiver<bool>,
 
     connections: HashMap<String, ConnectionHandle>,
     roster: Roster,
@@ -156,14 +112,20 @@ pub struct ConnectionManager {
 
 impl ConnectionManager {
     pub(super) fn new(
-        dialer: Dialer,
-        peers: &[Peer],
+        swarm: Swarm<'_>,
         piece_hashes: Vec<String>,
-        tracker_interval: u64,
-        tracker_request: TrackerRequest,
         storage: Storage,
-        progress_tx: std::sync::mpsc::Sender<crate::tui::ProgressEvent>,
+        progress_tx: std::sync::mpsc::Sender<ProgressEvent>,
+        have: Bitfield,
+        state: StateRecorder,
+        shutdown: watch::Receiver<bool>,
     ) -> Self {
+        let Swarm {
+            dialer,
+            peers,
+            tracker_interval,
+            tracker_request,
+        } = swarm;
         let (tx, rx) = mpsc::channel::<ManagerMessage>(100);
         let (announce_tx, announce_rx) = mpsc::channel::<()>(1);
 
@@ -178,7 +140,7 @@ impl ConnectionManager {
             tx.clone(),
         ));
 
-        let piece_num = piece_hashes.len();
+        let piece_availability = PieceSelection::with_downloaded(piece_hashes.len(), have.count());
 
         ConnectionManager {
             rx,
@@ -188,10 +150,12 @@ impl ConnectionManager {
             piece_hashes,
             storage,
             progress_tx,
-            bitfield: Bitfield::new(piece_num),
+            bitfield: have,
+            state,
+            shutdown,
             roster: Roster::from(peers),
             connections: HashMap::new(),
-            piece_availability: PieceSelection::from(piece_num),
+            piece_availability,
             requested_pieces: HashSet::new(),
             piece_owners: HashMap::new(),
             end_game: false,
@@ -266,13 +230,24 @@ impl ConnectionManager {
     pub async fn download(&mut self) {
         self.publish_peers();
 
-        while let Some(msg) = self.rx.recv().await {
-            if self.handle_message(msg) {
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                _ = async { let _ = self.shutdown.wait_for(|&stop| stop).await; } => break,
+                _ = tokio::time::sleep_until(self.state.next_write().into()) => {
+                    self.state.record(&self.bitfield, Status::Downloading, Instant::now());
+                }
+                message = self.rx.recv() => {
+                    let Some(message) = message else { break };
+                    if self.handle_message(message) {
+                        return;
+                    }
+                    self.request_peers_if_short();
+                }
             }
-
-            self.request_peers_if_short();
         }
+        self.state
+            .record(&self.bitfield, Status::Stopped, Instant::now());
     }
 
     fn handle_message(&mut self, message: ManagerMessage) -> bool {
@@ -410,6 +385,8 @@ impl ConnectionManager {
                 }
 
                 if let Err(error) = self.storage.write_piece(index, &piece) {
+                    self.state
+                        .record(&self.bitfield, Status::Failed, Instant::now());
                     let _ = self.progress_tx.send(ProgressEvent::Failed {
                         reason: format!("cannot write piece {index}: {error}"),
                     });
@@ -423,10 +400,14 @@ impl ConnectionManager {
                 let _ = self.progress_tx.send(ProgressEvent::PieceDownloaded);
 
                 if self.bitfield.is_completed() {
+                    self.state
+                        .record(&self.bitfield, Status::Completed, Instant::now());
                     let _ = self.progress_tx.send(ProgressEvent::Completed);
                     return true;
                 }
 
+                self.state
+                    .record(&self.bitfield, Status::Downloading, Instant::now());
                 self.fill_request_slots();
                 self.publish_peers();
 
@@ -606,85 +587,5 @@ impl ConnectionManager {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn completed(piece_count: usize) -> Bitfield {
-        let mut bitfield = Bitfield::new(piece_count);
-
-        (0..piece_count).for_each(|index| bitfield.set_downloaded(index));
-
-        bitfield
-    }
-
-    #[test]
-    fn a_fresh_bitfield_holds_no_pieces() {
-        let bitfield = Bitfield::new(21754);
-
-        assert!(!bitfield.is_completed());
-        assert!(bitfield.get_available_pieces().is_empty());
-    }
-
-    #[test]
-    fn a_downloaded_piece_reads_back() {
-        let mut bitfield = Bitfield::new(20);
-
-        bitfield.set_downloaded(0);
-        bitfield.set_downloaded(7);
-        bitfield.set_downloaded(19);
-
-        assert_eq!(bitfield.get_available_pieces(), vec![0, 7, 19]);
-    }
-
-    // The Debian torrent has 3136 pieces and passed on the old byte-wise check
-    // by luck; the Ubuntu torrent has 21754, leaving six spare bits that could
-    // never be set, so the download could never report itself finished.
-    #[test]
-    fn a_piece_count_that_is_not_a_multiple_of_eight_can_still_complete() {
-        assert_ne!(21754 % 8, 0);
-
-        assert!(completed(21754).is_completed());
-    }
-
-    #[test]
-    fn a_piece_count_that_fills_its_last_byte_can_still_complete() {
-        assert_eq!(3136 % 8, 0);
-
-        assert!(completed(3136).is_completed());
-    }
-
-    #[test]
-    fn one_missing_piece_keeps_a_download_incomplete() {
-        let mut bitfield = completed(21754);
-
-        bitfield.value[0] &= 0b0111_1111;
-
-        assert!(!bitfield.is_completed());
-        assert!(!bitfield.check_piece(0));
-    }
-
-    #[test]
-    fn spare_bits_in_a_peers_bitfield_do_not_invent_pieces() {
-        let bitfield = Bitfield::from(vec![0xFF, 0xFF], 10);
-
-        assert_eq!(
-            bitfield.get_available_pieces(),
-            (0..10).collect::<Vec<u32>>()
-        );
-    }
-
-    #[test]
-    fn a_peer_bitfield_shorter_than_the_torrent_reports_what_it_has() {
-        let bitfield = Bitfield::from(vec![0xFF], 21754);
-
-        assert_eq!(
-            bitfield.get_available_pieces(),
-            (0..8).collect::<Vec<u32>>()
-        );
-        assert!(!bitfield.check_piece(21753));
     }
 }

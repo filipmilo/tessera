@@ -1,18 +1,27 @@
 use std::fmt::Display;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::time::Instant;
 
 use super::{
     bencode::Bencode,
-    connection_manager::{ConnectionManager, Dialer},
+    bitfield::Bitfield,
+    connection_manager::{ConnectionManager, Dialer, Swarm},
     piece_layout::PieceLayout,
+    resume::{Expected, ResumePlan, plan_resume, recheck},
+    state::{
+        STATE_VERSION, STATE_WRITE_INTERVAL, StatePaths, StateRecorder, Status, TorrentState,
+        acquire_lock, load,
+    },
     storage::Storage,
     torrent_file::{Info, TorrentFile},
     tracker::{TrackerRequest, TrackerResponse},
-    utils::sha1,
+    utils::{hex, sha1},
 };
-use crate::tui::ProgressEvent;
+use crate::{cli::DownloadArgs, tui::ProgressEvent};
 use nanoid::nanoid;
+use tokio::sync::watch;
 
 const HASH_LENGTH: usize = 20;
 
@@ -24,28 +33,94 @@ pub struct PreparedDownload {
     total_length: u64,
     output_path: PathBuf,
     storage: Storage,
+    pieces: Vec<String>,
+    have: Bitfield,
+    recorder: StateRecorder,
+    lock: File,
 }
 
 impl DownloadTask {
-    pub fn prepare(torrent_path: &Path, dest: &Path) -> Result<PreparedDownload, String> {
+    pub fn prepare(args: &DownloadArgs, state_dir: &Path) -> Result<PreparedDownload, String> {
+        let torrent_path = &args.torrent;
+        let dest = &args.dest;
         let naming_torrent = |reason: &dyn Display| format!("{}: {reason}", torrent_path.display());
 
-        let bytes = std::fs::read(torrent_path).map_err(|error| naming_torrent(&error))?;
-        let torrent = Self::parse_file(bytes).map_err(|error| naming_torrent(&error))?;
+        let bytes = fs::read(torrent_path).map_err(|error| naming_torrent(&error))?;
+        let torrent = Self::parse_file(bytes.clone()).map_err(|error| naming_torrent(&error))?;
         let total_length = Self::validated_length(&torrent.info).map_err(|e| naming_torrent(&e))?;
+        let info_hash = hex(&sha1(&torrent.info_raw).0);
+        let paths = StatePaths::new(state_dir, &info_hash);
+        let lock = acquire_lock(&paths.lock)?;
 
         Self::ensure_directory(dest)?;
-
+        let destination = fs::canonicalize(dest)
+            .map_err(|error| format!("cannot resolve destination {}: {error}", dest.display()))?;
         let output_path = Storage::root(dest, &torrent.info);
-        let storage = Storage::create(dest, &torrent.info)
+        let pieces = Self::piece_hashes(&torrent.info);
+        let piece_count = pieces.len();
+        let resume = plan_resume(
+            load(&paths.json),
+            &Expected {
+                info_hash: &info_hash,
+                destination: &destination,
+                piece_count,
+            },
+            Storage::files_match(dest, &torrent.info),
+            args.recheck,
+        );
+        let mut storage = Storage::create(dest, &torrent.info)
             .map_err(|error| format!("{}: {error}", output_path.display()))?;
 
+        let have = match resume {
+            ResumePlan::Fresh => Bitfield::new(piece_count),
+            ResumePlan::Trust(indices) => {
+                let mut have = Bitfield::new(piece_count);
+                indices
+                    .into_iter()
+                    .for_each(|index| have.set_downloaded(index as usize));
+                have
+            }
+            ResumePlan::Recheck => {
+                tracing::info!(piece_count, "Rechecking pieces on disk");
+                recheck(&mut storage, &pieces)
+            }
+        };
+
+        if fs::read(&paths.torrent).as_deref().ok() != Some(bytes.as_slice()) {
+            fs::write(&paths.torrent, bytes).map_err(|error| {
+                format!("cannot cache metainfo {}: {error}", paths.torrent.display())
+            })?;
+        }
+
+        let state = TorrentState {
+            version: STATE_VERSION,
+            info_hash,
+            name: torrent.info.name.clone(),
+            destination,
+            total_length,
+            piece_length: torrent.info.piece_length,
+            piece_count,
+            have: String::new(),
+            status: Status::Downloading,
+            updated_at: String::new(),
+        };
         Ok(PreparedDownload {
             torrent,
             total_length,
             output_path,
             storage,
+            pieces,
+            have,
+            recorder: StateRecorder::new(state, paths, STATE_WRITE_INTERVAL),
+            lock,
         })
+    }
+
+    fn piece_hashes(info: &Info) -> Vec<String> {
+        info.pieces
+            .chunks_exact(HASH_LENGTH)
+            .map(|chunk| chunk.iter().map(|byte| format!("%{byte:02x}")).collect())
+            .collect()
     }
 
     fn parse_file(file: Vec<u8>) -> Result<TorrentFile, String> {
@@ -85,54 +160,68 @@ impl DownloadTask {
 }
 
 impl PreparedDownload {
-    pub async fn run(self, progress_tx: Sender<ProgressEvent>) {
+    pub async fn run(
+        self,
+        progress_tx: Sender<ProgressEvent>,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
         let Self {
             torrent,
             total_length,
             output_path,
             storage,
+            pieces,
+            have,
+            mut recorder,
+            lock: _lock,
         } = self;
-
-        tracing::info!(
-            "Piece Length for this torrent :{:?}",
-            torrent.info.piece_length
-        );
-
         let layout = PieceLayout::new(torrent.info.piece_length, total_length);
-
-        let pieces = torrent
-            .info
-            .pieces
-            .chunks(HASH_LENGTH)
-            .map(|chunk| {
-                chunk
-                    .iter()
-                    .map(|&byte| format!("%{:02x}", byte))
-                    .collect::<String>()
-            })
-            .collect::<Vec<String>>();
-
+        let already_have = have.count();
+        tracing::info!(
+            already_have,
+            total_pieces = pieces.len(),
+            "Starting download"
+        );
         let _ = progress_tx.send(ProgressEvent::Started {
             total_pieces: pieces.len(),
             piece_length: torrent.info.piece_length,
             output_path: output_path.display().to_string(),
+            already_have,
         });
+
+        if already_have == pieces.len() {
+            recorder.record(&have, Status::Completed, Instant::now());
+            let _ = progress_tx.send(ProgressEvent::Completed);
+            return;
+        }
+
+        recorder.record(&have, Status::Downloading, Instant::now());
+        let left = total_length
+            - have
+                .get_available_pieces()
+                .into_iter()
+                .map(|index| layout.piece_size(index) as u64)
+                .sum::<u64>();
 
         let (raw_info_hash, info_hash) = sha1(&torrent.info_raw);
 
         let peer_id = format!("-RS0001-{}", nanoid!(12));
 
-        let tracker_request = TrackerRequest::from(
-            torrent.announce,
-            info_hash,
-            peer_id.clone(),
-            6881,
-            total_length,
-        );
+        let tracker_request =
+            TrackerRequest::from(torrent.announce, info_hash, peer_id.clone(), 6881, left);
 
         let _ = progress_tx.send(ProgressEvent::TrackerQuery);
 
-        match tracker_request.fetch_peer_info().await {
+        let response = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|&stop| stop) => {
+                recorder.record(&have, Status::Stopped, Instant::now());
+                return;
+            }
+            response = tracker_request.fetch_peer_info() => response,
+        };
+
+        match response {
             Ok(TrackerResponse::Success(peer_info)) => {
                 let ip_v4_peers = peer_info.ip_v4_peers();
 
@@ -141,24 +230,31 @@ impl PreparedDownload {
                 });
 
                 ConnectionManager::new(
-                    Dialer::new(layout, raw_info_hash, peer_id),
-                    &ip_v4_peers,
+                    Swarm {
+                        dialer: Dialer::new(layout, raw_info_hash, peer_id),
+                        peers: &ip_v4_peers,
+                        tracker_interval: peer_info.interval,
+                        tracker_request,
+                    },
                     pieces,
-                    peer_info.interval,
-                    tracker_request,
                     storage,
                     progress_tx,
+                    have,
+                    recorder,
+                    shutdown,
                 )
                 .download()
                 .await;
             }
             Ok(TrackerResponse::Failure(reason)) => {
+                recorder.record(&have, Status::Failed, Instant::now());
                 tracing::info!("{:?}", reason);
                 let _ = progress_tx.send(ProgressEvent::Failed {
                     reason: format!("tracker refused the announce: {reason}"),
                 });
             }
             Err(error) => {
+                recorder.record(&have, Status::Failed, Instant::now());
                 tracing::info!("{:?}", error);
                 let _ = progress_tx.send(ProgressEvent::Failed {
                     reason: format!("could not reach the tracker: {}", error.without_url()),
@@ -222,11 +318,23 @@ mod tests {
         }
     }
 
+    fn prepare_paths(torrent: &Path, dest: &Path) -> Result<PreparedDownload, String> {
+        let state_dir = tempfile::tempdir().unwrap();
+        let args = DownloadArgs {
+            torrent: torrent.into(),
+            dest: dest.into(),
+            state_dir: None,
+            log_file: None,
+            recheck: false,
+        };
+        DownloadTask::prepare(&args, state_dir.path())
+    }
+
     fn prepare(torrent: TorrentBytes) -> (tempfile::TempDir, Result<PreparedDownload, String>) {
         let dir = tempfile::tempdir().unwrap();
         let torrent_path = dir.path().join("sample.torrent");
         std::fs::write(&torrent_path, torrent.encode()).unwrap();
-        let result = DownloadTask::prepare(&torrent_path, &dir.path().join("out"));
+        let result = prepare_paths(&torrent_path, &dir.path().join("out"));
 
         (dir, result)
     }
@@ -265,7 +373,7 @@ mod tests {
 
     #[test]
     fn preparing_a_missing_torrent_names_the_path() {
-        let err = DownloadTask::prepare(Path::new("/nope/x.torrent"), Path::new(".")).unwrap_err();
+        let err = prepare_paths(Path::new("/nope/x.torrent"), Path::new(".")).unwrap_err();
 
         assert!(err.contains("/nope/x.torrent"));
     }
@@ -276,7 +384,7 @@ mod tests {
         let path = dir.path().join("fake.torrent");
         std::fs::write(&path, b"\x7fELF not a torrent").unwrap();
 
-        assert!(DownloadTask::prepare(&path, dir.path()).is_err());
+        assert!(prepare_paths(&path, dir.path()).is_err());
     }
 
     #[test]
@@ -285,7 +393,7 @@ mod tests {
         let path = dir.path().join("fake.torrent");
         std::fs::write(&path, b"\x7fELF not a torrent").unwrap();
 
-        let err = DownloadTask::prepare(&path, dir.path()).err().unwrap();
+        let err = prepare_paths(&path, dir.path()).err().unwrap();
 
         assert!(err.contains(&path.display().to_string()), "{err}");
     }
@@ -308,7 +416,7 @@ mod tests {
         let torrent_path = dir.path().join("sample.torrent");
         std::fs::write(&torrent_path, TorrentBytes::default().encode()).unwrap();
 
-        assert!(DownloadTask::prepare(&torrent_path, dir.path()).is_ok());
+        assert!(prepare_paths(&torrent_path, dir.path()).is_ok());
         assert!(dir.path().join("payload.bin").is_file());
     }
 
@@ -319,7 +427,7 @@ mod tests {
         std::fs::write(&torrent_path, TorrentBytes::default().encode()).unwrap();
         let dest = dir.path().join("missing/child");
 
-        let err = DownloadTask::prepare(&torrent_path, &dest).err().unwrap();
+        let err = prepare_paths(&torrent_path, &dest).err().unwrap();
 
         assert!(err.contains(&dest.display().to_string()), "{err}");
         assert!(!dest.exists());
@@ -332,9 +440,7 @@ mod tests {
         std::fs::write(&torrent_path, TorrentBytes::default().encode()).unwrap();
         std::fs::create_dir(dir.path().join("payload.bin")).unwrap();
 
-        let err = DownloadTask::prepare(&torrent_path, dir.path())
-            .err()
-            .unwrap();
+        let err = prepare_paths(&torrent_path, dir.path()).err().unwrap();
 
         assert!(err.contains("payload.bin"), "{err}");
     }
@@ -383,7 +489,7 @@ mod tests {
 
         let torrent_path = dir.path().join("sample.torrent");
         std::fs::write(&torrent_path, TorrentBytes::default().encode()).unwrap();
-        let error = DownloadTask::prepare(&torrent_path, &dest).unwrap_err();
+        let error = prepare_paths(&torrent_path, &dest).unwrap_err();
 
         assert!(error.contains(&dest.display().to_string()), "{error}");
     }

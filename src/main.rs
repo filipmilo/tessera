@@ -30,14 +30,17 @@ async fn download(cli: Cli) -> Result<ExitCode, String> {
     let state_dir = state_dir_from_env(args.state_dir.clone())?;
     let _log_guard = init_logging(&log_path(&args, &state_dir))?;
 
-    let prepared = DownloadTask::prepare(&args.torrent, &args.dest)?;
+    let prepared = DownloadTask::prepare(&args, &state_dir)?;
 
     color_eyre::install().map_err(|error| error.to_string())?;
     let (progress_tx, progress_rx) = std::sync::mpsc::channel::<tui::ProgressEvent>();
     let mut terminal = ratatui::try_init().map_err(|error| error.to_string())?;
-    tokio::spawn(prepared.run(progress_tx));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(prepared.run(progress_tx, shutdown_rx));
     let outcome = tui::app::App::new(progress_rx, Instant::now()).run(&mut terminal);
     ratatui::restore();
+    let _ = shutdown_tx.send(true);
+    task.await.map_err(|error| error.to_string())?;
 
     let summary = outcome.map_err(|error| error.to_string())?;
     summary.lines().iter().for_each(|line| println!("{line}"));

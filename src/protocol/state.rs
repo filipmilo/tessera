@@ -1,0 +1,246 @@
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use super::bitfield::Bitfield;
+
+pub const STATE_WRITE_INTERVAL: Duration = Duration::from_secs(5);
+pub const STATE_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Downloading,
+    Stopped,
+    Completed,
+    Failed,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TorrentState {
+    pub version: u32,
+    pub info_hash: String,
+    pub name: String,
+    pub destination: PathBuf,
+    pub total_length: u64,
+    pub piece_length: u64,
+    pub piece_count: usize,
+    pub have: String,
+    pub status: Status,
+    pub updated_at: String,
+}
+
+#[derive(Debug)]
+pub struct StatePaths {
+    pub json: PathBuf,
+    pub tmp: PathBuf,
+    pub torrent: PathBuf,
+    pub lock: PathBuf,
+    #[expect(dead_code)]
+    pub sock: PathBuf,
+}
+
+impl StatePaths {
+    pub fn new(state_dir: &Path, info_hash: &str) -> Self {
+        let named = |suffix: &str| state_dir.join(format!("{info_hash}.{suffix}"));
+        Self {
+            json: named("json"),
+            tmp: named("json.tmp"),
+            torrent: named("torrent"),
+            lock: named("lock"),
+            sock: named("sock"),
+        }
+    }
+}
+
+pub fn save_atomic(state: &TorrentState, paths: &StatePaths) -> io::Result<()> {
+    let serialised = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
+    let mut file = File::create(&paths.tmp)?;
+    file.write_all(&serialised)?;
+    file.sync_all()?;
+    fs::rename(&paths.tmp, &paths.json)
+}
+
+pub fn load(path: &Path) -> Result<Option<TorrentState>, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("invalid state file {}: {error}", path.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "cannot read state file {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+pub fn acquire_lock(path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|error| format!("cannot open lock file {}: {error}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(format!(
+            "this torrent is already running (lock held on {})",
+            path.display()
+        )),
+        Err(TryLockError::Error(error)) => Err(format!("cannot lock {}: {error}", path.display())),
+    }
+}
+
+pub fn now_rfc3339() -> String {
+    humantime::format_rfc3339_seconds(SystemTime::now()).to_string()
+}
+
+#[derive(Debug)]
+pub struct StateRecorder {
+    state: TorrentState,
+    paths: StatePaths,
+    interval: Duration,
+    last_write: Option<Instant>,
+}
+
+impl StateRecorder {
+    pub fn new(state: TorrentState, paths: StatePaths, interval: Duration) -> Self {
+        Self {
+            state,
+            paths,
+            interval,
+            last_write: None,
+        }
+    }
+
+    pub fn next_write(&self) -> Instant {
+        self.last_write
+            .map_or_else(Instant::now, |last| last + self.interval)
+    }
+
+    pub fn record(&mut self, have: &Bitfield, status: Status, now: Instant) {
+        if status == Status::Downloading
+            && self
+                .last_write
+                .is_some_and(|last| now.duration_since(last) < self.interval)
+        {
+            return;
+        }
+
+        self.last_write = Some(now);
+        self.state.have = have.to_hex();
+        self.state.status = status;
+        self.state.updated_at = now_rfc3339();
+        if let Err(error) = save_atomic(&self.state, &self.paths) {
+            tracing::warn!(%error, path = %self.paths.json.display(), "Cannot save torrent progress");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorder_throttles_downloading_writes_but_never_terminal_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ab01.json");
+        let mut recorder = StateRecorder::new(
+            sample(),
+            StatePaths::new(dir.path(), "ab01"),
+            Duration::from_secs(5),
+        );
+        let start = Instant::now();
+        let mut have = Bitfield::new(12);
+        recorder.record(&have, Status::Downloading, start);
+        fs::remove_file(&path).unwrap();
+        have.set_downloaded(0);
+        recorder.record(&have, Status::Downloading, start + Duration::from_secs(1));
+        assert!(!path.exists());
+        recorder.record(&have, Status::Stopped, start + Duration::from_secs(2));
+        let state = load(&path).unwrap().unwrap();
+        assert_eq!(state.status, Status::Stopped);
+        assert_eq!(state.have, "8000");
+    }
+
+    fn sample() -> TorrentState {
+        TorrentState {
+            version: STATE_VERSION,
+            info_hash: "ab01".to_string(),
+            name: "debian.iso".to_string(),
+            destination: PathBuf::from("/tmp/downloads"),
+            total_length: 1_000_000,
+            piece_length: 262_144,
+            piece_count: 12,
+            have: "8000".to_string(),
+            status: Status::Downloading,
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn state_round_trips_through_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path(), "ab01");
+        save_atomic(&sample(), &paths).unwrap();
+        assert_eq!(load(&paths.json).unwrap(), Some(sample()));
+    }
+
+    #[test]
+    fn status_serialises_lowercase() {
+        assert!(
+            serde_json::to_string(&sample())
+                .unwrap()
+                .contains("\"status\":\"downloading\"")
+        );
+    }
+
+    #[test]
+    fn a_missing_state_file_is_none() {
+        assert_eq!(load(Path::new("/nope/x.json")).unwrap(), None);
+    }
+
+    #[test]
+    fn an_atomic_save_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path(), "ab01");
+        save_atomic(&sample(), &paths).unwrap();
+        assert!(!paths.tmp.exists());
+    }
+
+    #[test]
+    fn a_leftover_temp_file_does_not_affect_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path(), "ab01");
+        save_atomic(&sample(), &paths).unwrap();
+        std::fs::write(&paths.tmp, b"{ half a fi").unwrap();
+        assert_eq!(load(&paths.json).unwrap(), Some(sample()));
+    }
+
+    #[test]
+    fn garbage_json_is_an_error_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.json");
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn a_second_lock_on_the_same_torrent_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ab01.lock");
+        let _held = acquire_lock(&path).unwrap();
+        assert!(acquire_lock(&path).unwrap_err().contains("already running"));
+    }
+
+    #[test]
+    fn the_lock_is_released_when_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ab01.lock");
+        drop(acquire_lock(&path).unwrap());
+        assert!(acquire_lock(&path).is_ok());
+    }
+}

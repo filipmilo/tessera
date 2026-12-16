@@ -52,10 +52,6 @@ impl Storage {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the verifier and planned resume support")
-    )]
     pub fn read_piece(&mut self, index: u32) -> io::Result<Vec<u8>> {
         self.require_piece_index(index)?;
         let size = self.layout.piece_size(index);
@@ -71,10 +67,6 @@ impl Storage {
         dest.join(&info.name)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the verifier and planned resume support")
-    )]
     pub fn files_match(dest: &Path, info: &Info) -> bool {
         info.files().iter().all(|entry| {
             fs::metadata(entry_path(dest, &entry.path))

@@ -37,6 +37,12 @@ pub struct DownloadArgs {
 
     #[arg(long, value_name = "PATH", help = log_file_help())]
     pub log_file: Option<PathBuf>,
+
+    #[arg(
+        long,
+        help = "Verify existing pieces against the torrent before downloading"
+    )]
+    pub recheck: bool,
 }
 
 pub fn state_dir_env_var() -> String {
