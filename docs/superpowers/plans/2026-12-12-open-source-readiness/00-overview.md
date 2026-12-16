@@ -78,7 +78,7 @@ absolute paths:
 - Fallback if the Debian swarm is slow (no reference copy, verify with `rehash_downloaded_torrent` from Plan 02 on):
   `/home/srbenda/Documents/projects/bittorrent-protocol/torrents/ubuntu-25.10-desktop-amd64.iso.torrent`.
 - Download into `/tmp/<plan>-dest` with `--state-dir /tmp/<plan>-state`, never into the repo.
-- `<bin>` in verification commands is the current binary name: `bittorent-protocol` until Plan 07 renames it.
+- `<bin>` in verification commands is the current binary name: `tessera` from Plan 07 onward.
 - Downloads take minutes; run them in the background and wait on them rather than holding a foreground shell.
 - Multi-file torrent (`MULTI_TORRENT`): none of the torrents in `torrents/` is multi-file (checked 2026-12-12). Plan 02
   fetches one itself (the user said on 2026-12-12 to proceed without waiting for approval): a small public-domain

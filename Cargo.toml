@@ -1,5 +1,5 @@
 [package]
-name = "bittorent-protocol"
+name = "tessera"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
@@ -7,6 +7,10 @@ description = "A BitTorrent client with a terminal dashboard, written in Rust"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/filipmilo/bittorrent-protocol"
 readme = "README.md"
+
+[[bin]]
+name = "tessera"
+path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

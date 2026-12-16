@@ -1,0 +1,10 @@
+{
+  "bootstrap-sha": "70b0a22fd1e92505e06090cce3a5da4327f1557d",
+  "packages": {
+    ".": {
+      "release-type": "rust",
+      "package-name": "tessera",
+      "include-component-in-tag": false
+    }
+  }
+}

@@ -148,7 +148,7 @@ impl App {
 pub fn render(frame: &mut Frame, app: &App, now: Instant) {
     let outer = Block::bordered()
         .border_style(Style::default().fg(Color::DarkGray))
-        .title(Line::from(" 🦀 rustorrent ".bold()).centered())
+        .title(Line::from(format!(" 🦀 {} ", crate::cli::APP_NAME).bold()).centered())
         .title_bottom(
             Line::from(
                 if app.attached {

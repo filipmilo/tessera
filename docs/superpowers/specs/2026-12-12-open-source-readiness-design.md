@@ -1,16 +1,14 @@
 # Open-source readiness: CLI, multi-file, resume, headless mode, docs, releases
 
-Status: draft, awaiting approval
+Status: approved
 Date: 2026-12-12
 
-`NAME` stands for the project name throughout. The name is not chosen yet; it will be a Roman deity in line with
-the homelab hosts (vulcan, minerva, mercury, janus, genius). Candidates so far: Portunus, Mellona, Annona.
+`NAME` in this specification refers to `tessera`. The repository remains `filipmilo/bittorrent-protocol`.
 
 ## Why
 
 1. **Open source.** The repository is already public on GitHub, but it reads as a personal experiment: a hardcoded
-   default torrent, a log file dropped in the working directory, a three-line README, a misspelled crate name
-   (`bittorent-protocol`), and no releases. Someone landing on it should be able to install a binary, run it, and know
+   default torrent, a log file dropped in the working directory, a three-line README, a misspelled crate name, and no releases. Someone landing on it should be able to install a binary, run it, and know
    exactly what it can and cannot do.
 2. **Homelab.** The client should eventually run on `srbenda-server`, one container per download, with finished files
    landing somewhere vulcan (Jellyfin) can see. That deployment is a later phase, but every phase here should keep it
@@ -307,7 +305,7 @@ the support table matches the code.
 **Touches:** `Cargo.toml` (package name, metadata), `.github/workflows/*`, `release-please-config.json`,
 `.release-please-manifest.json`.
 
-- Rename the crate from `bittorent-protocol` to `NAME`, with `[[bin]] name = "NAME"`, and fill in `description`,
+- Rename the crate to `tessera`, with `[[bin]] name = "NAME"`, and fill in `description`,
   `license`, `repository`, `readme`.
 - **CI workflow** on pull requests and `main`: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`.
 - **release-please workflow** on `main` (`release-type: rust`): keeps a release PR open with the version bump in
@@ -326,7 +324,6 @@ a machine with no Rust toolchain.
 
 ## Later (deliberately left open)
 
-- **Name.** Blocks Phase 6 only.
 - **Homelab deployment.** A container image (probably built in Phase 6's workflow and pushed to GHCR), and a compose
   stack or Ansible role in the homelab repo. Open questions: which guest runs downloads (a new LXC or an existing
   one); the host path for finished files and how it is mounted into vulcan (Jellyfin mounts `media2` read-only
@@ -351,4 +348,4 @@ a machine with no Rust toolchain.
 5. Headless is the default when stdout is not a terminal; `--detach` uses a re-spawned process, not a fork.
 6. A headless download exits when complete (there is no seeding yet).
 7. Release targets: Linux musl x86_64 and aarch64, macOS aarch64 best-effort.
-8. The license suggestion `MIT OR Apache-2.0` is a proposal, not a decision.
+8. The project uses `MIT OR Apache-2.0`.

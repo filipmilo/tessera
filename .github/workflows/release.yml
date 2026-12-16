@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tessera-release
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  build:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            tool: cargo
+            optional: false
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-latest
+            tool: cross
+            optional: false
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            tool: cargo
+            optional: true
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.optional }}
+    env:
+      TAG: ${{ needs.release-please.outputs.tag_name }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - if: matrix.tool == 'cross'
+        uses: taiki-e/install-action@cross
+      - run: ${{ matrix.tool }} build --release --locked --target "$TARGET" --bin tessera
+      - name: Archive and checksum
+        run: |
+          archive="tessera-$TAG-$TARGET.tar.gz"
+          tar -czf "$archive" -C "target/$TARGET/release" tessera
+          shasum -a 256 "$archive" > "$archive.sha256"
+          shasum -a 256 -c "$archive.sha256"
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="tessera-$TAG-$TARGET.tar.gz"
+          gh release upload "$TAG" "$archive" "$archive.sha256" --clobber

@@ -38,3 +38,11 @@ Design specs live in `docs/superpowers/specs/` and implementation plans in `docs
 ## License
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed under MIT OR Apache-2.0, without any additional terms or conditions.
+
+## Releases
+
+Each push to `main` runs release-please. Review the version, lockfile and changelog in its pull request before merging. Merging that PR publishes a GitHub release and starts the binary builds. The first release is reserved for the maintainer to merge.
+
+The workflow uses GitHub’s built-in token. If CI does not start for an automated PR, check out the release branch, push an empty commit with `git commit --allow-empty -m "ci: run release checks"` followed by `git push`, and verify the checks before merging. The repository must allow Actions to create pull requests.
+
+Each successful build uploads a `tessera-<tag>-<target>.tar.gz` archive and a matching SHA-256 file. The Linux targets are required. Apple Silicon is best effort.

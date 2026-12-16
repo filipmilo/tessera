@@ -1,4 +1,4 @@
-# bittorent-protocol
+# tessera
 
 ## What it is
 
@@ -8,7 +8,15 @@ A Rust BitTorrent client that downloads single- and multi-file torrents, resumes
 
 ## Install
 
-Prebuilt binaries are planned for the first release on the [Releases page](https://github.com/filipmilo/bittorrent-protocol/releases).
+Until the first release, install from Git or build locally. The [Releases page](https://github.com/filipmilo/bittorrent-protocol/releases) will carry these archives and matching `.sha256` files. Replace `<tag>` with the complete version tag, including the leading `v`.
+
+| Platform | Archive |
+| --- | --- |
+| Linux x86-64 | `tessera-<tag>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux ARM64 | `tessera-<tag>-aarch64-unknown-linux-musl.tar.gz` |
+| Apple Silicon, when available | `tessera-<tag>-aarch64-apple-darwin.tar.gz` |
+
+After downloading a matching archive and checksum, run `shasum -a 256 -c "$ARCHIVE.sha256"` with `ARCHIVE` set to the archive filename. If it passes, extract with `tar -xzf "$ARCHIVE"` and place the `tessera` executable on your `PATH`.
 
 Install from Git with Cargo.
 
@@ -36,18 +44,20 @@ TORRENT="$HOME/example.torrent"
 DEST="$HOME/Downloads/bittorrent"
 STATE="$HOME/.local/state/bittorrent-walkthrough"
 mkdir -p "$DEST" "$STATE"
-bittorent-protocol download "$TORRENT" --dest "$DEST" --state-dir "$STATE" --detach
-bittorent-protocol status --state-dir "$STATE"
-bittorent-protocol attach --state-dir "$STATE"
+tessera download "$TORRENT" --dest "$DEST" --state-dir "$STATE" --detach
+tessera status --state-dir "$STATE"
+tessera attach --state-dir "$STATE"
 ```
 
 Press **Esc** to close the attached TUI while the download keeps running. Without `--detach`, a download opens the TUI on a terminal, where **Esc** stops the download. Pass `--headless` to run in the foreground without the TUI. Redirecting stdout or running without a terminal also selects headless mode.
 
 `status` lists saved downloads. Add `--json` for the raw state records. Both `status` and `attach` accept a case-insensitive name substring or info-hash prefix as their optional query. `attach` requires exactly one matching active download. If several are listed, retry with a specific hash prefix.
 
-The destination defaults to the current directory. Use the same destination and state directory when resuming. The state directory is chosen from `--state-dir`, `BITTORENT_PROTOCOL_STATE_DIR`, `$XDG_STATE_HOME/bittorent-protocol`, then `~/.local/state/bittorent-protocol`. It stores a JSON progress record, a copy of the torrent, a lock and a live Unix socket keyed by info hash. A saved download that has gone more than 15 seconds without an update appears as `interrupted` in the status table.
+The destination defaults to the current directory. Use the same destination and state directory when resuming. The state directory is chosen from `--state-dir`, `TESSERA_STATE_DIR`, `$XDG_STATE_HOME/tessera`, then `~/.local/state/tessera`. It stores a JSON progress record, a copy of the torrent, a lock and a live Unix socket keyed by info hash. A saved download that has gone more than 15 seconds without an update appears as `interrupted` in the status table.
 
-Foreground headless logs go to stdout by default. TUI and detached downloads default to `bittorent-protocol.log` in the state directory. Use `--log-file` to choose a different path.
+Foreground headless logs go to stdout by default. TUI and detached downloads default to `tessera.log` in the state directory. Use `--log-file` to choose a different path.
+
+If you used a development build before the rename, pass `--state-dir` with your previous state directory to reuse those checkpoints. Keep each torrent’s output separate.
 
 To resume, rerun `download` with the same torrent, destination and state directory. The client reuses compatible saved pieces, checks the files if saved progress cannot be trusted, and verifies newly downloaded pieces. Pass `--recheck` to verify existing data against the piece hashes, for example after editing or replacing files. Only one download process can hold a torrent's lock in a given state directory.
 
@@ -56,7 +66,7 @@ To resume, rerun `download` with the same torrent, destination and state directo
 ```text
 A BitTorrent client with a terminal dashboard, written in Rust
 
-Usage: bittorent-protocol <COMMAND>
+Usage: tessera <COMMAND>
 
 Commands:
   download  Download a torrent
@@ -72,15 +82,15 @@ Options:
 ```text
 Download a torrent
 
-Usage: bittorent-protocol download [OPTIONS] <TORRENT>
+Usage: tessera download [OPTIONS] <TORRENT>
 
 Arguments:
   <TORRENT>  Path to the .torrent file to download
 
 Options:
   -d, --dest <DIR>       Directory the download is written into [default: .]
-      --state-dir <DIR>  Directory for state and logs [default: $BITTORENT_PROTOCOL_STATE_DIR, else $XDG_STATE_HOME/bittorent-protocol, else ~/.local/state/bittorent-protocol]
-      --log-file <PATH>  Log file path [default: stdout in headless mode, <state-dir>/bittorent-protocol.log otherwise]
+      --state-dir <DIR>  Directory for state and logs [default: $TESSERA_STATE_DIR, else $XDG_STATE_HOME/tessera, else ~/.local/state/tessera]
+      --log-file <PATH>  Log file path [default: stdout in headless mode, <state-dir>/tessera.log otherwise]
       --recheck          Verify existing pieces against the torrent before downloading
       --headless         Run in the foreground without the TUI
       --detach           Start a background download
@@ -90,41 +100,41 @@ Options:
 ```text
 Show saved download status
 
-Usage: bittorent-protocol status [OPTIONS] [QUERY]
+Usage: tessera status [OPTIONS] [QUERY]
 
 Arguments:
   [QUERY]
 
 Options:
       --json
-      --state-dir <DIR>  Directory for state and logs [default: $BITTORENT_PROTOCOL_STATE_DIR, else $XDG_STATE_HOME/bittorent-protocol, else ~/.local/state/bittorent-protocol]
+      --state-dir <DIR>  Directory for state and logs [default: $TESSERA_STATE_DIR, else $XDG_STATE_HOME/tessera, else ~/.local/state/tessera]
   -h, --help             Print help
 ```
 
 ```text
 Attach the TUI to a running download
 
-Usage: bittorent-protocol attach [OPTIONS] [QUERY]
+Usage: tessera attach [OPTIONS] [QUERY]
 
 Arguments:
   [QUERY]
 
 Options:
-      --state-dir <DIR>  Directory for state and logs [default: $BITTORENT_PROTOCOL_STATE_DIR, else $XDG_STATE_HOME/bittorent-protocol, else ~/.local/state/bittorent-protocol]
+      --state-dir <DIR>  Directory for state and logs [default: $TESSERA_STATE_DIR, else $XDG_STATE_HOME/tessera, else ~/.local/state/tessera]
   -h, --help             Print help
 ```
 
 ## Running in a container
 
-There is no published container image yet. For a local Linux image, put the built binary on the image's `PATH` and use a runtime compatible with your build. The example uses the local image name `bittorent-protocol:local` and the `DEST`, `STATE` and `TORRENT` variables from the walkthrough.
+There is no published container image yet. For a local Linux image, put the built binary on the image's `PATH` and use a runtime compatible with your build. The example uses the local image name `tessera:local` and the `DEST`, `STATE` and `TORRENT` variables from the walkthrough.
 
 ```sh
 docker run --rm \
   -v "$DEST:/downloads" \
   -v "$STATE:/state" \
   -v "$TORRENT:/input.torrent:ro" \
-  -e BITTORENT_PROTOCOL_STATE_DIR=/state \
-  --entrypoint bittorent-protocol bittorent-protocol:local \
+  -e TESSERA_STATE_DIR=/state \
+  --entrypoint tessera tessera:local \
   download /input.torrent --dest /downloads --headless
 ```
 

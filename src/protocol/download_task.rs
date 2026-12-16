@@ -239,7 +239,9 @@ impl DownloadTask {
 
     fn piece_hashes(info: &Info) -> Vec<String> {
         info.pieces
-            .chunks_exact(HASH_LENGTH)
+            .as_chunks::<HASH_LENGTH>()
+            .0
+            .iter()
             .map(|chunk| chunk.iter().map(|byte| format!("%{byte:02x}")).collect())
             .collect()
     }
@@ -263,9 +265,9 @@ impl DownloadTask {
     }
 
     fn has_matching_piece_hashes(info: &Info, total_length: u64) -> bool {
-        let hashes = info.pieces.chunks_exact(HASH_LENGTH);
+        let (hashes, remainder) = info.pieces.as_chunks::<HASH_LENGTH>();
         let expected_count = total_length.div_ceil(info.piece_length);
-        hashes.remainder().is_empty()
+        remainder.is_empty()
             && u32::try_from(hashes.len()).is_ok_and(|count| u64::from(count) == expected_count)
     }
 
@@ -545,14 +547,20 @@ mod tests {
         torrent
             .info
             .pieces
-            .chunks_exact(HASH_LENGTH)
+            .as_chunks::<HASH_LENGTH>()
+            .0
+            .iter()
             .enumerate()
             .for_each(|(index, expected)| {
                 let piece = storage
                     .read_piece(index as u32)
                     .unwrap_or_else(|error| panic!("cannot read piece {index}: {error}"));
                 let (actual, _) = sha1(&piece);
-                assert_eq!(actual, expected, "piece {index} has the wrong SHA-1");
+                assert_eq!(
+                    actual.as_slice(),
+                    expected,
+                    "piece {index} has the wrong SHA-1"
+                );
             });
     }
 

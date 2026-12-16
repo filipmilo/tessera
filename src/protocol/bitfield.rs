@@ -75,12 +75,13 @@ impl Bitfield {
             })
             .collect::<Result<Vec<u8>, String>>()?;
 
-        if digits.len() % 2 != 0 {
+        let (pairs, remainder) = digits.as_chunks::<2>();
+        if !remainder.is_empty() {
             return Err("bitfield hex has an odd length".to_string());
         }
 
-        let value = digits
-            .chunks_exact(2)
+        let value = pairs
+            .iter()
             .map(|pair| pair[0] << 4 | pair[1])
             .collect::<Vec<u8>>();
 
