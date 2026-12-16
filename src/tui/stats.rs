@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 const BINARY_UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
 const UNKNOWN: &str = "--";
 
+#[derive(Debug)]
 pub struct Throughput {
     window: Duration,
     started_at: Instant,

@@ -50,6 +50,9 @@ impl App {
 
     pub fn apply_pending_events(&mut self, now: Instant) {
         while let Ok(event) = self.progress_rx.try_recv() {
+            if let Some(line) = event.log_line() {
+                self.events.push(line);
+            }
             match event {
                 ProgressEvent::Started {
                     total_pieces,
@@ -62,30 +65,16 @@ impl App {
                     self.piece_length = piece_length;
                     self.output_path = output_path;
                 }
-                ProgressEvent::TrackerQuery => {
-                    self.events.push("Contacting tracker".to_string());
-                }
-                ProgressEvent::TrackerPeers { count } => {
-                    self.events.push(format!("Tracker returned {count} peers"));
-                }
-                ProgressEvent::PeersDiscovered { count } => {
-                    self.events.push(format!("Re-announced, {count} new peers"));
-                }
                 ProgressEvent::PieceDownloaded => {
                     self.downloaded += 1;
                     self.throughput.record(now, self.piece_length);
                 }
                 ProgressEvent::Peers(peers) => self.peers = peers,
-                ProgressEvent::HashMismatch { index } => self
-                    .events
-                    .push(format!("Hash mismatch on piece {index}, re-requesting")),
-                ProgressEvent::EndGame => {
-                    self.events.push("Entered end game mode".to_string());
-                }
                 ProgressEvent::Completed => self.exit_reason = Some(ExitReason::Completed),
                 ProgressEvent::Failed { reason } => {
                     self.exit_reason = Some(ExitReason::Failed(reason))
                 }
+                _ => {}
             }
         }
     }

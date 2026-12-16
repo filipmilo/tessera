@@ -1,5 +1,5 @@
 mod bencode;
-mod bitfield;
+pub mod bitfield;
 mod connection;
 mod connection_manager;
 mod constants;
@@ -8,7 +8,7 @@ mod peer_roster;
 mod piece_layout;
 mod piece_selection;
 mod resume;
-mod state;
+pub mod state;
 mod storage;
 mod torrent_file;
 mod tracker;

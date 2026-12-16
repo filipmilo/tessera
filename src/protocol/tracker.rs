@@ -1,9 +1,28 @@
+use std::time::Duration;
+
 use reqwest::Error;
 
 use super::{
     bencode::{Bencode, BencodedDictionary},
     constants::NUMBER_OF_WANTED_PEERS,
 };
+
+#[derive(Clone, Copy, Debug)]
+pub enum Event {
+    Started,
+    Stopped,
+    Completed,
+}
+
+impl Event {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Stopped => "stopped",
+            Self::Completed => "completed",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Peer {
@@ -93,6 +112,7 @@ pub enum TrackerResponse {
     Success(PeerInfo),
 }
 
+#[derive(Clone, Debug)]
 pub struct TrackerRequest {
     url: String,
     info_hash: String,
@@ -102,6 +122,7 @@ pub struct TrackerRequest {
     downloaded: String,
     left: String,
     compact: bool,
+    event: Option<Event>,
 }
 
 impl TrackerRequest {
@@ -117,12 +138,36 @@ impl TrackerRequest {
 
             // NOTE: Default to compact format to support larger palette of peers.
             compact: true,
+            event: None,
         }
     }
 
-    pub async fn fetch_peer_info(&self) -> Result<TrackerResponse, Error> {
-        let url = format!(
-            "{}?info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact={}&numwant={}",
+    pub fn with_event(&self, event: Event) -> Self {
+        Self {
+            event: Some(event),
+            ..self.clone()
+        }
+    }
+
+    pub async fn announce_terminal(&self, event: Event, downloaded: u64, left: u64) {
+        let request = Self {
+            downloaded: downloaded.to_string(),
+            left: left.to_string(),
+            ..self.with_event(event)
+        };
+        tracing::info!(
+            event = event.as_str(),
+            downloaded,
+            left,
+            "Sending tracker announce"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), reqwest::get(request.announce_url()))
+            .await;
+    }
+
+    pub fn announce_url(&self) -> String {
+        format!(
+            "{}?info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact={}&numwant={}{}",
             self.url,
             self.info_hash,
             self.peer_id,
@@ -132,9 +177,14 @@ impl TrackerRequest {
             self.left,
             if self.compact { 1 } else { 0 },
             NUMBER_OF_WANTED_PEERS,
-        );
+            self.event
+                .map(|event| format!("&event={}", event.as_str()))
+                .unwrap_or_default(),
+        )
+    }
 
-        let response = reqwest::get(url).await?.bytes().await?;
+    pub async fn fetch_peer_info(&self) -> Result<TrackerResponse, Error> {
+        let response = reqwest::get(self.announce_url()).await?.bytes().await?;
 
         let decoded_response = match Bencode::decode_dict(response.to_vec()) {
             Ok(decoded) => decoded,
@@ -158,5 +208,35 @@ impl TrackerRequest {
             Ok(parsed_info) => TrackerResponse::Success(parsed_info),
             Err(err) => TrackerResponse::Failure(err),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> TrackerRequest {
+        TrackerRequest::from(
+            "http://t/announce".into(),
+            "%ab".into(),
+            "id".into(),
+            6881,
+            8,
+        )
+    }
+
+    #[test]
+    fn an_event_is_appended_to_the_announce_url() {
+        assert!(
+            request()
+                .with_event(Event::Stopped)
+                .announce_url()
+                .ends_with("&event=stopped")
+        );
+    }
+
+    #[test]
+    fn a_request_without_an_event_has_no_event_in_its_url() {
+        assert!(!request().announce_url().contains("event="));
     }
 }

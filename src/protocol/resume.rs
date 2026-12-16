@@ -99,6 +99,9 @@ mod tests {
             have: have.into(),
             status: Status::Stopped,
             updated_at: "2026-12-12T18:04:11Z".into(),
+            download_rate: None,
+            peers_live: None,
+            pid: None,
         }
     }
 

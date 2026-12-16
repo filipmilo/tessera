@@ -76,3 +76,34 @@ pub enum ProgressEvent {
         reason: String,
     },
 }
+
+impl ProgressEvent {
+    pub fn log_line(&self) -> Option<String> {
+        match self {
+            Self::TrackerQuery => Some("Contacting tracker".to_string()),
+            Self::TrackerPeers { count } => Some(format!("Tracker returned {count} peers")),
+            Self::PeersDiscovered { count } => Some(format!("Re-announced, {count} new peers")),
+            Self::HashMismatch { index } => {
+                Some(format!("Hash mismatch on piece {index}, re-requesting"))
+            }
+            Self::EndGame => Some("Entered end game mode".to_string()),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_lines_match_the_event_log_wording() {
+        assert_eq!(
+            ProgressEvent::TrackerPeers { count: 7 }
+                .log_line()
+                .as_deref(),
+            Some("Tracker returned 7 peers")
+        );
+        assert_eq!(ProgressEvent::PieceDownloaded.log_line(), None);
+    }
+}

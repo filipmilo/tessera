@@ -18,7 +18,7 @@
   - `#[derive(Debug, PartialEq)] pub enum RunMode { Tui, Headless, Detach }`; `pub fn run_mode(headless: bool, detach: bool, stdout_is_terminal: bool) -> RunMode`
   - `impl ProgressEvent { pub fn log_line(&self) -> Option<String> }` — the strings `App` pushes to its event log today, moved here; `App` calls it instead of formatting inline
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -41,8 +41,8 @@ fn log_lines_match_the_event_log_wording() {
 }
 ```
 
-- [ ] **Step 2: Run — expect FAIL.** **Step 3: Implement.** **Step 4: Run `cargo test` — expect PASS.**
-- [ ] **Step 5: Commit** `feat: choose TUI, headless or detached run mode`
+- [x] **Step 2: Run — expect FAIL.** **Step 3: Implement.** **Step 4: Run `cargo test` — expect PASS.**
+- [x] **Step 5: Commit** `feat: choose TUI, headless or detached run mode`
 
 ### Task 4.2: Headless runner, signals and exit codes
 
@@ -58,7 +58,7 @@ fn log_lines_match_the_event_log_wording() {
   - `pub async fn run_headless(prepared: PreparedDownload) -> Outcome` — tracing to stdout unless `--log-file`; a task drains `ProgressEvent`s and logs each `log_line()` plus a progress line every 10 pieces; SIGINT (`tokio::signal::ctrl_c`) and SIGTERM (`tokio::signal::unix::signal(SignalKind::terminate())`) send `true` on the shutdown `watch`
   - `main` switches on `run_mode(.., std::io::stdout().is_terminal())`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```rust
 #[test]
@@ -69,9 +69,9 @@ fn only_failure_exits_non_zero() {
 }
 ```
 
-- [ ] **Step 2: Run — expect FAIL.** **Step 3: Implement.** **Step 4: Run `cargo test` — expect PASS.**
-- [ ] **Step 5: Manual:** `cargo run -- download <debian> -d /tmp/out --headless` logs to stdout; `kill -TERM <pid>` exits 0 within a second and the state says `stopped`; `cargo run -- download <debian> -d /tmp/out | cat` runs headless automatically.
-- [ ] **Step 6: Commit** `feat: headless mode with graceful SIGINT/SIGTERM shutdown`
+- [x] **Step 2: Run — expect FAIL.** **Step 3: Implement.** **Step 4: Run `cargo test` — expect PASS.**
+- [x] **Step 5: Manual:** `cargo run -- download <debian> -d /tmp/out --headless` logs to stdout; `kill -TERM <pid>` exits 0 within a second and the state says `stopped`; `cargo run -- download <debian> -d /tmp/out | cat` runs headless automatically.
+- [x] **Step 6: Commit** `feat: headless mode with graceful SIGINT/SIGTERM shutdown`
 
 ### Task 4.3: Live fields and tracker events
 
@@ -84,7 +84,7 @@ fn only_failure_exits_non_zero() {
   - `StateRecorder::record(&mut self, have: &Bitfield, status: Status, live: Live, now: Instant)` with `pub struct Live { pub download_rate: Option<u64>, pub peers_live: usize }`; the manager keeps a `tui::stats::Throughput` for the rate
   - `TrackerRequest::with_event(&self, event: Event) -> Self` (derive `Clone`; make `Event` `pub`); the first announce sends `started`; completion and shutdown each send one announce with `completed` / `stopped`, bounded by `tokio::time::timeout(Duration::from_secs(2), ..)` and ignoring failures
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -102,8 +102,8 @@ fn an_event_is_appended_to_the_announce_url() {
 
 (Extract the URL building in `fetch_peer_info` into `pub fn announce_url(&self) -> String` to make it testable.)
 
-- [ ] **Step 2: Run — expect FAIL.** **Step 3: Implement.** **Step 4: Run `cargo test` — expect PASS.**
-- [ ] **Step 5: Commit** `feat: record rate, peers and pid; send tracker lifecycle events`
+- [x] **Step 2: Run — expect FAIL.** **Step 3: Implement.** **Step 4: Run `cargo test` — expect PASS.**
+- [x] **Step 5: Commit** `feat: record rate, peers and pid; send tracker lifecycle events`
 
 ### Task 4.4: Detach
 
@@ -117,7 +117,7 @@ fn an_event_is_appended_to_the_announce_url() {
   - `pub fn spawn_detached(argv: Vec<OsString>) -> std::io::Result<u32>` — `Command::new(std::env::current_exe()?)`, stdin/stdout/stderr null, `.process_group(0)`, returns the child pid
   - `main` in `RunMode::Detach` prints `started <name> (pid <pid>); check with: <APP_NAME> status` and exits 0. `prepare` is **not** called in the parent (the child takes the lock); the parent only checks the torrent parses so typos fail in the foreground.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```rust
 #[test]
@@ -129,9 +129,9 @@ fn detached_argv_is_absolute_and_headless() {
 }
 ```
 
-- [ ] **Step 2: Run — expect FAIL.** **Step 3: Implement.** **Step 4: Run `cargo test` — expect PASS.**
-- [ ] **Step 5: Manual:** `--detach` returns immediately; close the terminal; from a new terminal `pgrep -f <APP_NAME>` still shows it; the state file keeps updating.
-- [ ] **Step 6: Commit** `feat: detach downloads into the background`
+- [x] **Step 2: Run — expect FAIL.** **Step 3: Implement.** **Step 4: Run `cargo test` — expect PASS.**
+- [x] **Step 5: Manual:** `--detach` returns immediately; close the terminal; from a new terminal `pgrep -f <APP_NAME>` still shows it; the state file keeps updating.
+- [x] **Step 6: Commit** `feat: detach downloads into the background`
 
 ### Task 4.5: `status` command
 
@@ -149,7 +149,7 @@ fn detached_argv_is_absolute_and_headless() {
   - `pub fn render_table(states: &[TorrentState], now: SystemTime) -> String` — columns `NAME  PROGRESS  RATE  PEERS  STATUS` as in the spec; progress is `xx.x%  have/total`; rate and peers are `-` unless `Shown::Downloading`
   - `--json` prints `serde_json::to_string_pretty(&filtered)`; no matches prints `no downloads found in <dir>` and exits 0
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -188,9 +188,9 @@ fn load_all_skips_files_that_do_not_parse() {
 }
 ```
 
-- [ ] **Step 2: Run — expect FAIL.** **Step 3: Implement.** **Step 4: Run `cargo test` — expect PASS.**
-- [ ] **Step 5: Manual (spec "done when"):** detach a download, `status` shows it progressing; `kill -TERM` it, `status` shows `stopped`; `kill -9` another, after 15 s `status` shows `interrupted`; `status --json | jq length` works.
-- [ ] **Step 6: Commit** `feat: status command reading per-torrent state files`
+- [x] **Step 2: Run — expect FAIL.** **Step 3: Implement.** **Step 4: Run `cargo test` — expect PASS.**
+- [x] **Step 5: Manual (spec "done when"):** detach a download, `status` shows it progressing; `kill -TERM` it, `status` shows `stopped`; `kill -9` another, after 15 s `status` shows `interrupted`; `status --json | jq length` works.
+- [x] **Step 6: Commit** `feat: status command reading per-torrent state files`
 
 ## Verification
 
@@ -218,11 +218,11 @@ Run after the last task, from a clean build. Every check must pass before shippi
 
 ## Definition of Done
 
-- [ ] Tasks 4.1–4.5 are complete, each its own commit.
-- [ ] Every Verification check passed; output in the PR body.
-- [ ] Exit codes: 0 for completed and stopped, 1 for failure, 2 for usage errors (evidence from steps 7, 12, and a
+- [x] Tasks 4.1–4.5 are complete, each its own commit.
+- [x] Every Verification check passed; output in the PR body.
+- [x] Exit codes: 0 for completed and stopped, 1 for failure, 2 for usage errors (evidence from steps 7, 12, and a
       failing case such as an unreachable tracker URL in a hand-made torrent).
-- [ ] The TUI path is unchanged in behaviour (one TUI run under `script` in the PR evidence).
+- [x] The TUI path is unchanged in behaviour (one TUI run under `script` in the PR evidence).
 
 ## Ship
 

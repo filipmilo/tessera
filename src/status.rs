@@ -1,0 +1,408 @@
+use std::fs;
+use std::iter;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::protocol::bitfield::Bitfield;
+use crate::protocol::state::{self, STATE_VERSION, Status, TorrentState};
+use crate::tui::stats::format_rate;
+
+const STALE_AFTER: Duration = Duration::from_secs(15);
+const HEADERS: [&str; 5] = ["NAME", "PROGRESS", "RATE", "PEERS", "STATUS"];
+const RATE_WIDTH: usize = 12;
+const PEERS_WIDTH: usize = 5;
+const COLUMN_GAP: &str = "  ";
+const NOT_APPLICABLE: &str = "-";
+const UNKNOWN_PROGRESS: &str = "?";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Shown {
+    Downloading,
+    Interrupted,
+    Stopped,
+    Completed,
+    Failed,
+}
+
+impl Shown {
+    fn label(self) -> &'static str {
+        match self {
+            Shown::Downloading => "downloading",
+            Shown::Interrupted => "interrupted",
+            Shown::Stopped => "stopped",
+            Shown::Completed => "completed",
+            Shown::Failed => "failed",
+        }
+    }
+}
+
+pub fn load_all(state_dir: &Path) -> Vec<TorrentState> {
+    let mut states: Vec<TorrentState> = fs::read_dir(state_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .filter_map(load_or_warn)
+        .collect();
+    states.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.info_hash.cmp(&right.info_hash))
+    });
+    states
+}
+
+fn load_or_warn(path: PathBuf) -> Option<TorrentState> {
+    state::load(&path)
+        .and_then(|loaded| match loaded {
+            Some(state) if state.version != STATE_VERSION => Err(format!(
+                "unsupported state version {} in {}",
+                state.version,
+                path.display()
+            )),
+            _ => Ok(loaded),
+        })
+        .map_err(|message| eprintln!("warning: skipping {message}"))
+        .ok()
+        .flatten()
+}
+
+pub fn matches(state: &TorrentState, query: &str) -> bool {
+    let lowered = query.to_lowercase();
+    state.name.to_lowercase().contains(&lowered) || state.info_hash.starts_with(&lowered)
+}
+
+pub fn shown(state: &TorrentState, now: SystemTime) -> Shown {
+    match state.status {
+        Status::Downloading if is_fresh(&state.updated_at, now) => Shown::Downloading,
+        Status::Downloading => Shown::Interrupted,
+        Status::Stopped => Shown::Stopped,
+        Status::Completed => Shown::Completed,
+        Status::Failed => Shown::Failed,
+    }
+}
+
+fn is_fresh(updated_at: &str, now: SystemTime) -> bool {
+    humantime::parse_rfc3339(updated_at).is_ok_and(|updated| {
+        now.duration_since(updated)
+            .map(|age| age <= STALE_AFTER)
+            .unwrap_or(true)
+    })
+}
+
+pub fn render_table(states: &[TorrentState], now: SystemTime) -> String {
+    let header = HEADERS.map(String::from);
+    let rows: Vec<[String; 5]> = states.iter().map(|state| row_cells(state, now)).collect();
+    let widths = [
+        column_width(&header, &rows, 0),
+        column_width(&header, &rows, 1),
+        RATE_WIDTH,
+        PEERS_WIDTH,
+    ];
+    iter::once(&header)
+        .chain(&rows)
+        .map(|cells| format_row(cells, &widths))
+        .collect()
+}
+
+fn column_width(header: &[String; 5], rows: &[[String; 5]], column: usize) -> usize {
+    iter::once(header)
+        .chain(rows)
+        .map(|cells| cells[column].chars().count())
+        .max()
+        .unwrap_or_default()
+}
+
+fn format_row(cells: &[String; 5], widths: &[usize; 4]) -> String {
+    let padded = cells
+        .iter()
+        .zip(widths)
+        .map(|(cell, width)| format!("{cell:<width$}"));
+    let line = padded
+        .chain(iter::once(cells[4].clone()))
+        .collect::<Vec<_>>()
+        .join(COLUMN_GAP);
+    format!("{line}\n")
+}
+
+fn row_cells(state: &TorrentState, now: SystemTime) -> [String; 5] {
+    let shown = shown(state, now);
+    let is_live = shown == Shown::Downloading;
+    [
+        state.name.clone(),
+        progress_cell(state),
+        live_cell(is_live, || {
+            format_rate(state.download_rate.map(|rate| rate as f64))
+        }),
+        live_cell(is_live, || {
+            state
+                .peers_live
+                .map_or_else(|| NOT_APPLICABLE.to_string(), |peers| peers.to_string())
+        }),
+        shown.label().to_string(),
+    ]
+}
+
+fn live_cell(is_live: bool, render: impl FnOnce() -> String) -> String {
+    if is_live {
+        render()
+    } else {
+        NOT_APPLICABLE.to_string()
+    }
+}
+
+fn progress_cell(state: &TorrentState) -> String {
+    let have = Bitfield::from_hex(&state.have, state.piece_count)
+        .map(|bitfield| bitfield.count())
+        .ok();
+    let percentage = have.map_or_else(
+        || UNKNOWN_PROGRESS.to_string(),
+        |have| format!("{:.1}%", percentage(have, state.piece_count)),
+    );
+    let count = have.map_or_else(|| UNKNOWN_PROGRESS.to_string(), |have| have.to_string());
+    format!("{percentage}  {count}/{}", state.piece_count)
+}
+
+fn percentage(have: usize, total: usize) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        have as f64 * 100.0 / total as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::bitfield::Bitfield;
+    use crate::protocol::state::{STATE_VERSION, StatePaths, save_atomic};
+    use std::path::PathBuf;
+    use std::time::UNIX_EPOCH;
+
+    fn now() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
+
+    fn state_named(name: &str, hash: &str) -> TorrentState {
+        TorrentState {
+            version: STATE_VERSION,
+            info_hash: hash.to_string(),
+            name: name.to_string(),
+            destination: PathBuf::from("/tmp/downloads"),
+            total_length: 1_000_000,
+            piece_length: 262_144,
+            piece_count: 4,
+            have: Bitfield::new(4).to_hex(),
+            status: Status::Downloading,
+            updated_at: humantime::format_rfc3339_seconds(now()).to_string(),
+            download_rate: None,
+            peers_live: None,
+            pid: None,
+        }
+    }
+
+    fn state_updated_secs_ago(secs: u64) -> TorrentState {
+        TorrentState {
+            updated_at: humantime::format_rfc3339_seconds(now() - Duration::from_secs(secs))
+                .to_string(),
+            ..state_named("debian.iso", "ab01")
+        }
+    }
+
+    fn state_with_pieces(have: usize, total: usize) -> TorrentState {
+        let mut bitfield = Bitfield::new(total);
+        (0..have).for_each(|index| bitfield.set_downloaded(index));
+        TorrentState {
+            piece_count: total,
+            have: bitfield.to_hex(),
+            ..state_named("debian.iso", "ab01")
+        }
+    }
+
+    fn cells_of_first_data_row(table: &str) -> Vec<&str> {
+        table.lines().nth(1).unwrap().split_whitespace().collect()
+    }
+
+    #[test]
+    fn a_fresh_downloading_state_is_downloading() {
+        assert_eq!(shown(&state_updated_secs_ago(3), now()), Shown::Downloading);
+    }
+
+    #[test]
+    fn a_stale_downloading_state_is_interrupted() {
+        assert_eq!(
+            shown(&state_updated_secs_ago(16), now()),
+            Shown::Interrupted
+        );
+    }
+
+    #[test]
+    fn an_old_completed_state_stays_completed() {
+        let mut s = state_updated_secs_ago(9999);
+        s.status = Status::Completed;
+        assert_eq!(shown(&s, now()), Shown::Completed);
+    }
+
+    #[test]
+    fn a_future_updated_at_counts_as_fresh() {
+        let mut s = state_updated_secs_ago(0);
+        s.updated_at =
+            humantime::format_rfc3339_seconds(now() + Duration::from_secs(600)).to_string();
+        assert_eq!(shown(&s, now()), Shown::Downloading);
+    }
+
+    #[test]
+    fn an_unparsable_updated_at_on_a_downloading_state_is_interrupted() {
+        let mut s = state_updated_secs_ago(0);
+        s.updated_at = "yesterday-ish".to_string();
+        assert_eq!(shown(&s, now()), Shown::Interrupted);
+    }
+
+    #[test]
+    fn query_matches_name_case_insensitively_or_hash_prefix() {
+        let s = state_named("Debian-13.iso", "8a19ff");
+        assert!(matches(&s, "debian"));
+        assert!(matches(&s, "8a1"));
+        assert!(matches(&s, "8A1"));
+        assert!(!matches(&s, "ubuntu"));
+    }
+
+    #[test]
+    fn table_shows_percentage_and_piece_counts() {
+        let table = render_table(&[state_with_pieces(1920, 3136)], now());
+        assert!(table.contains("61.2%"));
+        assert!(table.contains("1920/3136"));
+    }
+
+    #[test]
+    fn table_has_the_header_and_one_newline_terminated_row_per_state() {
+        let table = render_table(&[state_named("a", "01"), state_named("b", "02")], now());
+        assert_eq!(table.lines().count(), 3);
+        assert!(table.ends_with('\n'));
+        assert_eq!(
+            table
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["NAME", "PROGRESS", "RATE", "PEERS", "STATUS"]
+        );
+    }
+
+    #[test]
+    fn a_stopped_row_shows_dashes_for_rate_and_peers() {
+        let stopped = TorrentState {
+            status: Status::Stopped,
+            download_rate: Some(4_096),
+            peers_live: Some(9),
+            ..state_with_pieces(2, 4)
+        };
+        let table = render_table(&[stopped], now());
+        assert_eq!(
+            cells_of_first_data_row(&table),
+            ["debian.iso", "50.0%", "2/4", "-", "-", "stopped"]
+        );
+    }
+
+    #[test]
+    fn a_downloading_row_shows_rate_and_peers() {
+        let live = TorrentState {
+            download_rate: Some(1_572_864),
+            peers_live: Some(23),
+            ..state_with_pieces(2, 4)
+        };
+        let table = render_table(&[live], now());
+        assert_eq!(
+            cells_of_first_data_row(&table),
+            [
+                "debian.iso",
+                "50.0%",
+                "2/4",
+                "1.5",
+                "MiB/s",
+                "23",
+                "downloading"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_downloading_row_without_live_values_shows_unknown_rate_and_no_peers() {
+        let table = render_table(&[state_with_pieces(2, 4)], now());
+        assert_eq!(
+            cells_of_first_data_row(&table),
+            ["debian.iso", "50.0%", "2/4", "--", "-", "downloading"]
+        );
+    }
+
+    #[test]
+    fn an_invalid_have_renders_a_question_mark_instead_of_panicking() {
+        let broken = TorrentState {
+            piece_count: 3136,
+            have: "zz".to_string(),
+            ..state_named("debian.iso", "ab01")
+        };
+        let table = render_table(&[broken], now());
+        assert!(table.contains("?  ?/3136"));
+    }
+
+    #[test]
+    fn name_column_widens_to_the_longest_name() {
+        let table = render_table(&[state_named("a-much-longer-name.iso", "01")], now());
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines[0].find("PROGRESS"), lines[1].find("0.0%"));
+    }
+
+    #[test]
+    fn load_all_skips_files_that_do_not_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.json"), "nope").unwrap();
+        save_atomic(
+            &state_named("ok", "ab01"),
+            &StatePaths::new(dir.path(), "ab01"),
+        )
+        .unwrap();
+        assert_eq!(load_all(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn load_all_skips_unsupported_state_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = TorrentState {
+            version: STATE_VERSION + 1,
+            ..state_named("foreign", "ab01")
+        };
+        save_atomic(&foreign, &StatePaths::new(dir.path(), "ab01")).unwrap();
+        assert!(load_all(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn load_all_ignores_temp_and_unrelated_files_and_sorts_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        ["zeta", "alpha"]
+            .iter()
+            .enumerate()
+            .for_each(|(index, name)| {
+                let hash = format!("ab0{index}");
+                save_atomic(
+                    &state_named(name, &hash),
+                    &StatePaths::new(dir.path(), &hash),
+                )
+                .unwrap();
+            });
+        std::fs::write(dir.path().join("ab09.json.tmp"), "{}").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "hello").unwrap();
+        let names: Vec<String> = load_all(dir.path()).into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["alpha", "zeta"]);
+    }
+
+    #[test]
+    fn load_all_on_a_missing_dir_is_empty() {
+        assert!(load_all(std::path::Path::new("/definitely/not/a/dir")).is_empty());
+    }
+}

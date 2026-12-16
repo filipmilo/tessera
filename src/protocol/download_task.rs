@@ -1,4 +1,3 @@
-use std::fmt::Display;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -11,12 +10,12 @@ use super::{
     piece_layout::PieceLayout,
     resume::{Expected, ResumePlan, plan_resume, recheck},
     state::{
-        STATE_VERSION, STATE_WRITE_INTERVAL, StatePaths, StateRecorder, Status, TorrentState,
+        Live, STATE_VERSION, STATE_WRITE_INTERVAL, StatePaths, StateRecorder, Status, TorrentState,
         acquire_lock, load,
     },
     storage::Storage,
     torrent_file::{Info, TorrentFile},
-    tracker::{TrackerRequest, TrackerResponse},
+    tracker::{Event, TrackerRequest, TrackerResponse},
     utils::{hex, sha1},
 };
 use crate::{cli::DownloadArgs, tui::ProgressEvent};
@@ -26,6 +25,13 @@ use tokio::sync::watch;
 const HASH_LENGTH: usize = 20;
 
 pub struct DownloadTask;
+
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Completed,
+    Stopped,
+    Failed(String),
+}
 
 #[derive(Debug)]
 pub struct PreparedDownload {
@@ -41,13 +47,8 @@ pub struct PreparedDownload {
 
 impl DownloadTask {
     pub fn prepare(args: &DownloadArgs, state_dir: &Path) -> Result<PreparedDownload, String> {
-        let torrent_path = &args.torrent;
         let dest = &args.dest;
-        let naming_torrent = |reason: &dyn Display| format!("{}: {reason}", torrent_path.display());
-
-        let bytes = fs::read(torrent_path).map_err(|error| naming_torrent(&error))?;
-        let torrent = Self::parse_file(bytes.clone()).map_err(|error| naming_torrent(&error))?;
-        let total_length = Self::validated_length(&torrent.info).map_err(|e| naming_torrent(&e))?;
+        let (bytes, torrent, total_length) = Self::read_torrent(&args.torrent)?;
         let info_hash = hex(&sha1(&torrent.info_raw).0);
         let paths = StatePaths::new(state_dir, &info_hash);
         let lock = acquire_lock(&paths.lock)?;
@@ -103,6 +104,9 @@ impl DownloadTask {
             have: String::new(),
             status: Status::Downloading,
             updated_at: String::new(),
+            download_rate: None,
+            peers_live: None,
+            pid: None,
         };
         Ok(PreparedDownload {
             torrent,
@@ -114,6 +118,21 @@ impl DownloadTask {
             recorder: StateRecorder::new(state, paths, STATE_WRITE_INTERVAL),
             lock,
         })
+    }
+
+    pub fn describe(path: &Path) -> Result<(String, String), String> {
+        let (_, torrent, _) = Self::read_torrent(path)?;
+        let info_hash = hex(&sha1(&torrent.info_raw).0);
+        Ok((torrent.info.name, info_hash))
+    }
+
+    fn read_torrent(path: &Path) -> Result<(Vec<u8>, TorrentFile, u64), String> {
+        let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let torrent = Self::parse_file(bytes.clone())
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let total_length = Self::validated_length(&torrent.info)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok((bytes, torrent, total_length))
     }
 
     fn piece_hashes(info: &Info) -> Vec<String> {
@@ -164,7 +183,7 @@ impl PreparedDownload {
         self,
         progress_tx: Sender<ProgressEvent>,
         mut shutdown: watch::Receiver<bool>,
-    ) {
+    ) -> Outcome {
         let Self {
             torrent,
             total_length,
@@ -190,12 +209,12 @@ impl PreparedDownload {
         });
 
         if already_have == pieces.len() {
-            recorder.record(&have, Status::Completed, Instant::now());
+            recorder.record(&have, Status::Completed, Live::default(), Instant::now());
             let _ = progress_tx.send(ProgressEvent::Completed);
-            return;
+            return Outcome::Completed;
         }
 
-        recorder.record(&have, Status::Downloading, Instant::now());
+        recorder.record(&have, Status::Downloading, Live::default(), Instant::now());
         let left = total_length
             - have
                 .get_available_pieces()
@@ -212,13 +231,26 @@ impl PreparedDownload {
 
         let _ = progress_tx.send(ProgressEvent::TrackerQuery);
 
-        let response = tokio::select! {
-            biased;
-            _ = shutdown.wait_for(|&stop| stop) => {
-                recorder.record(&have, Status::Stopped, Instant::now());
-                return;
+        let response = {
+            let started_request = tracker_request.with_event(Event::Started);
+            let mut started = std::pin::pin!(started_request.fetch_peer_info());
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|&stop| stop) => break None,
+                    response = &mut started => break Some(response),
+                    _ = tokio::time::sleep_until(recorder.next_write().into()) => {
+                        recorder.record(&have, Status::Downloading, Live::default(), Instant::now());
+                    }
+                }
             }
-            response = tracker_request.fetch_peer_info() => response,
+        };
+        let Some(response) = response else {
+            recorder.record(&have, Status::Stopped, Live::default(), Instant::now());
+            tracker_request
+                .announce_terminal(Event::Stopped, 0, left)
+                .await;
+            return Outcome::Stopped;
         };
 
         match response {
@@ -229,12 +261,12 @@ impl PreparedDownload {
                     count: ip_v4_peers.len(),
                 });
 
-                ConnectionManager::new(
+                let mut manager = ConnectionManager::new(
                     Swarm {
                         dialer: Dialer::new(layout, raw_info_hash, peer_id),
                         peers: &ip_v4_peers,
                         tracker_interval: peer_info.interval,
-                        tracker_request,
+                        tracker_request: tracker_request.clone(),
                     },
                     pieces,
                     storage,
@@ -242,23 +274,37 @@ impl PreparedDownload {
                     have,
                     recorder,
                     shutdown,
-                )
-                .download()
-                .await;
+                );
+                let outcome = manager.download().await;
+                let downloaded = manager.downloaded_bytes();
+                drop(manager);
+                let event = match outcome {
+                    Outcome::Completed => Some(Event::Completed),
+                    Outcome::Stopped => Some(Event::Stopped),
+                    Outcome::Failed(_) => None,
+                };
+                if let Some(event) = event {
+                    tracker_request
+                        .announce_terminal(event, downloaded, left - downloaded)
+                        .await;
+                }
+                outcome
             }
             Ok(TrackerResponse::Failure(reason)) => {
-                recorder.record(&have, Status::Failed, Instant::now());
-                tracing::info!("{:?}", reason);
+                let reason = format!("tracker refused the announce: {reason}");
+                recorder.record(&have, Status::Failed, Live::default(), Instant::now());
                 let _ = progress_tx.send(ProgressEvent::Failed {
-                    reason: format!("tracker refused the announce: {reason}"),
+                    reason: reason.clone(),
                 });
+                Outcome::Failed(reason)
             }
             Err(error) => {
-                recorder.record(&have, Status::Failed, Instant::now());
-                tracing::info!("{:?}", error);
+                let reason = format!("could not reach the tracker: {}", error.without_url());
+                recorder.record(&have, Status::Failed, Live::default(), Instant::now());
                 let _ = progress_tx.send(ProgressEvent::Failed {
-                    reason: format!("could not reach the tracker: {}", error.without_url()),
+                    reason: reason.clone(),
                 });
+                Outcome::Failed(reason)
             }
         }
     }
@@ -326,6 +372,8 @@ mod tests {
             state_dir: None,
             log_file: None,
             recheck: false,
+            headless: false,
+            detach: false,
         };
         DownloadTask::prepare(&args, state_dir.path())
     }

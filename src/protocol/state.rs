@@ -31,6 +31,12 @@ pub struct TorrentState {
     pub have: String,
     pub status: Status,
     pub updated_at: String,
+    #[serde(default)]
+    pub download_rate: Option<u64>,
+    #[serde(default)]
+    pub peers_live: Option<usize>,
+    #[serde(default)]
+    pub pid: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -98,6 +104,12 @@ pub fn now_rfc3339() -> String {
     humantime::format_rfc3339_seconds(SystemTime::now()).to_string()
 }
 
+#[derive(Default)]
+pub struct Live {
+    pub download_rate: Option<u64>,
+    pub peers_live: usize,
+}
+
 #[derive(Debug)]
 pub struct StateRecorder {
     state: TorrentState,
@@ -121,7 +133,7 @@ impl StateRecorder {
             .map_or_else(Instant::now, |last| last + self.interval)
     }
 
-    pub fn record(&mut self, have: &Bitfield, status: Status, now: Instant) {
+    pub fn record(&mut self, have: &Bitfield, status: Status, live: Live, now: Instant) {
         if status == Status::Downloading
             && self
                 .last_write
@@ -134,6 +146,9 @@ impl StateRecorder {
         self.state.have = have.to_hex();
         self.state.status = status;
         self.state.updated_at = now_rfc3339();
+        self.state.download_rate = live.download_rate;
+        self.state.peers_live = Some(live.peers_live);
+        self.state.pid = Some(std::process::id());
         if let Err(error) = save_atomic(&self.state, &self.paths) {
             tracing::warn!(%error, path = %self.paths.json.display(), "Cannot save torrent progress");
         }
@@ -155,15 +170,31 @@ mod tests {
         );
         let start = Instant::now();
         let mut have = Bitfield::new(12);
-        recorder.record(&have, Status::Downloading, start);
+        recorder.record(&have, Status::Downloading, Live::default(), start);
         fs::remove_file(&path).unwrap();
         have.set_downloaded(0);
-        recorder.record(&have, Status::Downloading, start + Duration::from_secs(1));
+        recorder.record(
+            &have,
+            Status::Downloading,
+            Live::default(),
+            start + Duration::from_secs(1),
+        );
         assert!(!path.exists());
-        recorder.record(&have, Status::Stopped, start + Duration::from_secs(2));
+        recorder.record(
+            &have,
+            Status::Stopped,
+            Live {
+                download_rate: Some(4096),
+                peers_live: 2,
+            },
+            start + Duration::from_secs(2),
+        );
         let state = load(&path).unwrap().unwrap();
         assert_eq!(state.status, Status::Stopped);
         assert_eq!(state.have, "8000");
+        assert_eq!(state.pid, Some(std::process::id()));
+        assert_eq!(state.download_rate, Some(4096));
+        assert_eq!(state.peers_live, Some(2));
     }
 
     fn sample() -> TorrentState {
@@ -178,6 +209,9 @@ mod tests {
             have: "8000".to_string(),
             status: Status::Downloading,
             updated_at: "2026-01-01T00:00:00Z".to_string(),
+            download_rate: None,
+            peers_live: None,
+            pid: None,
         }
     }
 
@@ -187,6 +221,29 @@ mod tests {
         let paths = StatePaths::new(dir.path(), "ab01");
         save_atomic(&sample(), &paths).unwrap();
         assert_eq!(load(&paths.json).unwrap(), Some(sample()));
+    }
+
+    #[test]
+    fn a_part_three_state_file_still_loads() {
+        let json = r#"{"version":1,"info_hash":"ab01","name":"n","destination":"/d","total_length":8,"piece_length":4,"piece_count":2,"have":"80","status":"stopped","updated_at":"2026-12-12T00:00:00Z"}"#;
+        assert_eq!(
+            serde_json::from_str::<TorrentState>(json).unwrap().pid,
+            None
+        );
+    }
+
+    #[test]
+    fn live_values_round_trip_through_json() {
+        let live = TorrentState {
+            download_rate: Some(2_048),
+            peers_live: Some(7),
+            pid: Some(4_242),
+            ..sample()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path(), "ab01");
+        save_atomic(&live, &paths).unwrap();
+        assert_eq!(load(&paths.json).unwrap(), Some(live));
     }
 
     #[test]
