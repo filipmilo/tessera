@@ -1,12 +1,14 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::{
     bencode::Bencode,
     bitfield::Bitfield,
     connection_manager::{ConnectionManager, Dialer, Swarm},
+    control::{SocketGuard, serve},
+    hub::Hub,
     piece_layout::PieceLayout,
     resume::{Expected, ResumePlan, plan_resume, recheck},
     state::{
@@ -20,11 +22,20 @@ use super::{
 };
 use crate::{cli::DownloadArgs, tui::ProgressEvent};
 use nanoid::nanoid;
-use tokio::sync::watch;
+use tokio::sync::{mpsc::UnboundedSender, watch};
 
 const HASH_LENGTH: usize = 20;
 
 pub struct DownloadTask;
+
+pub struct LockedDownload {
+    bytes: Vec<u8>,
+    torrent: TorrentFile,
+    total_length: u64,
+    info_hash: String,
+    paths: StatePaths,
+    lock: File,
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
@@ -35,6 +46,18 @@ pub enum Outcome {
 
 #[derive(Debug)]
 pub struct PreparedDownload {
+    session: DownloadSession,
+    socket_path: PathBuf,
+    lock: File,
+}
+
+pub struct RunningDownload {
+    socket: SocketGuard,
+    prepared: PreparedDownload,
+}
+
+#[derive(Debug)]
+struct DownloadSession {
     torrent: TorrentFile,
     total_length: u64,
     output_path: PathBuf,
@@ -42,22 +65,41 @@ pub struct PreparedDownload {
     pieces: Vec<String>,
     have: Bitfield,
     recorder: StateRecorder,
-    lock: File,
 }
 
 impl DownloadTask {
-    pub fn prepare(args: &DownloadArgs, state_dir: &Path) -> Result<PreparedDownload, String> {
-        let dest = &args.dest;
-        let (bytes, torrent, total_length) = Self::read_torrent(&args.torrent)?;
+    pub fn lock(torrent_path: &Path, state_dir: &Path) -> Result<LockedDownload, String> {
+        let (bytes, torrent, total_length) = Self::read_torrent(torrent_path)?;
         let info_hash = hex(&sha1(&torrent.info_raw).0);
         let paths = StatePaths::new(state_dir, &info_hash);
         let lock = acquire_lock(&paths.lock)?;
+        Ok(LockedDownload {
+            bytes,
+            torrent,
+            total_length,
+            info_hash,
+            paths,
+            lock,
+        })
+    }
+}
 
-        Self::ensure_directory(dest)?;
+impl LockedDownload {
+    pub fn prepare(self, args: &DownloadArgs) -> Result<PreparedDownload, String> {
+        let Self {
+            bytes,
+            torrent,
+            total_length,
+            info_hash,
+            paths,
+            lock,
+        } = self;
+        let dest = &args.dest;
+        DownloadTask::ensure_directory(dest)?;
         let destination = fs::canonicalize(dest)
             .map_err(|error| format!("cannot resolve destination {}: {error}", dest.display()))?;
         let output_path = Storage::root(dest, &torrent.info);
-        let pieces = Self::piece_hashes(&torrent.info);
+        let pieces = DownloadTask::piece_hashes(&torrent.info);
         let piece_count = pieces.len();
         let resume = plan_resume(
             load(&paths.json),
@@ -109,17 +151,22 @@ impl DownloadTask {
             pid: None,
         };
         Ok(PreparedDownload {
-            torrent,
-            total_length,
-            output_path,
-            storage,
-            pieces,
-            have,
-            recorder: StateRecorder::new(state, paths, STATE_WRITE_INTERVAL),
+            socket_path: paths.sock.clone(),
+            session: DownloadSession {
+                torrent,
+                total_length,
+                output_path,
+                storage,
+                pieces,
+                have,
+                recorder: StateRecorder::new(state, paths, STATE_WRITE_INTERVAL),
+            },
             lock,
         })
     }
+}
 
+impl DownloadTask {
     pub fn describe(path: &Path) -> Result<(String, String), String> {
         let (_, torrent, _) = Self::read_torrent(path)?;
         let info_hash = hex(&sha1(&torrent.info_raw).0);
@@ -179,9 +226,50 @@ impl DownloadTask {
 }
 
 impl PreparedDownload {
+    pub async fn serve(self, hub: Arc<Hub>) -> Result<RunningDownload, String> {
+        let path = &self.socket_path;
+        let socket = serve(path.clone(), hub)
+            .await
+            .map_err(|error| format!("cannot listen on {}: {error}", path.display()))?;
+        Ok(RunningDownload {
+            socket,
+            prepared: self,
+        })
+    }
+}
+
+impl RunningDownload {
+    pub fn publish_startup(&mut self) -> Result<(), String> {
+        let session = &mut self.prepared.session;
+        let status = if session.have.count() == session.pieces.len() {
+            Status::Completed
+        } else {
+            Status::Downloading
+        };
+        session.recorder.record_startup(&session.have, status)
+    }
+
     pub async fn run(
         self,
-        progress_tx: Sender<ProgressEvent>,
+        progress_tx: UnboundedSender<ProgressEvent>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Outcome {
+        let PreparedDownload {
+            session,
+            lock: _lock,
+            ..
+        } = self.prepared;
+        let socket = self.socket;
+        let outcome = session.run(progress_tx, shutdown).await;
+        socket.finish().await;
+        outcome
+    }
+}
+
+impl DownloadSession {
+    async fn run(
+        self,
+        progress_tx: UnboundedSender<ProgressEvent>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Outcome {
         let Self {
@@ -192,7 +280,6 @@ impl PreparedDownload {
             pieces,
             have,
             mut recorder,
-            lock: _lock,
         } = self;
         let layout = PieceLayout::new(torrent.info.piece_length, total_length);
         let already_have = have.count();
@@ -375,7 +462,7 @@ mod tests {
             headless: false,
             detach: false,
         };
-        DownloadTask::prepare(&args, state_dir.path())
+        DownloadTask::lock(torrent, state_dir.path())?.prepare(&args)
     }
 
     fn prepare(torrent: TorrentBytes) -> (tempfile::TempDir, Result<PreparedDownload, String>) {
@@ -451,9 +538,14 @@ mod tests {
         let (dir, result) = prepare(TorrentBytes::default());
         let prepared = result.unwrap();
 
-        assert_eq!(prepared.output_path, dir.path().join("out/payload.bin"));
         assert_eq!(
-            std::fs::metadata(&prepared.output_path).unwrap().len(),
+            prepared.session.output_path,
+            dir.path().join("out/payload.bin")
+        );
+        assert_eq!(
+            std::fs::metadata(&prepared.session.output_path)
+                .unwrap()
+                .len(),
             40_000
         );
     }
@@ -514,9 +606,12 @@ mod tests {
         });
 
         let prepared = result.unwrap();
-        assert_eq!(prepared.output_path, dir.path().join("out/payload.bin"));
         assert_eq!(
-            std::fs::metadata(prepared.output_path.join("a"))
+            prepared.session.output_path,
+            dir.path().join("out/payload.bin")
+        );
+        assert_eq!(
+            std::fs::metadata(prepared.session.output_path.join("a"))
                 .unwrap()
                 .len(),
             5

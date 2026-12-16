@@ -1,13 +1,16 @@
 use std::process::ExitCode;
-use std::sync::mpsc::{self, Receiver};
 
 use tokio::signal::{
     ctrl_c,
     unix::{SignalKind, signal},
 };
-use tokio::sync::watch;
+use tokio::sync::{
+    mpsc::{UnboundedReceiver, UnboundedSender},
+    watch,
+};
 
-use crate::protocol::download_task::{Outcome, PreparedDownload};
+use crate::detach::{acknowledge_start, startup_ack_requested};
+use crate::protocol::download_task::{Outcome, RunningDownload};
 use crate::tui::ProgressEvent;
 
 pub fn exit_code(outcome: &Outcome) -> ExitCode {
@@ -17,27 +20,36 @@ pub fn exit_code(outcome: &Outcome) -> ExitCode {
     }
 }
 
-pub async fn run_headless(prepared: PreparedDownload) -> Outcome {
-    let outcome = match signal(SignalKind::terminate()) {
-        Ok(terminate) => run_until_signal(prepared, terminate).await,
-        Err(error) => Outcome::Failed(format!("cannot listen for SIGTERM: {error}")),
-    };
+pub async fn run_headless(
+    mut prepared: RunningDownload,
+    progress_tx: UnboundedSender<ProgressEvent>,
+    progress_rx: UnboundedReceiver<ProgressEvent>,
+) -> Result<Outcome, String> {
+    let terminate = signal(SignalKind::terminate())
+        .map_err(|error| format!("cannot listen for SIGTERM: {error}"))?;
+    if startup_ack_requested() {
+        prepared.publish_startup()?;
+        acknowledge_start()?;
+    }
+
+    let outcome = run_until_signal(prepared, terminate, progress_tx, progress_rx).await;
 
     match &outcome {
         Outcome::Completed => tracing::info!("Download completed"),
         Outcome::Stopped => tracing::info!("Download stopped"),
         Outcome::Failed(reason) => tracing::error!("{reason}"),
     }
-    outcome
+    Ok(outcome)
 }
 
 async fn run_until_signal(
-    prepared: PreparedDownload,
+    prepared: RunningDownload,
     mut terminate: tokio::signal::unix::Signal,
+    progress_tx: UnboundedSender<ProgressEvent>,
+    progress_rx: UnboundedReceiver<ProgressEvent>,
 ) -> Outcome {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (progress_tx, progress_rx) = mpsc::channel();
-    let progress = tokio::task::spawn_blocking(move || log_progress(progress_rx));
+    let progress = tokio::spawn(log_progress(progress_rx));
     let mut download = std::pin::pin!(prepared.run(progress_tx, shutdown_rx));
 
     let outcome = tokio::select! {
@@ -60,9 +72,9 @@ async fn run_until_signal(
     outcome
 }
 
-fn log_progress(progress: Receiver<ProgressEvent>) {
+async fn log_progress(mut progress: UnboundedReceiver<ProgressEvent>) {
     let (mut downloaded, mut total, mut received) = (0, 0, 0usize);
-    for event in progress {
+    while let Some(event) = progress.recv().await {
         if let Some(line) = event.log_line() {
             tracing::info!("{line}");
         }

@@ -2,6 +2,7 @@ use std::fs::OpenOptions;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use clap::Parser;
@@ -9,8 +10,12 @@ use clap::Parser;
 use cli::{
     APP_NAME, Cli, Command, DownloadArgs, RunMode, StatusArgs, run_mode, state_dir_from_env,
 };
-use protocol::download_task::{DownloadTask, PreparedDownload};
+use protocol::{
+    download_task::{DownloadTask, RunningDownload},
+    hub::Hub,
+};
 
+mod attach;
 mod cli;
 mod detach;
 mod headless;
@@ -20,9 +25,14 @@ mod tui;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let result = match Cli::parse().command {
+    run(Cli::parse()).await
+}
+
+async fn run(cli: Cli) -> ExitCode {
+    let result = match cli.command {
         Command::Download(args) => download(args).await,
         Command::Status(args) => show_status(args),
+        Command::Attach(args) => attach::run(args).await,
     };
     match result {
         Ok(exit_code) => exit_code,
@@ -66,18 +76,25 @@ async fn download(args: DownloadArgs) -> Result<ExitCode, String> {
         RunMode::Headless => args.log_file.clone(),
         RunMode::Detach => return start_detached(&args, &state_dir),
     };
+    let locked = DownloadTask::lock(&args.torrent, &state_dir)?;
     let _log_guard = init_logging(log_path.as_deref())?;
-    let prepared = DownloadTask::prepare(&args, &state_dir).inspect_err(|message| {
+    let prepared = locked.prepare(&args).inspect_err(|message| {
         if log_path.is_some() {
             tracing::error!("{message}");
         }
     })?;
 
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let hub = Arc::new(Hub::spawn(event_rx));
+    let progress = hub.forward();
+    let prepared = prepared.serve(hub).await?;
     if mode == RunMode::Headless {
-        return Ok(headless::exit_code(&headless::run_headless(prepared).await));
+        return Ok(headless::exit_code(
+            &headless::run_headless(prepared, event_tx, progress).await?,
+        ));
     }
 
-    run_tui(prepared).await
+    run_tui(prepared, event_tx, progress).await
 }
 
 fn start_detached(args: &DownloadArgs, state_dir: &Path) -> Result<ExitCode, String> {
@@ -87,29 +104,41 @@ fn start_detached(args: &DownloadArgs, state_dir: &Path) -> Result<ExitCode, Str
     let argv = detach::detached_argv(args, state_dir, &cwd);
     let pid = detach::spawn_detached(argv)
         .map_err(|error| format!("cannot start detached download: {error}"))?;
-    println!("started {name} (pid {pid}); check with: {APP_NAME} status {info_hash}");
+    let custom_state_dir = args.state_dir.as_ref().map(|_| cwd.join(state_dir));
+    let tip = detach::status_tip(&info_hash, custom_state_dir.as_deref());
+    println!("started {name} (pid {pid}); check with: {tip}");
     Ok(ExitCode::SUCCESS)
 }
 
-async fn run_tui(prepared: PreparedDownload) -> Result<ExitCode, String> {
-    color_eyre::install().map_err(|error| error.to_string())?;
-    let (progress_tx, progress_rx) = std::sync::mpsc::channel::<tui::ProgressEvent>();
-    let mut terminal = ratatui::try_init().map_err(|error| error.to_string())?;
+async fn run_tui(
+    prepared: RunningDownload,
+    progress_tx: tokio::sync::mpsc::UnboundedSender<tui::ProgressEvent>,
+    progress_rx: tokio::sync::mpsc::UnboundedReceiver<tui::ProgressEvent>,
+) -> Result<ExitCode, String> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(prepared.run(progress_tx, shutdown_rx));
-    let outcome = tui::app::App::new(progress_rx, Instant::now()).run(&mut terminal);
-    ratatui::restore();
+    let outcome = run_dashboard(tui::app::App::new(progress_rx, Instant::now()));
     let _ = shutdown_tx.send(true);
     task.await.map_err(|error| error.to_string())?;
 
-    let summary = outcome.map_err(|error| error.to_string())?;
-    summary.lines().iter().for_each(|line| println!("{line}"));
+    outcome.map(show_summary)
+}
 
-    Ok(if summary.reason.is_failure() {
+fn run_dashboard(mut app: tui::app::App) -> Result<tui::summary::Summary, String> {
+    color_eyre::install().map_err(|error| error.to_string())?;
+    let mut terminal = ratatui::try_init().map_err(|error| error.to_string())?;
+    let outcome = app.run(&mut terminal);
+    ratatui::restore();
+    outcome.map_err(|error| error.to_string())
+}
+
+fn show_summary(summary: tui::summary::Summary) -> ExitCode {
+    summary.lines().iter().for_each(|line| println!("{line}"));
+    if summary.reason.is_failure() {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
-    })
+    }
 }
 
 fn log_path(args: &DownloadArgs, state_dir: &Path) -> std::path::PathBuf {

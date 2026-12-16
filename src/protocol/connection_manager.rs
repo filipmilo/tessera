@@ -108,7 +108,7 @@ pub struct ConnectionManager {
 
     storage: Storage,
 
-    progress_tx: std::sync::mpsc::Sender<crate::tui::ProgressEvent>,
+    progress_tx: mpsc::UnboundedSender<ProgressEvent>,
 
     piece_availability: PieceSelection,
     requested_pieces: HashSet<u32>,
@@ -121,7 +121,7 @@ impl ConnectionManager {
         swarm: Swarm<'_>,
         piece_hashes: Vec<String>,
         storage: Storage,
-        progress_tx: std::sync::mpsc::Sender<ProgressEvent>,
+        progress_tx: mpsc::UnboundedSender<ProgressEvent>,
         have: Bitfield,
         state: StateRecorder,
         shutdown: watch::Receiver<bool>,

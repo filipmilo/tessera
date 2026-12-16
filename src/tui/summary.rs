@@ -6,6 +6,8 @@ use super::stats::{format_bytes, format_duration, format_rate};
 pub enum ExitReason {
     Completed,
     Quit,
+    Detached,
+    Disconnected,
     Failed(String),
 }
 
@@ -30,6 +32,8 @@ impl Summary {
         let (headline, destination) = match &self.reason {
             ExitReason::Completed => ("Download complete".to_string(), "Saved to"),
             ExitReason::Quit => ("Cancelled by user".to_string(), "Partial file"),
+            ExitReason::Detached => ("Detached; the download keeps running".to_string(), "Output"),
+            ExitReason::Disconnected => ("The download is no longer running".to_string(), "Output"),
             ExitReason::Failed(reason) => (format!("Download failed — {reason}"), "Partial file"),
         };
 

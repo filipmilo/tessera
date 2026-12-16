@@ -18,7 +18,7 @@
   - `#[derive(Serialize, Deserialize)]` on `ProgressEvent`, `PeerRow`, `PeerPhase` (keep existing derives; add `Clone` to `ProgressEvent`)
   - `pub fn encode_line(event: &ProgressEvent) -> String` (JSON + `\n`); `pub fn decode_line(line: &str) -> Result<ProgressEvent, String>`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```rust
 #[test]
@@ -38,8 +38,8 @@ fn every_event_kind_round_trips() {
 }
 ```
 
-- [ ] **Step 2–4:** run (FAIL) → implement → run (PASS).
-- [ ] **Step 5: Commit** `feat: serialise progress events as JSON lines`
+- [x] **Step 2–4:** run (FAIL) → implement → run (PASS).
+- [x] **Step 5: Commit** `feat: serialise progress events as JSON lines`
 
 ### Task 5.2: Event hub with snapshot
 
@@ -55,7 +55,7 @@ fn every_event_kind_round_trips() {
   - `pub struct Hub { snapshot: Arc<Mutex<Snapshot>>, tx: tokio::sync::broadcast::Sender<ProgressEvent> }` with `pub fn spawn(rx: UnboundedReceiver<ProgressEvent>) -> Hub` (a task applies each event to the snapshot, then broadcasts) and `pub fn subscribe(&self) -> (Vec<ProgressEvent>, broadcast::Receiver<ProgressEvent>)` (taken under the same lock, so nothing falls between snapshot and stream). Broadcast capacity 1024.
   - The local TUI subscribes like any client, through a forwarder into an `UnboundedSender` feeding `App`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -88,8 +88,8 @@ async fn a_subscriber_gets_the_snapshot_then_live_events() {
 }
 ```
 
-- [ ] **Step 2–4:** run (FAIL) → implement → run `cargo test` (PASS). Manual: the local TUI still behaves exactly as before.
-- [ ] **Step 5: Commit** `refactor: route progress events through a snapshotting hub`
+- [x] **Step 2–4:** run (FAIL) → implement → run `cargo test` (PASS). Manual: the local TUI still behaves exactly as before.
+- [x] **Step 5: Commit** `refactor: route progress events through a snapshotting hub`
 
 ### Task 5.3: Control socket server
 
@@ -103,7 +103,7 @@ async fn a_subscriber_gets_the_snapshot_then_live_events() {
   - `pub async fn serve(path: PathBuf, hub: Arc<Hub>) -> std::io::Result<SocketGuard>` — removes a stale file at `path` (safe: the caller holds the torrent lock), binds `tokio::net::UnixListener`, spawns an accept loop; each client task writes `replay` lines then live lines; on `RecvError::Lagged` it writes a fresh `replay`; on any write error the client task ends quietly
   - Every download (TUI or headless) calls `serve` after `prepare` and keeps the guard alive until it returns
 
-- [ ] **Step 1: Write the failing tests** (tokio tests in a `tempfile::tempdir()`)
+- [x] **Step 1: Write the failing tests** (tokio tests in a `tempfile::tempdir()`)
 
 ```rust
 #[tokio::test]
@@ -143,8 +143,8 @@ async fn a_stale_socket_file_is_replaced() {
 }
 ```
 
-- [ ] **Step 2–4:** run (FAIL) → implement → run (PASS).
-- [ ] **Step 5: Commit** `feat: stream progress to attached clients over a Unix socket`
+- [x] **Step 2–4:** run (FAIL) → implement → run (PASS).
+- [x] **Step 5: Commit** `feat: stream progress to attached clients over a Unix socket`
 
 ### Task 5.4: `attach` command
 
@@ -160,7 +160,7 @@ async fn a_stale_socket_file_is_replaced() {
   - `ExitReason::Detached` (set when `Esc` is pressed in attach mode) and `ExitReason::Disconnected` (set when `try_recv` reports `Disconnected` without a prior `Completed`); `App::new_attached(rx, started_at)` sets a flag so `Esc` yields `Detached`, not `Quit`; summaries read "Detached; the download keeps running" and "The download is no longer running"
   - `attach` connects to `paths.sock`, a reader task decodes lines into an `UnboundedSender`, `App::run` draws; the download is never signalled
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -189,9 +189,9 @@ fn a_closed_stream_without_completion_reads_as_disconnected() {
 }
 ```
 
-- [ ] **Step 2–4:** run (FAIL) → implement → run `cargo test` (PASS).
-- [ ] **Step 5: Manual (spec "done when"):** `download <debian> --detach`, `attach` shows peers and the event log; `Esc` returns to the shell and `status` still shows it downloading; attach again works; two terminals can attach at once; when it completes, the attached TUI shows the completed summary.
-- [ ] **Step 6: Commit** `feat: attach the TUI to a running download`
+- [x] **Step 2–4:** run (FAIL) → implement → run `cargo test` (PASS).
+- [x] **Step 5: Manual (spec "done when"):** `download <debian> --detach`, `attach` shows peers and the event log; `Esc` returns to the shell and `status` still shows it downloading; attach again works; two terminals can attach at once; when it completes, the attached TUI shows the completed summary.
+- [x] **Step 6: Commit** `feat: attach the TUI to a running download`
 
 ## Verification
 
@@ -216,11 +216,11 @@ Run after the last task, from a clean build. Every check must pass before shippi
 
 ## Definition of Done
 
-- [ ] Tasks 5.1–5.4 are complete, each its own commit.
-- [ ] Every Verification check passed; output in the PR body.
-- [ ] Review Focus #5 is covered by `a_client_that_disconnects_does_not_stop_the_server` and verification step 7.
-- [ ] The local TUI (plain `download` in a terminal) behaves exactly as in Plan 04 (one run in the evidence).
-- [ ] No `std::sync::mpsc` remains in the progress path (`grep -rn "std::sync::mpsc" src` is empty).
+- [x] Tasks 5.1–5.4 are complete, each its own commit.
+- [x] Every Verification check passed; output in the PR body.
+- [x] Review Focus #5 is covered by `a_client_that_disconnects_does_not_stop_the_server` and verification step 7.
+- [x] The local TUI (plain `download` in a terminal) behaves exactly as in Plan 04 (one run in the evidence).
+- [x] No `std::sync::mpsc` remains in the progress path (`grep -rn "std::sync::mpsc" src` is empty).
 
 ## Ship
 

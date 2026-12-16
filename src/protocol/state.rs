@@ -45,7 +45,6 @@ pub struct StatePaths {
     pub tmp: PathBuf,
     pub torrent: PathBuf,
     pub lock: PathBuf,
-    #[expect(dead_code)]
     pub sock: PathBuf,
 }
 
@@ -142,6 +141,28 @@ impl StateRecorder {
             return;
         }
 
+        if let Err(error) = self.write(have, status, live, now) {
+            tracing::warn!(%error, path = %self.paths.json.display(), "Cannot save torrent progress");
+        }
+    }
+
+    pub fn record_startup(&mut self, have: &Bitfield, status: Status) -> Result<(), String> {
+        self.write(have, status, Live::default(), Instant::now())
+            .map_err(|error| {
+                format!(
+                    "cannot save initial state {}: {error}",
+                    self.paths.json.display()
+                )
+            })
+    }
+
+    fn write(
+        &mut self,
+        have: &Bitfield,
+        status: Status,
+        live: Live,
+        now: Instant,
+    ) -> io::Result<()> {
         self.last_write = Some(now);
         self.state.have = have.to_hex();
         self.state.status = status;
@@ -149,9 +170,7 @@ impl StateRecorder {
         self.state.download_rate = live.download_rate;
         self.state.peers_live = Some(live.peers_live);
         self.state.pid = Some(std::process::id());
-        if let Err(error) = save_atomic(&self.state, &self.paths) {
-            tracing::warn!(%error, path = %self.paths.json.display(), "Cannot save torrent progress");
-        }
+        save_atomic(&self.state, &self.paths)
     }
 }
 

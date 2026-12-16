@@ -18,6 +18,8 @@ pub enum Command {
     Download(DownloadArgs),
     #[command(about = "Show saved download status")]
     Status(StatusArgs),
+    #[command(about = "Attach the TUI to a running download")]
+    Attach(AttachArgs),
 }
 
 #[derive(Args, Clone)]
@@ -62,6 +64,13 @@ pub struct StatusArgs {
     pub query: Option<String>,
     #[arg(long)]
     pub json: bool,
+    #[arg(long, value_name = "DIR", help = state_dir_help())]
+    pub state_dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct AttachArgs {
+    pub query: Option<String>,
     #[arg(long, value_name = "DIR", help = state_dir_help())]
     pub state_dir: Option<PathBuf>,
 }
