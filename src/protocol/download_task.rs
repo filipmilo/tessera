@@ -1,12 +1,12 @@
 use std::fmt::Display;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use super::{
     bencode::Bencode,
     connection_manager::{ConnectionManager, Dialer},
-    file_serializer::FileSerializer,
     piece_layout::PieceLayout,
+    storage::Storage,
     torrent_file::{Info, TorrentFile},
     tracker::{TrackerRequest, TrackerResponse},
     utils::sha1,
@@ -23,7 +23,7 @@ pub struct PreparedDownload {
     torrent: TorrentFile,
     total_length: u64,
     output_path: PathBuf,
-    serializer: FileSerializer,
+    storage: Storage,
 }
 
 impl DownloadTask {
@@ -36,15 +36,15 @@ impl DownloadTask {
 
         Self::ensure_directory(dest)?;
 
-        let output_path = dest.join(&torrent.info.name);
-        let serializer = FileSerializer::new(&output_path, torrent.info.piece_length, total_length)
+        let output_path = Storage::root(dest, &torrent.info);
+        let storage = Storage::create(dest, &torrent.info)
             .map_err(|error| format!("{}: {error}", output_path.display()))?;
 
         Ok(PreparedDownload {
             torrent,
             total_length,
             output_path,
-            serializer,
+            storage,
         })
     }
 
@@ -55,19 +55,10 @@ impl DownloadTask {
     }
 
     fn validated_length(info: &Info) -> Result<u64, String> {
-        let total_length = info
-            .length
-            .filter(|_| info.files.is_none())
-            .ok_or("multi-file torrents are not supported yet")?;
+        let total_length = info.total_length();
 
-        match (
-            total_length,
-            info.piece_length,
-            Self::is_plain_file_name(&info.name),
-        ) {
-            (0, _, _) => Err("the torrent has no content".to_string()),
-            (_, 0, _) => Err("the torrent has a zero piece length".to_string()),
-            (_, _, false) => Err(format!("unsafe file name {:?}", info.name)),
+        match total_length {
+            0 => Err("the torrent has no content".to_string()),
             _ if !Self::has_matching_piece_hashes(info, total_length) => {
                 Err("the piece hashes do not match the torrent length".to_string())
             }
@@ -80,15 +71,6 @@ impl DownloadTask {
         let expected_count = total_length.div_ceil(info.piece_length);
         hashes.remainder().is_empty()
             && u32::try_from(hashes.len()).is_ok_and(|count| u64::from(count) == expected_count)
-    }
-
-    fn is_plain_file_name(name: &str) -> bool {
-        let mut components = Path::new(name).components();
-
-        matches!(
-            (components.next(), components.next()),
-            (Some(Component::Normal(only)), None) if only == name
-        )
     }
 
     fn ensure_directory(dest: &Path) -> Result<(), String> {
@@ -108,7 +90,7 @@ impl PreparedDownload {
             torrent,
             total_length,
             output_path,
-            serializer,
+            storage,
         } = self;
 
         tracing::info!(
@@ -164,7 +146,7 @@ impl PreparedDownload {
                     pieces,
                     peer_info.interval,
                     tracker_request,
-                    serializer,
+                    storage,
                     progress_tx,
                 )
                 .download()
@@ -255,6 +237,33 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires VERIFY_TORRENT and VERIFY_DEST for a completed download"]
+    fn rehash_downloaded_torrent() {
+        let torrent_path = PathBuf::from(std::env::var_os("VERIFY_TORRENT").unwrap());
+        let dest = PathBuf::from(std::env::var_os("VERIFY_DEST").unwrap());
+        let torrent = DownloadTask::parse_file(std::fs::read(torrent_path).unwrap()).unwrap();
+        DownloadTask::validated_length(&torrent.info).unwrap();
+
+        assert!(
+            Storage::files_match(&dest, &torrent.info),
+            "downloaded files are missing or have the wrong length"
+        );
+        let mut storage = Storage::create(&dest, &torrent.info).unwrap();
+        torrent
+            .info
+            .pieces
+            .chunks_exact(HASH_LENGTH)
+            .enumerate()
+            .for_each(|(index, expected)| {
+                let piece = storage
+                    .read_piece(index as u32)
+                    .unwrap_or_else(|error| panic!("cannot read piece {index}: {error}"));
+                let (actual, _) = sha1(&piece);
+                assert_eq!(actual, expected, "piece {index} has the wrong SHA-1");
+            });
+    }
+
+    #[test]
     fn preparing_a_missing_torrent_names_the_path() {
         let err = DownloadTask::prepare(Path::new("/nope/x.torrent"), Path::new(".")).unwrap_err();
 
@@ -331,26 +340,52 @@ mod tests {
     }
 
     #[test]
-    fn a_multi_file_torrent_is_rejected_with_the_path() {
+    fn a_torrent_without_a_file_layout_is_rejected_with_the_path() {
         let err = rejection(TorrentBytes {
             length: None,
             ..TorrentBytes::default()
         });
 
         assert!(err.contains("sample.torrent"), "{err}");
-        assert!(err.contains("multi-file"), "{err}");
+        assert!(err.contains(r#"neither "length" nor "files""#), "{err}");
     }
 
     #[test]
-    fn a_real_multi_file_torrent_is_rejected_as_multi_file() {
-        let err = rejection(TorrentBytes {
+    fn a_multi_file_torrent_creates_its_files_under_the_output_root() {
+        let (dir, result) = prepare(TorrentBytes {
             length: None,
             files: true,
+            hash_bytes: HASH_LENGTH,
             ..TorrentBytes::default()
         });
 
-        assert!(err.contains("sample.torrent"), "{err}");
-        assert!(err.contains("multi-file"), "{err}");
+        let prepared = result.unwrap();
+        assert_eq!(prepared.output_path, dir.path().join("out/payload.bin"));
+        assert_eq!(
+            std::fs::metadata(prepared.output_path.join("a"))
+                .unwrap()
+                .len(),
+            5
+        );
+    }
+
+    #[test]
+    fn preparing_into_an_unwritable_destination_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("ro");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::set_permissions(&dest, PermissionsExt::from_mode(0o500)).unwrap();
+        if std::fs::File::create(dest.join("probe")).is_ok() {
+            return;
+        }
+
+        let torrent_path = dir.path().join("sample.torrent");
+        std::fs::write(&torrent_path, TorrentBytes::default().encode()).unwrap();
+        let error = DownloadTask::prepare(&torrent_path, &dest).unwrap_err();
+
+        assert!(error.contains(&dest.display().to_string()), "{error}");
     }
 
     #[test]
@@ -384,7 +419,8 @@ mod tests {
                     ..TorrentBytes::default()
                 });
 
-                assert!(err.contains("unsafe file name"), "{name}: {err}");
+                assert!(err.contains("Unsafe path segment"), "{name}: {err}");
+                assert!(err.contains(name), "{name}: {err}");
             });
     }
 

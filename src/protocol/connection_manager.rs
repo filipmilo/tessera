@@ -10,9 +10,9 @@ use super::{
     constants::{
         END_GAME_PIECE_THRESHOLD, MIN_ANNOUNCE_GAP, PEER_FLOOR, ROSTER_CAP, TARGET_LIVE_PEERS,
     },
-    file_serializer::FileSerializer,
     peer_roster::{Lifecycle, Roster},
     piece_layout::PieceLayout,
+    storage::Storage,
     tracker::{Peer, TrackerRequest, TrackerResponse},
     utils::sha1,
 };
@@ -144,7 +144,7 @@ pub struct ConnectionManager {
     rx: mpsc::Receiver<ManagerMessage>,
     tx: mpsc::Sender<ManagerMessage>,
 
-    serializer: FileSerializer,
+    storage: Storage,
 
     progress_tx: std::sync::mpsc::Sender<crate::tui::ProgressEvent>,
 
@@ -161,7 +161,7 @@ impl ConnectionManager {
         piece_hashes: Vec<String>,
         tracker_interval: u64,
         tracker_request: TrackerRequest,
-        serializer: FileSerializer,
+        storage: Storage,
         progress_tx: std::sync::mpsc::Sender<crate::tui::ProgressEvent>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<ManagerMessage>(100);
@@ -186,7 +186,7 @@ impl ConnectionManager {
             dialer,
             announce_tx,
             piece_hashes,
-            serializer,
+            storage,
             progress_tx,
             bitfield: Bitfield::new(piece_num),
             roster: Roster::from(peers),
@@ -409,23 +409,25 @@ impl ConnectionManager {
                     return false;
                 }
 
-                if self.serializer.save_piece(index as u64, piece).is_ok() {
-                    self.bitfield.set_downloaded(index as usize);
-                    self.requested_pieces.remove(&index);
-                    self.piece_availability.increment_download_count();
-                    self.finalize_piece(index, &from);
-
-                    let _ = self.progress_tx.send(ProgressEvent::PieceDownloaded);
-
-                    if self.bitfield.is_completed() {
-                        let _ = self.progress_tx.send(ProgressEvent::Completed);
-
-                        return true;
-                    }
-
-                    self.fill_request_slots();
+                if let Err(error) = self.storage.write_piece(index, &piece) {
+                    let _ = self.progress_tx.send(ProgressEvent::Failed {
+                        reason: format!("cannot write piece {index}: {error}"),
+                    });
+                    return true;
                 }
 
+                self.bitfield.set_downloaded(index as usize);
+                self.requested_pieces.remove(&index);
+                self.piece_availability.increment_download_count();
+                self.finalize_piece(index, &from);
+                let _ = self.progress_tx.send(ProgressEvent::PieceDownloaded);
+
+                if self.bitfield.is_completed() {
+                    let _ = self.progress_tx.send(ProgressEvent::Completed);
+                    return true;
+                }
+
+                self.fill_request_slots();
                 self.publish_peers();
 
                 false

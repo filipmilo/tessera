@@ -20,7 +20,7 @@
   - `impl Info { pub fn total_length(&self) -> u64; pub fn files(&self) -> Vec<FileEntry> }` — `files()` returns `[FileEntry { length, path: vec![name] }]` for `Single`, and the entries with `name` prepended for `Multi`, so callers join every path onto `dest` the same way
   - `pub fn validate_segment(segment: &str) -> Result<(), String>`; `Info::try_from` calls it on `name` and every path segment and rejects the torrent with the offending entry in the message
 
-- [ ] **Step 1: Write the failing tests** (fixtures are literal bencode; the 20-byte `pieces` value can be `20:aaaaaaaaaaaaaaaaaaaa`)
+- [x] **Step 1: Write the failing tests** (fixtures are literal bencode; the 20-byte `pieces` value can be `20:aaaaaaaaaaaaaaaaaaaa`)
 
 ```rust
 const MULTI: &[u8] = b"d5:filesld6:lengthi3e4:pathl1:a5:x.txteed6:lengthi5e4:pathl5:y.binee\
@@ -58,10 +58,10 @@ fn a_torrent_with_a_dotdot_path_is_rejected_naming_the_entry() {
 
 `parse_info` is a test helper: `Bencode::decode_dict(bytes.to_vec())` then `Info::try_from`.
 
-- [ ] **Step 2: Run `cargo test torrent_file::tests` — expect FAIL.**
-- [ ] **Step 3: Implement.** `files` is a list (`try_into_list`), each element a dict whose `path` is a list of strings.
-- [ ] **Step 4: Run `cargo test` — expect PASS (fix call sites of `info.length` by switching to `total_length()`).**
-- [ ] **Step 5: Commit** `feat: parse multi-file metainfo and reject unsafe paths`
+- [x] **Step 2: Run `cargo test torrent_file::tests` — expect FAIL.**
+- [x] **Step 3: Implement.** `files` is a list (`try_into_list`), each element a dict whose `path` is a list of strings.
+- [x] **Step 4: Run `cargo test` — expect PASS (fix call sites of `info.length` by switching to `total_length()`).**
+- [x] **Step 5: Commit** `feat: parse multi-file metainfo and reject unsafe paths`
 
 ### Task 2.2: Piece-to-file span mapping
 
@@ -73,7 +73,7 @@ fn a_torrent_with_a_dotdot_path_is_rejected_naming_the_entry() {
   - `#[derive(Debug, PartialEq)] pub struct Span { pub file: usize, pub file_offset: u64, pub range: std::ops::Range<usize> }`
   - `pub fn spans(file_lengths: &[u64], offset: u64, len: usize) -> Vec<Span>` — `range` indexes into the piece buffer; zero-length files never produce a span
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -109,10 +109,10 @@ fn spans_always_cover_the_whole_piece() {
 }
 ```
 
-- [ ] **Step 2: Run `cargo test storage::tests` — expect FAIL.**
-- [ ] **Step 3: Implement** as a fold over running file start offsets, intersecting `[offset, offset+len)` with each file's `[start, start+length)`.
-- [ ] **Step 4: Run `cargo test storage::tests` — expect PASS.**
-- [ ] **Step 5: Commit** `feat: map piece byte ranges onto files`
+- [x] **Step 2: Run `cargo test storage::tests` — expect FAIL.**
+- [x] **Step 3: Implement** as a fold over running file start offsets, intersecting `[offset, offset+len)` with each file's `[start, start+length)`.
+- [x] **Step 4: Run `cargo test storage::tests` — expect PASS.**
+- [x] **Step 5: Commit** `feat: map piece byte ranges onto files`
 
 ### Task 2.3: Storage that writes and reads pieces across files
 
@@ -127,7 +127,7 @@ fn spans_always_cover_the_whole_piece() {
   - `impl Storage { pub fn create(dest: &Path, info: &Info) -> std::io::Result<Self>; pub fn write_piece(&mut self, index: u32, piece: &[u8]) -> std::io::Result<()>; pub fn read_piece(&mut self, index: u32) -> std::io::Result<Vec<u8>>; pub fn root(dest: &Path, info: &Info) -> PathBuf; pub fn files_match(dest: &Path, info: &Info) -> bool }`
   - `create` makes parent dirs and opens each file read+write without truncating, then `set_len` to its full length (sparse). `files_match` is true when every file exists with its expected length (used by Part 3).
 
-- [ ] **Step 1: Write the failing tests** (use `tempfile::tempdir()` and the `MULTI` fixture's `Info`, piece length 4, total 8)
+- [x] **Step 1: Write the failing tests** (use `tempfile::tempdir()` and the `MULTI` fixture's `Info`, piece length 4, total 8)
 
 ```rust
 #[test]
@@ -166,10 +166,10 @@ fn files_match_detects_a_truncated_file() {
 }
 ```
 
-- [ ] **Step 2: Run `cargo test storage::tests` — expect FAIL.**
-- [ ] **Step 3: Implement**, with `layout.offset(index)` and `layout.piece_size(index)` feeding `spans`.
-- [ ] **Step 4: Run `cargo test` — expect PASS.**
-- [ ] **Step 5: Commit** `feat: storage writes and reads pieces across multiple files`
+- [x] **Step 2: Run `cargo test storage::tests` — expect FAIL.**
+- [x] **Step 3: Implement**, with `layout.offset(index)` and `layout.piece_size(index)` feeding `spans`.
+- [x] **Step 4: Run `cargo test` — expect PASS.**
+- [x] **Step 5: Commit** `feat: storage writes and reads pieces across multiple files`
 
 ### Task 2.4: Wire storage into the download
 
@@ -180,7 +180,7 @@ fn files_match_detects_a_truncated_file() {
 - Consumes: `Storage` (2.3), `Info::total_length` (2.1)
 - Produces: `PreparedDownload` holds `Storage`; `Started.output_path` is `Storage::root(dest, info)` as a display string; the tracker's `left` is `total_length()`.
 
-- [ ] **Step 1: Write the failing test** in `download_task.rs`
+- [x] **Step 1: Write the failing test** in `download_task.rs`
 
 ```rust
 #[test]
@@ -198,15 +198,15 @@ fn preparing_into_an_unwritable_destination_is_an_error() {
 
 `SINGLE_FILE_TORRENT` is a literal bencoded metainfo with `announce` and the single-file `info` from Task 2.1. The `probe` line skips the test when it runs as root, where permissions are not enforced.
 
-- [ ] **Step 2: Run `cargo test` — expect FAIL.**
-- [ ] **Step 3: Implement the wiring.** Remove every remaining "multi file not supported" path.
-- [ ] **Step 4: Run `cargo test` — expect PASS. Manual end-to-end: take `MULTI_TORRENT` from the overview's Reference data (ask the user if it is not set), download it with `-d /tmp/multi`, and confirm every file is present at its full length; then confirm a single-file torrent still downloads.**
-- [ ] **Step 5: Add the on-disk verifier** used by every later plan's verification: an `#[ignore]`d test
+- [x] **Step 2: Run `cargo test` — expect FAIL.**
+- [x] **Step 3: Implement the wiring.** Remove every remaining "multi file not supported" path.
+- [x] **Step 4: Run `cargo test` — expect PASS. Manual end-to-end: take `MULTI_TORRENT` from the overview's Reference data (ask the user if it is not set), download it with `-d /tmp/multi`, and confirm every file is present at its full length; then confirm a single-file torrent still downloads.**
+- [x] **Step 5: Add the on-disk verifier** used by every later plan's verification: an `#[ignore]`d test
   `rehash_downloaded_torrent` in `download_task.rs` that reads env vars `VERIFY_TORRENT` and `VERIFY_DEST`, parses the
   metainfo, opens `Storage::create(dest, &info)`, and asserts every piece's SHA-1 from `read_piece` equals the
   metainfo hash, printing the first mismatching index on failure. Run it:
   `VERIFY_TORRENT=<t> VERIFY_DEST=/tmp/multi cargo test rehash_downloaded_torrent -- --ignored` — expect PASS.
-- [ ] **Step 6: Commit** `feat: download multi-file torrents`
+- [x] **Step 6: Commit** `feat: download multi-file torrents`
 
 ## Verification
 
@@ -230,11 +230,11 @@ Run after the last task, from a clean build. Every check must pass before shippi
 
 ## Definition of Done
 
-- [ ] Tasks 2.1–2.4 are complete, each its own commit.
-- [ ] Every Verification check passed; output in the PR body.
-- [ ] `file_serializer.rs` is deleted; no "not supported" multi-file messages remain (`grep -rni "not supported" src`).
-- [ ] `rehash_downloaded_torrent` exists and is documented in the PR body as the verifier for later plans.
-- [ ] Review Focus #2 is covered by `preparing_into_an_unwritable_destination_is_an_error`.
+- [x] Tasks 2.1–2.4 are complete, each its own commit.
+- [x] Every Verification check passed; output in the PR body.
+- [x] `file_serializer.rs` is deleted; no "not supported" multi-file messages remain (`grep -rni "not supported" src`).
+- [x] `rehash_downloaded_torrent` exists and is documented in the PR body as the verifier for later plans.
+- [x] Review Focus #2 is covered by `preparing_into_an_unwritable_destination_is_an_error`.
 
 ## Ship
 
