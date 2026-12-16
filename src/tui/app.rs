@@ -67,8 +67,7 @@ impl App {
                     self.events.push(format!("Tracker returned {count} peers"));
                 }
                 ProgressEvent::PeersDiscovered { count } => {
-                    self.events
-                        .push(format!("Re-announced, {count} new peers"));
+                    self.events.push(format!("Re-announced, {count} new peers"));
                 }
                 ProgressEvent::PieceDownloaded => {
                     self.downloaded += 1;
@@ -82,6 +81,9 @@ impl App {
                     self.events.push("Entered end game mode".to_string());
                 }
                 ProgressEvent::Completed => self.exit_reason = Some(ExitReason::Completed),
+                ProgressEvent::Failed { reason } => {
+                    self.exit_reason = Some(ExitReason::Failed(reason))
+                }
             }
         }
     }
@@ -96,7 +98,7 @@ impl App {
 
     pub fn summary(&self, now: Instant) -> Summary {
         Summary {
-            reason: self.exit_reason.unwrap_or(ExitReason::Quit),
+            reason: self.exit_reason.clone().unwrap_or(ExitReason::Quit),
             downloaded_pieces: self.downloaded,
             total_pieces: self.total_pieces,
             bytes: self.throughput.total_bytes(),
@@ -397,6 +399,29 @@ mod tests {
         assert_eq!(app.exit_reason, Some(ExitReason::Quit));
     }
 
+    #[test]
+    fn a_failed_event_ends_the_app_with_the_reason() {
+        let (tx, rx) = channel();
+        let mut app = App::new(rx, Instant::now());
+        tx.send(ProgressEvent::Failed {
+            reason: "tracker refused".into(),
+        })
+        .unwrap();
+
+        app.apply_pending_events(Instant::now());
+
+        assert_eq!(
+            app.exit_reason,
+            Some(ExitReason::Failed("tracker refused".to_string()))
+        );
+        assert!(
+            app.summary(Instant::now())
+                .lines()
+                .iter()
+                .any(|line| line.contains("tracker refused"))
+        );
+    }
+
     fn rendered_text(app: &App, now: Instant, width: u16, height: u16) -> String {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
@@ -503,8 +528,7 @@ mod tests {
     }
 
     fn app_showing(peers: Vec<PeerRow>) -> (App, Instant) {
-        let (mut app, _tx, start) =
-            app_with_events(vec![started(), ProgressEvent::Peers(peers)]);
+        let (mut app, _tx, start) = app_with_events(vec![started(), ProgressEvent::Peers(peers)]);
 
         app.apply_pending_events(start);
 

@@ -49,8 +49,8 @@ impl Roster {
         peers.iter().fold(Vec::new(), |mut fresh, peer| {
             let address = peer.address();
 
-            let seen = self.knows(&address)
-                || fresh.iter().any(|held: &Peer| held.address() == address);
+            let seen =
+                self.knows(&address) || fresh.iter().any(|held: &Peer| held.address() == address);
 
             if !seen {
                 fresh.push(peer.clone());
@@ -296,21 +296,35 @@ mod tests {
             handle("3.3.3.3:6881", false, Some(9), 10),
         ]));
 
-        assert_eq!(order(&rows), vec!["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]);
+        assert_eq!(
+            order(&rows),
+            vec!["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]
+        );
     }
 
     #[test]
     fn working_peers_sort_above_the_dead_tail() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881", "4.4.4.4:6881"]));
+        let mut roster = Roster::from(&peers(&[
+            "1.1.1.1:6881",
+            "2.2.2.2:6881",
+            "3.3.3.3:6881",
+            "4.4.4.4:6881",
+        ]));
 
         roster.mark("1.1.1.1:6881", Lifecycle::Failed);
         roster.mark("3.3.3.3:6881", Lifecycle::Live);
 
         let rows = roster.rows(&live(vec![handle("3.3.3.3:6881", false, Some(1), 5)]));
 
-        assert_eq!(rows.iter().map(|row| row.ip.as_str()).collect::<Vec<_>>(), vec![
-            "3.3.3.3:6881", "2.2.2.2:6881", "4.4.4.4:6881", "1.1.1.1:6881"
-        ]);
+        assert_eq!(
+            rows.iter().map(|row| row.ip.as_str()).collect::<Vec<_>>(),
+            vec![
+                "3.3.3.3:6881",
+                "2.2.2.2:6881",
+                "4.4.4.4:6881",
+                "1.1.1.1:6881"
+            ]
+        );
     }
 
     #[test]
@@ -319,9 +333,10 @@ mod tests {
 
         let rows = roster.rows(&HashMap::new());
 
-        assert_eq!(rows.iter().map(|row| row.ip.as_str()).collect::<Vec<_>>(), vec![
-            "9.9.9.9:6881", "1.1.1.1:6881", "5.5.5.5:6881"
-        ]);
+        assert_eq!(
+            rows.iter().map(|row| row.ip.as_str()).collect::<Vec<_>>(),
+            vec!["9.9.9.9:6881", "1.1.1.1:6881", "5.5.5.5:6881"]
+        );
     }
 
     #[test]

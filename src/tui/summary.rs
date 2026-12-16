@@ -2,10 +2,17 @@ use std::time::Duration;
 
 use super::stats::{format_bytes, format_duration, format_rate};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExitReason {
     Completed,
     Quit,
+    Failed(String),
+}
+
+impl ExitReason {
+    pub fn is_failure(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
 }
 
 #[derive(Debug)]
@@ -20,9 +27,10 @@ pub struct Summary {
 
 impl Summary {
     pub fn lines(&self) -> Vec<String> {
-        let (headline, destination) = match self.reason {
-            ExitReason::Completed => ("Download complete", "Saved to"),
-            ExitReason::Quit => ("Cancelled by user", "Partial file"),
+        let (headline, destination) = match &self.reason {
+            ExitReason::Completed => ("Download complete".to_string(), "Saved to"),
+            ExitReason::Quit => ("Cancelled by user".to_string(), "Partial file"),
+            ExitReason::Failed(reason) => (format!("Download failed — {reason}"), "Partial file"),
         };
 
         vec![
@@ -93,6 +101,26 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_download_states_the_reason_and_is_not_called_complete_or_cancelled() {
+        let text = joined(&summary(
+            ExitReason::Failed("tracker refused".to_string()),
+            0,
+        ));
+
+        assert!(text.contains("failed"), "{text}");
+        assert!(text.contains("tracker refused"), "{text}");
+        assert!(!text.contains("complete"), "{text}");
+        assert!(!text.to_lowercase().contains("cancel"), "{text}");
+    }
+
+    #[test]
+    fn only_a_failed_exit_counts_as_a_failure() {
+        assert!(ExitReason::Failed("x".to_string()).is_failure());
+        assert!(!ExitReason::Completed.is_failure());
+        assert!(!ExitReason::Quit.is_failure());
+    }
+
+    #[test]
     fn reports_partial_progress_when_the_user_quits_early() {
         let text = joined(&summary(ExitReason::Quit, 25));
 
@@ -110,8 +138,12 @@ mod tests {
 
     #[test]
     fn always_names_the_output_file() {
-        for reason in [ExitReason::Completed, ExitReason::Quit] {
-            let text = joined(&summary(reason, 50));
+        for reason in [
+            ExitReason::Completed,
+            ExitReason::Quit,
+            ExitReason::Failed("tracker refused".to_string()),
+        ] {
+            let text = joined(&summary(reason.clone(), 50));
 
             assert!(
                 text.contains("debian-13.2.0-amd64-netinst.iso"),

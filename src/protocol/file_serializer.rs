@@ -1,5 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
 
 #[derive(Debug)]
 pub struct FileSerializer {
@@ -8,16 +9,13 @@ pub struct FileSerializer {
 }
 
 impl FileSerializer {
-    pub fn new(
-        file_name: &String,
-        block_size: u64,
-        total_size: u64,
-    ) -> Result<Self, std::io::Error> {
+    pub fn new(file_path: &Path, block_size: u64, total_size: u64) -> Result<Self, std::io::Error> {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
-            .open(file_name)?;
+            .truncate(false)
+            .open(file_path)?;
 
         /*
          * This sets the file's logical size without allocating disk blocks
@@ -37,4 +35,3 @@ impl FileSerializer {
         Ok(())
     }
 }
-

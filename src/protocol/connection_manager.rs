@@ -73,13 +73,21 @@ impl Bitfield {
 }
 
 #[derive(Debug, Clone)]
-struct Dialer {
+pub(super) struct Dialer {
     layout: PieceLayout,
     raw_info_hash: Vec<u8>,
     peer_id: String,
 }
 
 impl Dialer {
+    pub(super) fn new(layout: PieceLayout, raw_info_hash: Vec<u8>, peer_id: String) -> Self {
+        Self {
+            layout,
+            raw_info_hash,
+            peer_id,
+        }
+    }
+
     fn dial(&self, peer: Peer, tx: mpsc::Sender<ManagerMessage>) {
         let dialer = self.clone();
 
@@ -147,11 +155,9 @@ pub struct ConnectionManager {
 }
 
 impl ConnectionManager {
-    pub fn new(
-        layout: PieceLayout,
+    pub(super) fn new(
+        dialer: Dialer,
         peers: &[Peer],
-        raw_info_hash: Vec<u8>,
-        peer_id: String,
         piece_hashes: Vec<String>,
         tracker_interval: u64,
         tracker_request: TrackerRequest,
@@ -160,12 +166,6 @@ impl ConnectionManager {
     ) -> Self {
         let (tx, rx) = mpsc::channel::<ManagerMessage>(100);
         let (announce_tx, announce_rx) = mpsc::channel::<()>(1);
-
-        let dialer = Dialer {
-            layout,
-            raw_info_hash,
-            peer_id,
-        };
 
         peers
             .iter()
@@ -509,8 +509,11 @@ impl ConnectionManager {
     fn next_piece_for(&self, address: &str) -> Option<u32> {
         let conn = self.connections.get(address)?;
 
-        self.piece_availability
-            .select(&conn.available_pieces, &self.bitfield, &self.requested_pieces)
+        self.piece_availability.select(
+            &conn.available_pieces,
+            &self.bitfield,
+            &self.requested_pieces,
+        )
     }
 
     fn assign(&mut self, address: &str, index: u32) {
@@ -666,14 +669,20 @@ mod tests {
     fn spare_bits_in_a_peers_bitfield_do_not_invent_pieces() {
         let bitfield = Bitfield::from(vec![0xFF, 0xFF], 10);
 
-        assert_eq!(bitfield.get_available_pieces(), (0..10).collect::<Vec<u32>>());
+        assert_eq!(
+            bitfield.get_available_pieces(),
+            (0..10).collect::<Vec<u32>>()
+        );
     }
 
     #[test]
     fn a_peer_bitfield_shorter_than_the_torrent_reports_what_it_has() {
         let bitfield = Bitfield::from(vec![0xFF], 21754);
 
-        assert_eq!(bitfield.get_available_pieces(), (0..8).collect::<Vec<u32>>());
+        assert_eq!(
+            bitfield.get_available_pieces(),
+            (0..8).collect::<Vec<u32>>()
+        );
         assert!(!bitfield.check_piece(21753));
     }
 }

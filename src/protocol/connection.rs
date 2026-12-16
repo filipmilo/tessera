@@ -59,8 +59,8 @@ impl Messages {
             1 => Self::Unchoke,
             2 => Self::Interested,
             3 => Self::NotInterested,
-            4 => Self::Have(u32::from_be_bytes(payload.try_into().unwrap()) as u32),
-            5 => Self::Bitfield(payload.iter().map(|&val| val).collect()),
+            4 => Self::Have(u32::from_be_bytes(payload.try_into().unwrap())),
+            5 => Self::Bitfield(payload.to_vec()),
             6 => {
                 let index = u32::from_be_bytes(payload[0..4].try_into().unwrap());
                 let begin = u32::from_be_bytes(payload[4..8].try_into().unwrap());
@@ -72,7 +72,7 @@ impl Messages {
                 let index = u32::from_be_bytes(payload[0..4].try_into().unwrap());
                 let begin = u32::from_be_bytes(payload[4..8].try_into().unwrap());
 
-                let piece: Vec<u8> = payload[8..].iter().map(|&val| val).collect();
+                let piece: Vec<u8> = payload[8..].to_vec();
 
                 Self::Piece(index, begin, piece)
             }
@@ -87,7 +87,11 @@ impl Messages {
             // logged because silence here once hid a peer sending us nothing we
             // understood.
             _ => {
-                tracing::info!("Ignoring unknown message id {} ({} bytes)", code, payload.len());
+                tracing::info!(
+                    "Ignoring unknown message id {} ({} bytes)",
+                    code,
+                    payload.len()
+                );
                 Self::KeepAlive
             }
         }
@@ -112,13 +116,9 @@ impl Messages {
                 &length.to_be_bytes(),
             ]
             .concat(),
-            Self::Piece(index, begin, block) => [
-                &[7][..],
-                &index.to_be_bytes(),
-                &begin.to_be_bytes(),
-                block,
-            ]
-            .concat(),
+            Self::Piece(index, begin, block) => {
+                [&[7][..], &index.to_be_bytes(), &begin.to_be_bytes(), block].concat()
+            }
             Self::Cancel(index, begin, length) => [
                 &[8][..],
                 &index.to_be_bytes(),
@@ -136,7 +136,7 @@ impl Messages {
             return Some((*index, *begin, *length));
         }
 
-        return None;
+        None
     }
 }
 
@@ -234,9 +234,7 @@ impl Connection {
         )
         .await?;
 
-        let _ = tx
-            .send(ManagerMessage::Handshaking(peer.address()))
-            .await;
+        let _ = tx.send(ManagerMessage::Handshaking(peer.address())).await;
 
         let handshake = Self::construct_handshake(raw_info_hash, raw_peer_id);
         let mut data = vec![0; HANDSHAKE_LENGTH];
@@ -477,7 +475,7 @@ impl Connection {
 
         stream.read_exact(&mut message).await?;
 
-        if message.len() == 0 {
+        if message.is_empty() {
             return Ok(Messages::keepalive());
         }
 
@@ -622,7 +620,10 @@ mod tests {
     #[test]
     fn have_and_bitfield_carry_their_own_length_not_their_contents() {
         assert_eq!(Messages::Have(300).to_bytes()[0..4], [0, 0, 0, 5]);
-        assert_eq!(Messages::Bitfield(vec![0xFF; 7]).to_bytes()[0..4], [0, 0, 0, 8]);
+        assert_eq!(
+            Messages::Bitfield(vec![0xFF; 7]).to_bytes()[0..4],
+            [0, 0, 0, 8]
+        );
     }
 
     // Two pieces of 32768 over a 40960-byte torrent: piece 0 is full (two
@@ -660,14 +661,12 @@ mod tests {
         let mut cursor = 0;
 
         while cursor + 4 <= bytes.len() {
-            let length =
-                u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+            let length = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
             let body = &bytes[cursor + 4..cursor + 4 + length];
 
             if length == 13 && body[0] == 6 {
-                let field = |n: usize| {
-                    u32::from_be_bytes(body[1 + n * 4..5 + n * 4].try_into().unwrap())
-                };
+                let field =
+                    |n: usize| u32::from_be_bytes(body[1 + n * 4..5 + n * 4].try_into().unwrap());
 
                 requests.push((field(0), field(1), field(2)));
             }

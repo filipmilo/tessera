@@ -101,7 +101,11 @@ mod tests {
         let blocks = ragged().blocks(0);
 
         assert_eq!(blocks.len(), 16);
-        assert!(blocks.iter().all(|(_, len)| *len == REQUEST_BLOCK_SIZE as u32));
+        assert!(
+            blocks
+                .iter()
+                .all(|(_, len)| *len == REQUEST_BLOCK_SIZE as u32)
+        );
     }
 
     #[test]

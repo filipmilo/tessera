@@ -5,22 +5,6 @@ use super::{
     constants::NUMBER_OF_WANTED_PEERS,
 };
 
-enum Event {
-    Started,
-    Stopped,
-    Completed,
-}
-
-impl Event {
-    pub fn to_string(&self) -> &str {
-        match self {
-            Self::Started => "started",
-            Self::Stopped => "stopped",
-            Self::Completed => "completed",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Peer {
     pub ip: String,
@@ -117,7 +101,6 @@ pub struct TrackerRequest {
     uploaded: String,
     downloaded: String,
     left: String,
-    event: Option<Event>,
     compact: bool,
 }
 
@@ -131,7 +114,6 @@ impl TrackerRequest {
             left: left.to_string(),
             uploaded: "0".into(),
             downloaded: "0".into(),
-            event: None,
 
             // NOTE: Default to compact format to support larger palette of peers.
             compact: true,
@@ -139,7 +121,7 @@ impl TrackerRequest {
     }
 
     pub async fn fetch_peer_info(&self) -> Result<TrackerResponse, Error> {
-        let mut url = format!(
+        let url = format!(
             "{}?info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact={}&numwant={}",
             self.url,
             self.info_hash,
@@ -152,18 +134,12 @@ impl TrackerRequest {
             NUMBER_OF_WANTED_PEERS,
         );
 
-        if let Some(event) = &self.event {
-            url.push_str(&format!("&event={}", event.to_string()));
-        }
-
         let response = reqwest::get(url).await?.bytes().await?;
 
-        let decoded_response = Bencode::decode_dict(
-            response
-                .iter()
-                .map(|byte| byte.clone())
-                .collect::<Vec<u8>>(),
-        );
+        let decoded_response = match Bencode::decode_dict(response.to_vec()) {
+            Ok(decoded) => decoded,
+            Err(err) => return Ok(TrackerResponse::Failure(err)),
+        };
 
         if decoded_response.contains_key("failure reason") {
             return Ok(TrackerResponse::Failure(

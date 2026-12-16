@@ -1,35 +1,73 @@
+use std::fs::OpenOptions;
+use std::path::Path;
+use std::process::ExitCode;
 use std::time::Instant;
 
+use clap::Parser;
+
+use cli::{APP_NAME, Cli, Command, DownloadArgs, state_dir_from_env};
 use protocol::download_task::DownloadTask;
 
+mod cli;
 mod protocol;
 mod tui;
 
-const DEFAULT_TORRENT: &str = "./torrents/debian-13.2.0-amd64-netinst.iso.torrent";
-
 #[tokio::main]
-async fn main() {
-    let torrent = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| DEFAULT_TORRENT.to_string());
+async fn main() -> ExitCode {
+    match download(Cli::parse()).await {
+        Ok(exit_code) => exit_code,
+        Err(message) => {
+            let message = message.replace('\r', "\\r").replace('\n', "\\n");
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    let file_appender = tracing_appender::rolling::never(".", "bittorrent.log");
-    let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
-    tracing_subscriber::fmt().with_writer(non_blocking).init();
+async fn download(cli: Cli) -> Result<ExitCode, String> {
+    let Command::Download(args) = cli.command;
 
-    color_eyre::install().unwrap();
+    let state_dir = state_dir_from_env(args.state_dir.clone())?;
+    let _log_guard = init_logging(&log_path(&args, &state_dir))?;
+
+    let prepared = DownloadTask::prepare(&args.torrent, &args.dest)?;
+
+    color_eyre::install().map_err(|error| error.to_string())?;
     let (progress_tx, progress_rx) = std::sync::mpsc::channel::<tui::ProgressEvent>();
-
-    tokio::spawn(async move {
-        DownloadTask::new(progress_tx).download(torrent).await;
-    });
-
-    let mut terminal = ratatui::init();
+    let mut terminal = ratatui::try_init().map_err(|error| error.to_string())?;
+    tokio::spawn(prepared.run(progress_tx));
     let outcome = tui::app::App::new(progress_rx, Instant::now()).run(&mut terminal);
     ratatui::restore();
 
-    match outcome {
-        Ok(summary) => summary.lines().iter().for_each(|line| println!("{line}")),
-        Err(error) => eprintln!("{error}"),
-    }
+    let summary = outcome.map_err(|error| error.to_string())?;
+    summary.lines().iter().for_each(|line| println!("{line}"));
+
+    Ok(if summary.reason.is_failure() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn log_path(args: &DownloadArgs, state_dir: &Path) -> std::path::PathBuf {
+    args.log_file
+        .clone()
+        .unwrap_or_else(|| state_dir.join(format!("{APP_NAME}.log")))
+}
+
+fn init_logging(path: &Path) -> Result<tracing_appender::non_blocking::WorkerGuard, String> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("cannot open log file {}: {error}", path.display()))?;
+
+    let (writer, guard) = tracing_appender::non_blocking(file);
+    tracing_subscriber::fmt()
+        .with_writer(writer)
+        .with_ansi(false)
+        .try_init()
+        .map_err(|error| format!("cannot start logging: {error}"))?;
+
+    Ok(guard)
 }

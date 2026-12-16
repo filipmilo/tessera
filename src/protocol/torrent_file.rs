@@ -1,4 +1,4 @@
-use super::bencode::BencodedDictionary;
+use super::bencode::{BencodeState, BencodedDictionary};
 
 #[derive(Debug)]
 pub struct TorrentFile {
@@ -31,7 +31,7 @@ pub struct Info {
     pub piece_length: u64,
     pub length: Option<u64>,
     pub pieces: Vec<u8>,
-    files: Option<Files>,
+    pub files: Option<Vec<BencodeState>>,
 }
 
 impl TryFrom<BencodedDictionary> for Info {
@@ -53,34 +53,10 @@ impl TryFrom<BencodedDictionary> for Info {
                 Some(val) => Some(val.try_into_int()?),
                 None => None,
             },
-            files: match value.get("files") {
-                Some(val) => {
-                    let (files, _) = val.try_into_dict()?;
-                    Some(Files::try_from(files)?)
-                }
-                None => None,
-            },
-        })
-    }
-}
-
-#[derive(Debug)]
-struct Files {
-    length: u64,
-    path: String,
-}
-
-impl TryFrom<BencodedDictionary> for Files {
-    type Error = String;
-
-    fn try_from(value: BencodedDictionary) -> Result<Self, Self::Error> {
-        if !value.contains_key("length") || !value.contains_key("path") {
-            return Err(String::from("Error parsing Files, not valid."));
-        }
-
-        Ok(Files {
-            length: value.get("length").unwrap().try_into_int()?,
-            path: value.get("path").unwrap().try_into_string()?,
+            files: value
+                .get("files")
+                .map(BencodeState::try_into_list)
+                .transpose()?,
         })
     }
 }

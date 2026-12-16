@@ -1,0 +1,200 @@
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+pub const APP_NAME: &str = env!("CARGO_BIN_NAME");
+
+#[derive(Parser)]
+#[command(version, about)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    #[command(about = "Download a torrent")]
+    Download(DownloadArgs),
+}
+
+#[derive(Args, Clone)]
+pub struct DownloadArgs {
+    #[arg(value_name = "TORRENT", help = "Path to the .torrent file to download")]
+    pub torrent: PathBuf,
+
+    #[arg(
+        short,
+        long,
+        value_name = "DIR",
+        default_value = ".",
+        help = "Directory the download is written into"
+    )]
+    pub dest: PathBuf,
+
+    #[arg(long, value_name = "DIR", help = state_dir_help())]
+    pub state_dir: Option<PathBuf>,
+
+    #[arg(long, value_name = "PATH", help = log_file_help())]
+    pub log_file: Option<PathBuf>,
+}
+
+pub fn state_dir_env_var() -> String {
+    format!("{}_STATE_DIR", APP_NAME.to_uppercase().replace('-', "_"))
+}
+
+fn state_dir_help() -> String {
+    format!(
+        "Directory for state and logs [default: ${env_var}, else $XDG_STATE_HOME/{APP_NAME}, else ~/.local/state/{APP_NAME}]",
+        env_var = state_dir_env_var()
+    )
+}
+
+fn log_file_help() -> String {
+    format!("Log file path [default: <state-dir>/{APP_NAME}.log]")
+}
+
+fn non_empty(value: Option<OsString>) -> Option<OsString> {
+    value.filter(|value| !value.is_empty())
+}
+
+pub fn resolve_state_dir(
+    flag: Option<PathBuf>,
+    env: Option<OsString>,
+    xdg_state_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Result<PathBuf, String> {
+    flag.filter(|flag| !flag.as_os_str().is_empty())
+        .or_else(|| non_empty(env).map(PathBuf::from))
+        .or_else(|| non_empty(xdg_state_home).map(|xdg| PathBuf::from(xdg).join(APP_NAME)))
+        .or_else(|| {
+            non_empty(home)
+                .map(|home| PathBuf::from(home).join(".local/state").join(APP_NAME))
+        })
+        .ok_or_else(|| {
+            format!(
+                "cannot determine the state directory: pass --state-dir or set {}, XDG_STATE_HOME or HOME",
+                state_dir_env_var()
+            )
+        })
+}
+
+pub fn state_dir_from_env(flag: Option<PathBuf>) -> Result<PathBuf, String> {
+    let state_dir = resolve_state_dir(
+        flag,
+        std::env::var_os(state_dir_env_var()),
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("HOME"),
+    )?;
+    std::fs::create_dir_all(&state_dir).map_err(|error| {
+        format!(
+            "cannot create state directory {}: {error}",
+            state_dir.display()
+        )
+    })?;
+    Ok(state_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{CommandFactory, Parser};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn download_requires_a_torrent() {
+        assert!(Cli::try_parse_from([APP_NAME, "download"]).is_err());
+    }
+
+    #[test]
+    fn dest_defaults_to_current_dir() {
+        let Command::Download(args) = Cli::try_parse_from([APP_NAME, "download", "a.torrent"])
+            .unwrap()
+            .command;
+        assert_eq!(args.dest, PathBuf::from("."));
+        assert_eq!(args.state_dir, None);
+    }
+
+    #[test]
+    fn short_dest_flag_is_accepted() {
+        let Command::Download(args) =
+            Cli::try_parse_from([APP_NAME, "download", "a.torrent", "-d", "/tmp/out"])
+                .unwrap()
+                .command;
+        assert_eq!(args.dest, PathBuf::from("/tmp/out"));
+    }
+
+    #[test]
+    fn flag_beats_env_beats_xdg_beats_home() {
+        let some = |s: &str| Some(OsString::from(s));
+        assert_eq!(
+            resolve_state_dir(Some("/f".into()), some("/e"), some("/x"), some("/h")).unwrap(),
+            PathBuf::from("/f")
+        );
+        assert_eq!(
+            resolve_state_dir(None, some("/e"), some("/x"), some("/h")).unwrap(),
+            PathBuf::from("/e")
+        );
+        assert_eq!(
+            resolve_state_dir(None, None, some("/x"), some("/h")).unwrap(),
+            PathBuf::from("/x").join(APP_NAME)
+        );
+        assert_eq!(
+            resolve_state_dir(None, None, None, some("/h")).unwrap(),
+            PathBuf::from("/h/.local/state").join(APP_NAME)
+        );
+    }
+
+    #[test]
+    fn empty_env_values_count_as_unset() {
+        let empty = || Some(OsString::new());
+        let some = |s: &str| Some(OsString::from(s));
+        assert_eq!(
+            resolve_state_dir(None, empty(), empty(), some("/h")).unwrap(),
+            PathBuf::from("/h/.local/state").join(APP_NAME)
+        );
+        assert!(resolve_state_dir(None, empty(), empty(), empty()).is_err());
+    }
+
+    #[test]
+    fn an_empty_state_dir_flag_counts_as_unset() {
+        assert_eq!(
+            resolve_state_dir(Some(PathBuf::new()), None, None, Some("/h".into())).unwrap(),
+            PathBuf::from("/h/.local/state").join(APP_NAME)
+        );
+    }
+
+    #[test]
+    fn no_home_and_no_override_is_an_error() {
+        assert!(resolve_state_dir(None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn env_var_name_is_derived_from_the_binary_name() {
+        assert!(state_dir_env_var().ends_with("_STATE_DIR"));
+        assert!(!state_dir_env_var().contains('-'));
+    }
+
+    #[test]
+    fn download_help_names_every_argument_and_the_env_var() {
+        let help = Cli::command()
+            .find_subcommand_mut("download")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--dest"));
+        assert!(help.contains("--state-dir"));
+        assert!(help.contains("--log-file"));
+        assert!(help.contains(&state_dir_env_var()));
+    }
+
+    #[test]
+    fn state_dir_from_env_creates_the_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("state");
+        let resolved = state_dir_from_env(Some(target.clone())).unwrap();
+        assert_eq!(resolved, target);
+        assert!(target.is_dir());
+    }
+}

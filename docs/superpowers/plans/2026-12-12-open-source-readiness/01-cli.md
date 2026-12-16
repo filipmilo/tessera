@@ -23,7 +23,7 @@
   - `pub fn resolve_state_dir(flag: Option<PathBuf>, env: Option<OsString>, xdg_state_home: Option<OsString>, home: Option<OsString>) -> Result<PathBuf, String>` (pure: no env reads, no fs)
   - `pub fn state_dir_from_env(flag: Option<PathBuf>) -> Result<PathBuf, String>` (reads the three env vars, calls `resolve_state_dir`, creates the dir)
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -65,10 +65,10 @@ fn env_var_name_is_derived_from_the_binary_name() {
 }
 ```
 
-- [ ] **Step 2: Run `cargo test cli::tests` — expect compile failure (module missing).**
-- [ ] **Step 3: Implement `src/cli.rs` per the Interfaces block.** Every `#[arg]` gets a doc comment-free `help = "..."` that states its default (clap shows `[default: .]` for `dest` automatically; for `state_dir` the help text names the env var and the XDG fallback).
-- [ ] **Step 4: Run `cargo test cli::tests` — expect PASS. Run `cargo run -- --help` and `cargo run -- download --help`; every argument is listed with its default.**
-- [ ] **Step 5: Commit** `feat: add clap CLI with download subcommand and state dir resolution`
+- [x] **Step 2: Run `cargo test cli::tests` — expect compile failure (module missing).**
+- [x] **Step 3: Implement `src/cli.rs` per the Interfaces block.** Every `#[arg]` gets a doc comment-free `help = "..."` that states its default (clap shows `[default: .]` for `dest` automatically; for `state_dir` the help text names the env var and the XDG fallback).
+- [x] **Step 4: Run `cargo test cli::tests` — expect PASS. Run `cargo run -- --help` and `cargo run -- download --help`; every argument is listed with its default.**
+- [x] **Step 5: Commit** `feat: add clap CLI with download subcommand and state dir resolution`
 
 ### Task 1.2: Bencode decoding returns errors
 
@@ -78,7 +78,7 @@ fn env_var_name_is_derived_from_the_binary_name() {
 **Interfaces:**
 - Produces: `pub fn decode_dict(slice: Vec<u8>) -> Result<BencodedDictionary, String>`; the private `parse_*` helpers return `Result<(usize, T, Vec<u8>), String>` and use `slice.get(..)` instead of indexing, `.parse()` errors mapped instead of `unwrap`.
 
-- [ ] **Step 1: Write the failing tests** in `bencode.rs`
+- [x] **Step 1: Write the failing tests** in `bencode.rs`
 
 ```rust
 #[test]
@@ -103,10 +103,10 @@ fn a_valid_dictionary_still_decodes() {
 }
 ```
 
-- [ ] **Step 2: Run `cargo test bencode::tests` — expect the error tests to FAIL (panic).**
-- [ ] **Step 3: Convert the decoder to `Result`; update both call sites to propagate (`?` in `DownloadTask`, `TrackerResponse::Failure(err)` in `fetch_peer_info`).**
-- [ ] **Step 4: Run `cargo test` — expect PASS.**
-- [ ] **Step 5: Commit** `fix: return errors from bencode decoding instead of panicking`
+- [x] **Step 2: Run `cargo test bencode::tests` — expect the error tests to FAIL (panic).**
+- [x] **Step 3: Convert the decoder to `Result`; update both call sites to propagate (`?` in `DownloadTask`, `TrackerResponse::Failure(err)` in `fetch_peer_info`).**
+- [x] **Step 4: Run `cargo test` — expect PASS.**
+- [x] **Step 5: Commit** `fix: return errors from bencode decoding instead of panicking`
 
 ### Task 1.3: Prepare-then-run download, wired to the CLI
 
@@ -123,7 +123,7 @@ fn a_valid_dictionary_still_decodes() {
   - `ExitReason::Failed(String)`; `App` sets it on `Failed`; `Summary::lines` prints the reason
   - `main` exits with `std::process::ExitCode::FAILURE` on a prepare error or `ExitReason::Failed`
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -154,10 +154,10 @@ fn a_failed_event_ends_the_app_with_the_reason() {
 }
 ```
 
-- [ ] **Step 2: Run `cargo test` — expect FAIL.** Add `tempfile` to `[dev-dependencies]`.
-- [ ] **Step 3: Implement.** `main` parses `Cli`, resolves the state dir, initialises tracing to `--log-file` or `<state-dir>/<APP_NAME>.log`, calls `prepare` *before* `ratatui::init()`, prints `error: <msg>` to stderr and returns `ExitCode::FAILURE` on `Err`. Remove `DEFAULT_TORRENT`. Output path is `<dest>/<info.name>`. Replace the `expect`s and `panic!`s in `download_task.rs` that are reachable from user input.
-- [ ] **Step 4: Run `cargo test` — expect PASS. Manual: `cargo run -- download /home/srbenda/Documents/projects/bittorrent-protocol/torrents/debian-13.2.0-amd64-netinst.iso.torrent -d /tmp/out` downloads into `/tmp/out`; `ls` shows no new file in the repo root; `cargo run -- download README.md; echo $?` prints one error line and `1`.**
-- [ ] **Step 5: Commit** `feat: download into --dest, log to the state dir, fail cleanly on bad input`
+- [x] **Step 2: Run `cargo test` — expect FAIL.** Add `tempfile` to `[dev-dependencies]`.
+- [x] **Step 3: Implement.** `main` parses `Cli`, resolves the state dir, initialises tracing to `--log-file` or `<state-dir>/<APP_NAME>.log`, calls `prepare` *before* `ratatui::init()`, prints `error: <msg>` to stderr and returns `ExitCode::FAILURE` on `Err`. Remove `DEFAULT_TORRENT`. Output path is `<dest>/<info.name>`. Replace the `expect`s and `panic!`s in `download_task.rs` that are reachable from user input.
+- [x] **Step 4: Run `cargo test` — expect PASS. Manual: `cargo run -- download /home/srbenda/Documents/projects/bittorrent-protocol/torrents/debian-13.2.0-amd64-netinst.iso.torrent -d /tmp/out` downloads into `/tmp/out`; `ls` shows no new file in the repo root; `cargo run -- download README.md; echo $?` prints one error line and `1`.**
+- [x] **Step 5: Commit** `feat: download into --dest, log to the state dir, fail cleanly on bad input`
 
 ## Verification
 

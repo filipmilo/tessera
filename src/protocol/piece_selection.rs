@@ -106,7 +106,11 @@ mod tests {
     fn picks_the_rarest_piece_the_peer_actually_holds() {
         let selection = swarm(&[1, 2, 9, 9]);
 
-        let picked = selection.select(&offered(&[1, 2, 3]), &nothing_downloaded(4), &HashSet::new());
+        let picked = selection.select(
+            &offered(&[1, 2, 3]),
+            &nothing_downloaded(4),
+            &HashSet::new(),
+        );
 
         assert_eq!(picked, Some(1));
     }
@@ -138,11 +142,7 @@ mod tests {
     fn skips_pieces_already_requested_from_another_peer() {
         let selection = swarm(&[1, 2, 3, 4]);
 
-        let picked = selection.select(
-            &offered(&[0, 1]),
-            &nothing_downloaded(4),
-            &offered(&[0]),
-        );
+        let picked = selection.select(&offered(&[0, 1]), &nothing_downloaded(4), &offered(&[0]));
 
         assert_eq!(picked, Some(1));
     }
@@ -151,11 +151,7 @@ mod tests {
     fn yields_nothing_when_every_offered_piece_is_spoken_for() {
         let selection = swarm(&[1, 2, 3, 4]);
 
-        let picked = selection.select(
-            &offered(&[0, 1]),
-            &nothing_downloaded(4),
-            &offered(&[0, 1]),
-        );
+        let picked = selection.select(&offered(&[0, 1]), &nothing_downloaded(4), &offered(&[0, 1]));
 
         assert_eq!(picked, None);
     }
