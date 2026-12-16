@@ -4,3 +4,5 @@
 dump.txt
 *.iso
 *.log
+*.torrent
+!/tests/**/*.torrent
