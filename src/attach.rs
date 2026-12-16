@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime};
 
@@ -7,18 +8,36 @@ use tokio::sync::mpsc;
 
 use crate::cli::{AttachArgs, state_dir_from_env};
 use crate::protocol::{
-    control::decode_line,
+    control::{connect, decode_line},
     state::{StatePaths, TorrentState},
 };
 use crate::status::{Shown, load_all, matches, shown};
 use crate::tui::app::App;
 use crate::{run_dashboard, show_summary};
 
-pub fn pick_target(
+async fn connect_target(dir: &Path, target: &TorrentState) -> Result<UnixStream, String> {
+    if target.info_hash.len() != 40
+        || !target
+            .info_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("invalid info hash in download state".into());
+    }
+    let path = StatePaths::new(dir, &target.info_hash).sock;
+    connect(&path).await.map_err(|error| {
+        format!("cannot attach to {}: {error}", path.display())
+            .replace('\r', "\\r")
+            .replace('\n', "\\n")
+    })
+}
+
+async fn select_socket(
+    dir: &Path,
     states: &[TorrentState],
     query: Option<&str>,
     now: SystemTime,
-) -> Result<TorrentState, String> {
+) -> Result<UnixStream, String> {
     let candidates: Vec<_> = states
         .iter()
         .filter(|state| {
@@ -27,13 +46,24 @@ pub fn pick_target(
         })
         .collect();
 
-    match candidates.as_slice() {
-        [] => Err("no running download matches".into()),
-        [state] => Ok((*state).clone()),
-        several => {
-            let listing = several
+    if let [state] = candidates.as_slice() {
+        return connect_target(dir, state).await;
+    }
+
+    let mut connected = Vec::new();
+    for state in candidates {
+        if let Ok(socket) = connect_target(dir, state).await {
+            connected.push((state, socket));
+        }
+    }
+
+    match connected.len() {
+        0 => Err("no running download matches".into()),
+        1 => Ok(connected.pop().unwrap().1),
+        _ => {
+            let listing = connected
                 .iter()
-                .map(|state| {
+                .map(|(state, _)| {
                     let name = state.name.escape_debug();
                     let prefix: String = state.info_hash.chars().take(8).collect();
                     format!("{name} ({})", prefix.escape_debug())
@@ -48,25 +78,14 @@ pub fn pick_target(
 pub async fn run(args: AttachArgs) -> Result<ExitCode, String> {
     let dir = state_dir_from_env(args.state_dir)?;
     let states = load_all(&dir);
-    let target = match pick_target(&states, args.query.as_deref(), SystemTime::now()) {
-        Ok(target) => target,
+    let socket = match select_socket(&dir, &states, args.query.as_deref(), SystemTime::now()).await
+    {
+        Ok(socket) => socket,
         Err(message) => {
             eprintln!("error: {message}");
             return Ok(ExitCode::FAILURE);
         }
     };
-    if target.info_hash.len() != 40
-        || !target
-            .info_hash
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err("invalid info hash in download state".into());
-    }
-    let path = StatePaths::new(&dir, &target.info_hash).sock;
-    let socket = UnixStream::connect(&path)
-        .await
-        .map_err(|error| format!("cannot attach to {}: {error}", path.display()))?;
     let (tx, rx) = mpsc::unbounded_channel();
     let reader = tokio::spawn(async move {
         let mut lines = BufReader::new(socket).lines();
@@ -85,6 +104,9 @@ pub async fn run(args: AttachArgs) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixListener;
 
     use super::*;
     use crate::protocol::state::{STATE_VERSION, Status};
@@ -118,40 +140,119 @@ mod tests {
         }
     }
 
-    #[test]
-    fn one_running_match_is_picked() {
-        let states = [running("debian", "8a19"), completed("ubuntu", "77aa")];
-        assert_eq!(pick_target(&states, None, now()).unwrap().info_hash, "8a19");
+    fn listen(dir: &Path, state: &TorrentState) -> UnixListener {
+        UnixListener::bind(StatePaths::new(dir, &state.info_hash).sock).unwrap()
     }
 
-    #[test]
-    fn several_running_matches_are_listed_not_guessed() {
-        let states = [running("debian", "8a19"), running("ubuntu", "77aa")];
-        let error = pick_target(&states, None, now()).unwrap_err();
-        assert!(error.contains("\ndebian (8a19)\nubuntu (77aa)"));
+    #[tokio::test]
+    async fn crashed_download_does_not_hide_a_live_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let states = [
+            running("crashed", &"a".repeat(40)),
+            running("live", &"b".repeat(40)),
+        ];
+        drop(listen(dir.path(), &states[0]));
+        let listener = listen(dir.path(), &states[1]);
+
+        let socket = select_socket(dir.path(), &states, None, now())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        server.write_all(b"snapshot\n").await.unwrap();
         assert_eq!(
-            pick_target(&states, Some("DEB"), now()).unwrap().info_hash,
-            "8a19"
-        );
-        assert_eq!(
-            pick_target(&states, Some("77"), now()).unwrap().name,
-            "ubuntu"
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                BufReader::new(socket).lines().next_line()
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+            Some("snapshot")
         );
     }
 
-    #[test]
-    fn nothing_running_is_an_error() {
+    #[tokio::test]
+    async fn ambiguity_lists_only_reachable_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let states = [
+            running("first", &"a".repeat(40)),
+            running("crashed", &"b".repeat(40)),
+            running("second", &"c".repeat(40)),
+        ];
+        let _first = listen(dir.path(), &states[0]);
+        drop(listen(dir.path(), &states[1]));
+        let _second = listen(dir.path(), &states[2]);
+
         assert_eq!(
-            pick_target(&[completed("ubuntu", "77aa")], None, now()).unwrap_err(),
+            select_socket(dir.path(), &states, None, now())
+                .await
+                .unwrap_err(),
+            "multiple running downloads match:\nfirst (aaaaaaaa)\nsecond (cccccccc)"
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_downloads_are_ignored_even_with_a_listening_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let states = [
+            running("debian", &"a".repeat(40)),
+            completed("ubuntu", &"b".repeat(40)),
+        ];
+        let _running = listen(dir.path(), &states[0]);
+        let _completed = listen(dir.path(), &states[1]);
+
+        assert!(
+            select_socket(dir.path(), &states, None, now())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn queries_filter_downloads_by_name_or_hash_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let states = [
+            running("debian", &"a".repeat(40)),
+            running("ubuntu", &"b".repeat(40)),
+        ];
+        let _debian = listen(dir.path(), &states[0]);
+        let _ubuntu = listen(dir.path(), &states[1]);
+
+        for query in ["DEB", "bb"] {
+            assert!(
+                select_socket(dir.path(), &states, Some(query), now())
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn old_state_is_ignored_even_with_a_listening_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let states = [running("ubuntu", &"a".repeat(40))];
+        let _listener = listen(dir.path(), &states[0]);
+
+        assert_eq!(
+            select_socket(dir.path(), &states, None, now() + Duration::from_secs(16))
+                .await
+                .unwrap_err(),
             "no running download matches"
         );
-        assert!(
-            pick_target(
-                &[running("ubuntu", "77aa")],
-                None,
-                now() + Duration::from_secs(16)
-            )
-            .is_err()
+    }
+
+    #[tokio::test]
+    async fn malformed_hash_is_rejected_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let states = [running("invalid", &"g".repeat(40))];
+        let _listener = listen(dir.path(), &states[0]);
+
+        assert_eq!(
+            select_socket(dir.path(), &states, None, now())
+                .await
+                .unwrap_err(),
+            "invalid info hash in download state"
         );
     }
 }

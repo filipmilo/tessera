@@ -132,17 +132,31 @@ impl StateRecorder {
             .map_or_else(Instant::now, |last| last + self.interval)
     }
 
-    pub fn record(&mut self, have: &Bitfield, status: Status, live: Live, now: Instant) {
+    pub fn record(
+        &mut self,
+        have: &Bitfield,
+        status: Status,
+        live: Live,
+        now: Instant,
+    ) -> Result<(), String> {
         if status == Status::Downloading
             && self
                 .last_write
                 .is_some_and(|last| now.duration_since(last) < self.interval)
         {
-            return;
+            return Ok(());
         }
 
-        if let Err(error) = self.write(have, status, live, now) {
-            tracing::warn!(%error, path = %self.paths.json.display(), "Cannot save torrent progress");
+        match self.write(have, status, live, now) {
+            Ok(()) => Ok(()),
+            Err(error) if status == Status::Downloading => {
+                tracing::warn!(%error, path = %self.paths.json.display(), "Cannot save torrent progress");
+                Ok(())
+            }
+            Err(error) => Err(format!(
+                "cannot save terminal state {}: {error}",
+                self.paths.json.display()
+            )),
         }
     }
 
@@ -189,31 +203,74 @@ mod tests {
         );
         let start = Instant::now();
         let mut have = Bitfield::new(12);
-        recorder.record(&have, Status::Downloading, Live::default(), start);
+        recorder
+            .record(&have, Status::Downloading, Live::default(), start)
+            .unwrap();
         fs::remove_file(&path).unwrap();
         have.set_downloaded(0);
-        recorder.record(
-            &have,
-            Status::Downloading,
-            Live::default(),
-            start + Duration::from_secs(1),
-        );
+        recorder
+            .record(
+                &have,
+                Status::Downloading,
+                Live::default(),
+                start + Duration::from_secs(1),
+            )
+            .unwrap();
         assert!(!path.exists());
-        recorder.record(
-            &have,
-            Status::Stopped,
-            Live {
-                download_rate: Some(4096),
-                peers_live: 2,
-            },
-            start + Duration::from_secs(2),
-        );
+        recorder
+            .record(
+                &have,
+                Status::Stopped,
+                Live {
+                    download_rate: Some(4096),
+                    peers_live: 2,
+                },
+                start + Duration::from_secs(2),
+            )
+            .unwrap();
         let state = load(&path).unwrap().unwrap();
         assert_eq!(state.status, Status::Stopped);
         assert_eq!(state.have, "8000");
         assert_eq!(state.pid, Some(std::process::id()));
         assert_eq!(state.download_rate, Some(4096));
         assert_eq!(state.peers_live, Some(2));
+    }
+
+    #[test]
+    fn failed_downloading_checkpoint_is_nonfatal_and_throttles_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path(), "ab01");
+        fs::create_dir(&paths.tmp).unwrap();
+        let tmp = paths.tmp.clone();
+        let json = paths.json.clone();
+        let mut recorder = StateRecorder::new(sample(), paths, STATE_WRITE_INTERVAL);
+        let have = Bitfield::new(12);
+        let start = Instant::now();
+
+        recorder
+            .record(&have, Status::Downloading, Live::default(), start)
+            .unwrap();
+        fs::remove_dir(tmp).unwrap();
+
+        recorder
+            .record(
+                &have,
+                Status::Downloading,
+                Live::default(),
+                start + Duration::from_secs(1),
+            )
+            .unwrap();
+        assert!(!json.exists());
+
+        recorder
+            .record(
+                &have,
+                Status::Downloading,
+                Live::default(),
+                start + STATE_WRITE_INTERVAL,
+            )
+            .unwrap();
+        assert_eq!(load(&json).unwrap().unwrap().status, Status::Downloading);
     }
 
     fn sample() -> TorrentState {

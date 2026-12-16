@@ -1,11 +1,11 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use super::piece_layout::PieceLayout;
-use super::torrent_file::Info;
+use super::torrent_file::{Info, validate_segment};
 
 #[derive(Debug)]
 pub struct Storage {
@@ -17,24 +17,21 @@ pub struct Storage {
 impl Storage {
     pub fn create(dest: &Path, info: &Info) -> io::Result<Self> {
         let entries = info.files();
-
-        let files = entries
+        let paths = entries
             .iter()
-            .map(|entry| {
-                let path = entry_path(dest, &entry.path);
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(path)?;
-                file.set_len(entry.length)?;
-                Ok(file)
-            })
+            .map(|entry| checked_entry(dest, &entry.path).map(|(path, _)| path))
             .collect::<io::Result<Vec<_>>>()?;
+        let files = paths
+            .iter()
+            .map(|path| open_locked_output(path))
+            .collect::<io::Result<Vec<_>>>()?;
+
+        files.iter().zip(&entries).try_for_each(|(file, entry)| {
+            if file.metadata()?.len() != entry.length {
+                file.set_len(entry.length)?;
+            }
+            Ok::<_, io::Error>(())
+        })?;
 
         Ok(Self {
             files,
@@ -67,10 +64,25 @@ impl Storage {
         dest.join(&info.name)
     }
 
+    #[cfg(test)]
     pub fn files_match(dest: &Path, info: &Info) -> bool {
+        Self::matches_checkpoint(dest, info, None)
+    }
+
+    pub fn matches_checkpoint(
+        dest: &Path,
+        info: &Info,
+        checkpoint: Option<std::time::SystemTime>,
+    ) -> bool {
         info.files().iter().all(|entry| {
-            fs::metadata(entry_path(dest, &entry.path))
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == entry.length)
+            checked_entry(dest, &entry.path).is_ok_and(|(_, metadata)| {
+                metadata.is_some_and(|metadata| {
+                    metadata.len() == entry.length
+                        && checkpoint.is_none_or(|saved| {
+                            metadata.modified().is_ok_and(|changed| changed <= saved)
+                        })
+                })
+            })
         })
     }
 
@@ -110,10 +122,59 @@ impl Storage {
     }
 }
 
-fn entry_path(dest: &Path, segments: &[String]) -> PathBuf {
-    segments
-        .iter()
-        .fold(dest.to_path_buf(), |path, segment| path.join(segment))
+fn checked_entry(dest: &Path, segments: &[String]) -> io::Result<(PathBuf, Option<Metadata>)> {
+    segments.iter().enumerate().try_fold(
+        (dest.to_path_buf(), None),
+        |(parent, _), (index, segment)| {
+            validate_segment(segment)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            let path = parent.join(segment);
+            let is_output = index + 1 == segments.len();
+
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("output path contains a symlink: {}", path.display()),
+                    ));
+                }
+                Ok(metadata)
+                    if (is_output && metadata.is_file()) || (!is_output && metadata.is_dir()) =>
+                {
+                    Some(metadata)
+                }
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unexpected file type at {}", path.display()),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            Ok((path, metadata))
+        },
+    )
+}
+
+fn open_locked_output(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("output file is already locked: {}", path.display()),
+        ),
+        TryLockError::Error(error) => error,
+    })?;
+    Ok(file)
 }
 
 #[derive(Debug, PartialEq)]
@@ -256,6 +317,70 @@ mod tests {
 
         assert_eq!(contents(&dir, "root/a/x.txt").len(), 3);
         assert_eq!(contents(&dir, "root/y.bin").len(), 5);
+    }
+
+    #[test]
+    fn existing_symlinks_in_output_paths_are_rejected_before_creating_files() {
+        use std::os::unix::fs::symlink;
+
+        ["root", "root/a", "root/y.bin"]
+            .into_iter()
+            .for_each(|link| {
+                let dest = tempfile::tempdir().unwrap();
+                let outside = tempfile::tempdir().unwrap();
+                let target = match link {
+                    "root/y.bin" => outside.path().join("missing"),
+                    _ => outside.path().to_path_buf(),
+                };
+                let link_path = dest.path().join(link);
+                fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+                symlink(target, link_path).unwrap();
+
+                let result = Storage::create(dest.path(), &multi_info());
+
+                assert!(
+                    fs::read_dir(outside.path()).unwrap().next().is_none(),
+                    "output escaped through {link}"
+                );
+                assert!(!dest.path().join("root/a/x.txt").exists());
+                assert!(result.is_err(), "accepted {link}");
+            });
+    }
+
+    #[test]
+    fn files_match_rejects_symlinks_even_when_target_sizes_match() {
+        use std::os::unix::fs::symlink;
+
+        let dest = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        Storage::create(outside.path(), &multi_info()).unwrap();
+        symlink(outside.path().join("root"), dest.path().join("root")).unwrap();
+
+        assert!(!Storage::files_match(dest.path(), &multi_info()));
+    }
+
+    #[test]
+    fn an_overlapping_torrent_cannot_resize_any_outputs_until_all_are_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked_info = parse_info(
+            b"d6:lengthi8e4:name5:y.bin12:piece lengthi8e6:pieces20:aaaaaaaaaaaaaaaaaaaae",
+        )
+        .unwrap();
+        let root = dir.path().join("root");
+        let mut owner = Storage::create(&root, &locked_info).unwrap();
+        owner.write_piece(0, b"abcdefgh").unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        fs::write(root.join("a/x.txt"), b"keep").unwrap();
+
+        let contender = Storage::create(dir.path(), &multi_info());
+
+        assert_eq!(contents(&dir, "root/a/x.txt"), b"keep");
+        assert_eq!(owner.read_piece(0).unwrap(), b"abcdefgh");
+        assert_eq!(contender.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        drop(owner);
+        let mut resumed = Storage::create(dir.path(), &multi_info()).unwrap();
+        assert_eq!(resumed.read_piece(0).unwrap(), b"keea");
     }
 
     #[test]

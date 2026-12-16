@@ -243,7 +243,7 @@ impl ConnectionManager {
                 biased;
                 _ = async { let _ = self.shutdown.wait_for(|&stop| stop).await; } => break Outcome::Stopped,
                 _ = tokio::time::sleep_until(self.state.next_write().into()) => {
-                    self.record_state(Status::Downloading);
+                    let _ = self.record_state(Status::Downloading);
                 }
                 message = self.rx.recv() => {
                     let Some(message) = message else { break Outcome::Stopped };
@@ -255,9 +255,8 @@ impl ConnectionManager {
             }
         };
 
-        if outcome == Outcome::Stopped {
-            self.record_state(Status::Stopped);
-        }
+        let tx = self.progress_tx.clone();
+        let outcome = outcome.finish(&tx, |status| self.record_state(status));
         self.replenisher.abort();
         let _ = (&mut self.replenisher).await;
         outcome
@@ -267,13 +266,13 @@ impl ConnectionManager {
         self.throughput.total_bytes()
     }
 
-    fn record_state(&mut self, status: Status) {
+    fn record_state(&mut self, status: Status) -> Result<(), String> {
         let now = Instant::now();
         let live = Live {
             download_rate: self.throughput.bytes_per_sec(now).map(|rate| rate as u64),
             peers_live: self.live_peers(),
         };
-        self.state.record(&self.bitfield, status, live, now);
+        self.state.record(&self.bitfield, status, live, now)
     }
 
     fn handle_message(&mut self, message: ManagerMessage) -> Option<Outcome> {
@@ -405,12 +404,9 @@ impl ConnectionManager {
                 }
 
                 if let Err(error) = self.storage.write_piece(index, &piece) {
-                    self.record_state(Status::Failed);
-                    let reason = format!("cannot write piece {index}: {error}");
-                    let _ = self.progress_tx.send(ProgressEvent::Failed {
-                        reason: reason.clone(),
-                    });
-                    return Some(Outcome::Failed(reason));
+                    return Some(Outcome::Failed(format!(
+                        "cannot write piece {index}: {error}"
+                    )));
                 }
 
                 self.throughput.record(Instant::now(), piece.len() as u64);
@@ -421,8 +417,6 @@ impl ConnectionManager {
                 let _ = self.progress_tx.send(ProgressEvent::PieceDownloaded);
 
                 if self.bitfield.is_completed() {
-                    self.record_state(Status::Completed);
-                    let _ = self.progress_tx.send(ProgressEvent::Completed);
                     return Some(Outcome::Completed);
                 }
 
@@ -605,5 +599,149 @@ impl ConnectionManager {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{
+        state::{self, StatePaths, TorrentState},
+        torrent_file::{Info, Layout},
+    };
+    use std::{fs, path::Path};
+
+    fn manager_with_blocked_checkpoint(
+        dir: &Path,
+        shutdown: watch::Receiver<bool>,
+    ) -> (ConnectionManager, mpsc::UnboundedReceiver<ProgressEvent>) {
+        let info = Info {
+            name: "payload".into(),
+            piece_length: 1,
+            pieces: Vec::new(),
+            layout: Layout::Single { length: 1 },
+        };
+        let storage = Storage::create(dir, &info).unwrap();
+        let paths = StatePaths::new(dir, "ab01");
+        fs::create_dir(&paths.tmp).unwrap();
+        let state = StateRecorder::new(
+            TorrentState {
+                version: state::STATE_VERSION,
+                info_hash: "ab01".into(),
+                name: info.name,
+                destination: dir.into(),
+                total_length: 1,
+                piece_length: 1,
+                piece_count: 1,
+                have: "00".into(),
+                status: Status::Downloading,
+                updated_at: state::now_rfc3339(),
+                download_rate: None,
+                peers_live: None,
+                pid: None,
+            },
+            paths,
+            STATE_WRITE_INTERVAL,
+        );
+        let (progress_tx, progress_rx) = mpsc::unbounded_channel();
+        let manager = ConnectionManager::new(
+            Swarm {
+                dialer: Dialer::new(PieceLayout::new(1, 1), vec![0; 20], "peer".into()),
+                peers: &[],
+                tracker_interval: 3_600,
+                tracker_request: TrackerRequest::from(
+                    "http://127.0.0.1:1".into(),
+                    "ab01".into(),
+                    "peer".into(),
+                    6881,
+                    1,
+                ),
+            },
+            vec![sha1(b"x").1],
+            storage,
+            progress_tx,
+            Bitfield::new(1),
+            state,
+            shutdown,
+        );
+        (manager, progress_rx)
+    }
+
+    fn assert_checkpoint_failure(
+        outcome: Outcome,
+        mut progress: mpsc::UnboundedReceiver<ProgressEvent>,
+    ) {
+        let Outcome::Failed(reason) = outcome else {
+            panic!("expected checkpoint failure, got {outcome:?}");
+        };
+        assert!(reason.contains("ab01.json"), "{reason}");
+        let terminal_events: Vec<_> = std::iter::from_fn(|| progress.try_recv().ok())
+            .filter(|event| {
+                matches!(
+                    event,
+                    ProgressEvent::Completed | ProgressEvent::Failed { .. }
+                )
+            })
+            .collect();
+        assert!(matches!(
+            terminal_events.as_slice(),
+            [ProgressEvent::Failed { reason: event_reason }] if event_reason == &reason
+        ));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_failure_prevents_successful_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(true);
+        let (mut manager, progress) = manager_with_blocked_checkpoint(dir.path(), shutdown);
+
+        assert_checkpoint_failure(manager.download().await, progress);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_failure_prevents_successful_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, progress) = manager_with_blocked_checkpoint(dir.path(), shutdown);
+        queue_piece(&mut manager, b"x");
+
+        assert_checkpoint_failure(manager.download().await, progress);
+        assert_eq!(fs::read(dir.path().join("payload")).unwrap(), b"x");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_failure_preserves_piece_write_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, progress) = manager_with_blocked_checkpoint(dir.path(), shutdown);
+        manager.piece_hashes[0] = sha1(b"xy").1;
+        queue_piece(&mut manager, b"xy");
+
+        let outcome = manager.download().await;
+        assert!(matches!(
+            &outcome,
+            Outcome::Failed(reason) if reason.contains("cannot write piece 0")
+        ));
+        assert_checkpoint_failure(outcome, progress);
+    }
+
+    fn queue_piece(manager: &mut ConnectionManager, piece: &[u8]) {
+        let address = "test-peer".to_string();
+        let (tx, _rx) = mpsc::channel(1);
+        manager.connections.insert(
+            address.clone(),
+            ConnectionHandle {
+                address: address.clone(),
+                choked: false,
+                is_downloading: true,
+                current_piece: Some(0),
+                available_pieces: HashSet::from([0]),
+                tx,
+            },
+        );
+        manager
+            .tx
+            .try_send(ManagerMessage::PieceRecieved(address, 0, piece.to_vec()))
+            .unwrap();
     }
 }

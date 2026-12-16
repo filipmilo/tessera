@@ -1,5 +1,5 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,13 +46,32 @@ impl Drop for SocketGuard {
     }
 }
 
+fn socket_address(path: &Path) -> io::Result<(PathBuf, Option<std::fs::File>)> {
+    #[cfg(target_os = "linux")]
+    if std::os::unix::net::SocketAddr::from_pathname(path).is_err()
+        && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+    {
+        use std::os::fd::AsRawFd;
+        let directory = std::fs::File::open(parent)?;
+        let alias = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        return Ok((alias.join(name), Some(directory)));
+    }
+    Ok((path.to_owned(), None))
+}
+
+pub async fn connect(path: &Path) -> io::Result<UnixStream> {
+    let (address, _directory) = socket_address(path)?;
+    UnixStream::connect(address).await
+}
+
 pub async fn serve(path: PathBuf, hub: Arc<Hub>) -> io::Result<SocketGuard> {
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let listener = UnixListener::bind(&path)?;
+    let (address, _directory) = socket_address(&path)?;
+    let listener = UnixListener::bind(address)?;
     let (shutdown, stop) = oneshot::channel();
     let server = tokio::spawn(accept_clients(listener, hub, stop));
     Ok(SocketGuard {
@@ -114,6 +133,28 @@ mod tests {
     use crate::protocol::hub::{Hub, tests::started};
 
     type Client = Lines<BufReader<UnixStream>>;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_long_state_directory_still_serves_its_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("a".repeat(110));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a.sock");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let guard = serve(path.clone(), Arc::new(Hub::spawn(rx))).await.unwrap();
+        let mut reader = BufReader::new(super::connect(&path).await.unwrap()).lines();
+        tx.send(started(10, 2)).unwrap();
+        assert!(matches!(
+            read_event(&mut reader).await,
+            ProgressEvent::Started {
+                already_have: 2,
+                ..
+            }
+        ));
+        drop(guard);
+        assert!(!path.exists());
+    }
 
     async fn read_event(client: &mut Client) -> ProgressEvent {
         let line = timeout(Duration::from_secs(3), client.next_line())

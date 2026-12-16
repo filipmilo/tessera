@@ -13,7 +13,7 @@ use super::{
     resume::{Expected, ResumePlan, plan_resume, recheck},
     state::{
         Live, STATE_VERSION, STATE_WRITE_INTERVAL, StatePaths, StateRecorder, Status, TorrentState,
-        acquire_lock, load,
+        acquire_lock, load, now_rfc3339, save_atomic,
     },
     storage::Storage,
     torrent_file::{Info, TorrentFile},
@@ -42,6 +42,40 @@ pub enum Outcome {
     Completed,
     Stopped,
     Failed(String),
+}
+
+impl Outcome {
+    pub(super) fn finish(
+        self,
+        progress_tx: &UnboundedSender<ProgressEvent>,
+        record: impl FnOnce(Status) -> Result<(), String>,
+    ) -> Self {
+        let status = match &self {
+            Outcome::Completed => Status::Completed,
+            Outcome::Stopped => Status::Stopped,
+            Outcome::Failed(_) => Status::Failed,
+        };
+        let outcome = match record(status) {
+            Ok(()) => self,
+            Err(error) => Outcome::Failed(match self {
+                Outcome::Failed(reason) => format!("{reason}; {error}"),
+                Outcome::Completed | Outcome::Stopped => error,
+            }),
+        };
+
+        let event = match &outcome {
+            Outcome::Completed => Some(ProgressEvent::Completed),
+            Outcome::Stopped => None,
+            Outcome::Failed(reason) => Some(ProgressEvent::Failed {
+                reason: reason.clone(),
+            }),
+        };
+        if let Some(event) = event {
+            let _ = progress_tx.send(event);
+        }
+
+        outcome
+    }
 }
 
 #[derive(Debug)]
@@ -101,16 +135,32 @@ impl LockedDownload {
         let output_path = Storage::root(dest, &torrent.info);
         let pieces = DownloadTask::piece_hashes(&torrent.info);
         let piece_count = pieces.len();
+        let pending = paths.json.with_extension("recheck");
+        let interrupted = pending
+            .try_exists()
+            .map_err(|error| format!("{}: {error}", pending.display()))?;
+        let saved = load(&paths.json);
+        let checkpoint = match &saved {
+            Ok(Some(state)) if state.status != Status::Downloading => fs::metadata(&paths.json)
+                .and_then(|file| file.modified())
+                .ok(),
+            _ => None,
+        };
         let resume = plan_resume(
-            load(&paths.json),
+            saved,
             &Expected {
                 info_hash: &info_hash,
                 destination: &destination,
                 piece_count,
             },
-            Storage::files_match(dest, &torrent.info),
-            args.recheck,
+            Storage::matches_checkpoint(dest, &torrent.info, checkpoint),
+            args.recheck || interrupted,
         );
+        let rechecking = resume == ResumePlan::Recheck;
+        if rechecking && !interrupted {
+            File::create_new(&pending)
+                .map_err(|error| format!("{}: {error}", pending.display()))?;
+        }
         let mut storage = Storage::create(dest, &torrent.info)
             .map_err(|error| format!("{}: {error}", output_path.display()))?;
 
@@ -143,13 +193,18 @@ impl LockedDownload {
             total_length,
             piece_length: torrent.info.piece_length,
             piece_count,
-            have: String::new(),
-            status: Status::Downloading,
-            updated_at: String::new(),
+            have: have.to_hex(),
+            status: Status::Stopped,
+            updated_at: now_rfc3339(),
             download_rate: None,
             peers_live: None,
             pid: None,
         };
+        if rechecking {
+            save_atomic(&state, &paths)
+                .map_err(|error| format!("{}: {error}", paths.json.display()))?;
+            fs::remove_file(&pending).map_err(|error| format!("{}: {error}", pending.display()))?;
+        }
         Ok(PreparedDownload {
             socket_path: paths.sock.clone(),
             session: DownloadSession {
@@ -295,13 +350,16 @@ impl DownloadSession {
             already_have,
         });
 
+        let finish = |recorder: &mut StateRecorder, outcome: Outcome| {
+            outcome.finish(&progress_tx, |status| {
+                recorder.record(&have, status, Live::default(), Instant::now())
+            })
+        };
         if already_have == pieces.len() {
-            recorder.record(&have, Status::Completed, Live::default(), Instant::now());
-            let _ = progress_tx.send(ProgressEvent::Completed);
-            return Outcome::Completed;
+            return finish(&mut recorder, Outcome::Completed);
         }
 
-        recorder.record(&have, Status::Downloading, Live::default(), Instant::now());
+        let _ = recorder.record(&have, Status::Downloading, Live::default(), Instant::now());
         let left = total_length
             - have
                 .get_available_pieces()
@@ -327,17 +385,17 @@ impl DownloadSession {
                     _ = shutdown.wait_for(|&stop| stop) => break None,
                     response = &mut started => break Some(response),
                     _ = tokio::time::sleep_until(recorder.next_write().into()) => {
-                        recorder.record(&have, Status::Downloading, Live::default(), Instant::now());
+                        let _ = recorder.record(&have, Status::Downloading, Live::default(), Instant::now());
                     }
                 }
             }
         };
         let Some(response) = response else {
-            recorder.record(&have, Status::Stopped, Live::default(), Instant::now());
+            let outcome = finish(&mut recorder, Outcome::Stopped);
             tracker_request
                 .announce_terminal(Event::Stopped, 0, left)
                 .await;
-            return Outcome::Stopped;
+            return outcome;
         };
 
         match response {
@@ -379,19 +437,11 @@ impl DownloadSession {
             }
             Ok(TrackerResponse::Failure(reason)) => {
                 let reason = format!("tracker refused the announce: {reason}");
-                recorder.record(&have, Status::Failed, Live::default(), Instant::now());
-                let _ = progress_tx.send(ProgressEvent::Failed {
-                    reason: reason.clone(),
-                });
-                Outcome::Failed(reason)
+                finish(&mut recorder, Outcome::Failed(reason))
             }
             Err(error) => {
                 let reason = format!("could not reach the tracker: {}", error.without_url());
-                recorder.record(&have, Status::Failed, Live::default(), Instant::now());
-                let _ = progress_tx.send(ProgressEvent::Failed {
-                    reason: reason.clone(),
-                });
-                Outcome::Failed(reason)
+                finish(&mut recorder, Outcome::Failed(reason))
             }
         }
     }
@@ -504,6 +554,60 @@ mod tests {
                 let (actual, _) = sha1(&piece);
                 assert_eq!(actual, expected, "piece {index} has the wrong SHA-1");
             });
+    }
+
+    fn check_recovery_after_change(change: impl FnOnce(&Path)) {
+        let dir = tempfile::tempdir().unwrap();
+        let args = DownloadArgs {
+            torrent: dir.path().join("sample.torrent"),
+            dest: dir.path().join("out"),
+            state_dir: None,
+            log_file: None,
+            recheck: false,
+            headless: true,
+            detach: false,
+        };
+        fs::write(&args.torrent, TorrentBytes::default().encode()).unwrap();
+        let prepare = || {
+            DownloadTask::lock(&args.torrent, dir.path())
+                .unwrap()
+                .prepare(&args)
+                .unwrap()
+        };
+        let mut before = prepare();
+        let mut old = Bitfield::new(3);
+        (0..3).for_each(|index| old.set_downloaded(index));
+        before
+            .session
+            .recorder
+            .record_startup(&old, Status::Completed)
+            .unwrap();
+        let output = before.session.output_path.clone();
+        drop(before);
+        change(&output);
+        let interrupted = prepare();
+        assert_eq!(interrupted.session.have.count(), 0);
+        drop(interrupted);
+        assert_eq!(fs::metadata(output).unwrap().len(), 40_000);
+        assert_eq!(prepare().session.have.count(), 0);
+    }
+
+    #[test]
+    fn replacing_a_completed_file_with_same_length_requires_recheck() {
+        check_recovery_after_change(|output| {
+            let replacement = File::create(output).unwrap();
+            replacement.set_len(40_000).unwrap();
+            replacement
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn failed_startup_after_resizing_never_restores_old_completion() {
+        check_recovery_after_change(|output| {
+            File::create(output).unwrap();
+        });
     }
 
     #[test]

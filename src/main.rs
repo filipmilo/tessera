@@ -119,9 +119,14 @@ async fn run_tui(
     let task = tokio::spawn(prepared.run(progress_tx, shutdown_rx));
     let outcome = run_dashboard(tui::app::App::new(progress_rx, Instant::now()));
     let _ = shutdown_tx.send(true);
-    task.await.map_err(|error| error.to_string())?;
-
-    outcome.map(show_summary)
+    let result = task.await.map_err(|error| error.to_string())?;
+    let summary = outcome?;
+    if let protocol::download_task::Outcome::Failed(reason) = result
+        && !summary.reason.is_failure()
+    {
+        return Err(reason);
+    }
+    Ok(show_summary(summary))
 }
 
 fn run_dashboard(mut app: tui::app::App) -> Result<tui::summary::Summary, String> {
