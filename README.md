@@ -4,7 +4,14 @@
 
 A Rust BitTorrent client that downloads single- and multi-file torrents, resumes saved downloads, and shows progress in a live terminal dashboard. Downloads can also run in the foreground without a dashboard or as detached background processes.
 
-[TUI screenshot (peer address redacted)](docs/assets/tui.txt)
+Watch Tessera download and verify a 1.6 GiB Proxmox VE ISO from local peers in this 42-second time-lapse.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/tessera-demo-still.png">
+  <img src="docs/assets/tessera-demo.gif" alt="Tessera's terminal dashboard shows peer connections, transfer speed and progress until all 3,255 pieces are verified.">
+</picture>
+
+[Full HD video (MP4)](docs/assets/tessera-demo.mp4) · [Text snapshot](docs/assets/tui.txt)
 
 ## Install
 
