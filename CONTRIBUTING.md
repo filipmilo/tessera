@@ -31,10 +31,6 @@ Tests live in a `#[cfg(test)] mod tests` block beside the code they cover.
 
 Linux is the primary target. The project should build on macOS. Windows-specific work is out of scope.
 
-## Specs and plans
-
-Design specs live in `docs/superpowers/specs/` and implementation plans in `docs/superpowers/plans/`. For anything larger than a small fix, add or update the relevant spec or plan before the code.
-
 ## License
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed under MIT OR Apache-2.0, without any additional terms or conditions.
