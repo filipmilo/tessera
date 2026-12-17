@@ -46,3 +46,11 @@ Each push to `main` runs release-please. Review the version, lockfile and change
 The workflow uses GitHub’s built-in token. If CI does not start for an automated PR, check out the release branch, push an empty commit with `git commit --allow-empty -m "ci: run release checks"` followed by `git push`, and verify the checks before merging. The repository must allow Actions to create pull requests.
 
 Each successful build uploads a `tessera-<tag>-<target>.tar.gz` archive and a matching SHA-256 file. The Linux targets are required. Apple Silicon is best effort.
+
+The Release workflow dispatches Apple Silicon packaging to a separate workflow so a shortage of macOS runners cannot fail a Linux release. An Intel Mac cross-compiles the ARM64 binary and checks its architecture with `lipo`. To retry just the macOS archive for a published release, run the following command with the correct tag.
+
+```sh
+gh workflow run release-macos.yml --ref main -f tag=v0.2.0
+```
+
+This replaces only the Apple Silicon archive and its checksum on that release.

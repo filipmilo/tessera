@@ -38,19 +38,10 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            runner: ubuntu-latest
             tool: cargo
-            optional: false
           - target: aarch64-unknown-linux-musl
-            runner: ubuntu-latest
             tool: cross
-            optional: false
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-            tool: cargo
-            optional: true
-    runs-on: ${{ matrix.runner }}
-    continue-on-error: ${{ matrix.optional }}
+    runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.release-please.outputs.tag_name }}
       TARGET: ${{ matrix.target }}
@@ -79,3 +70,18 @@ jobs:
         run: |
           archive="tessera-$TAG-$TARGET.tar.gz"
           gh release upload "$TAG" "$archive" "$archive.sha256" --clobber
+
+  request-macos:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Request the optional Apple Silicon archive
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: gh workflow run release-macos.yml --ref main -f tag="$TAG"

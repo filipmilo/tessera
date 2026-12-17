@@ -1,0 +1,54 @@
+name: Apple Silicon release
+run-name: Apple Silicon archive for ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Tessera release tag, such as v0.2.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tessera-macos-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26-intel
+    env:
+      TAG: ${{ inputs.tag }}
+      TARGET: aarch64-apple-darwin
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$TAG" --json isDraft --jq '.isDraft' | grep -qx false
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - run: cargo build --release --locked --target "$TARGET" --bin tessera
+      - name: Verify architecture and package
+        run: |
+          lipo "target/$TARGET/release/tessera" -verify_arch arm64
+          archive="tessera-$TAG-$TARGET.tar.gz"
+          tar -czf "$archive" -C "target/$TARGET/release" tessera
+          shasum -a 256 "$archive" > "$archive.sha256"
+          shasum -a 256 -c "$archive.sha256"
+      - name: Upload Apple Silicon assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="tessera-$TAG-$TARGET.tar.gz"
+          gh release upload "$TAG" "$archive" "$archive.sha256" --clobber
