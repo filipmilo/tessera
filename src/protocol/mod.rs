@@ -14,4 +14,5 @@ pub mod state;
 mod storage;
 mod torrent_file;
 mod tracker;
+mod tracker_tiers;
 mod utils;

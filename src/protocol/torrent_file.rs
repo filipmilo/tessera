@@ -1,12 +1,15 @@
 use std::collections::HashSet;
 
-use super::bencode::{BencodeState, BencodedDictionary};
+use super::{
+    bencode::{BencodeState, BencodedDictionary},
+    tracker::is_http,
+};
 
 const PIECE_HASH_LENGTH: usize = 20;
 
 #[derive(Debug)]
 pub struct TorrentFile {
-    pub announce: String,
+    pub trackers: Vec<Vec<String>>,
     pub info: Info,
     pub info_raw: Vec<u8>,
 }
@@ -15,17 +18,41 @@ impl TryFrom<BencodedDictionary> for TorrentFile {
     type Error = String;
 
     fn try_from(value: BencodedDictionary) -> Result<Self, Self::Error> {
-        if !value.contains_key("announce") || !value.contains_key("info") {
-            return Err(String::from("Error parsing TorrentFile, not valid."));
-        }
-
-        let (info, raw) = value.get("info").unwrap().try_into_dict()?;
+        let (info, raw) = required(&value, "info", "TorrentFile")?.try_into_dict()?;
 
         Ok(TorrentFile {
-            announce: value.get("announce").unwrap().try_into_string()?,
+            trackers: tracker_tiers(&value)?,
             info: Info::try_from(info)?,
             info_raw: raw,
         })
+    }
+}
+
+fn tracker_tiers(torrent: &BencodedDictionary) -> Result<Vec<Vec<String>>, String> {
+    let tiers: Vec<Vec<String>> = torrent
+        .get("announce-list")
+        .and_then(|tiers| tiers.try_into_list().ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|tier| tier.try_into_list().ok())
+        .map(|tier| {
+            tier.iter()
+                .filter_map(|url| url.try_into_string().ok())
+                .filter(|url| !url.is_empty())
+                .collect()
+        })
+        .filter(|tier: &Vec<String>| !tier.is_empty())
+        .collect();
+
+    let has_http_tracker = tiers.iter().flatten().any(|url| is_http(url));
+    let needs_announce =
+        tiers.is_empty() || (!has_http_tracker && torrent.contains_key("announce"));
+
+    if needs_announce {
+        let announce = required(torrent, "announce", "TorrentFile")?.try_into_string()?;
+        Ok(vec![vec![announce]])
+    } else {
+        Ok(tiers)
     }
 }
 
@@ -217,6 +244,47 @@ e4:name4:root12:piece lengthi4e6:pieces40:aaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbb
 
     pub(crate) fn parse_info(bytes: &[u8]) -> Result<Info, String> {
         Info::try_from(Bencode::decode_dict(bytes.to_vec())?)
+    }
+
+    fn parse_trackers(entries: &str) -> Result<Vec<Vec<String>>, String> {
+        let info = "4:infod6:lengthi1e4:name1:a12:piece lengthi4e6:pieces20:aaaaaaaaaaaaaaaaaaaae";
+        let torrent = format!("d{entries}{info}e").into_bytes();
+        TorrentFile::try_from(Bencode::decode_dict(torrent)?).map(|torrent| torrent.trackers)
+    }
+
+    #[test]
+    fn an_announce_list_replaces_announce_and_keeps_its_tiers() {
+        let trackers =
+            parse_trackers("8:announce1:a13:announce-listll8:http://b8:http://cel7:udp://dee")
+                .unwrap();
+        assert_eq!(trackers, [vec!["http://b", "http://c"], vec!["udp://d"]]);
+    }
+
+    #[test]
+    fn an_announce_list_is_enough_without_announce() {
+        let trackers = parse_trackers("13:announce-listll1:bee").unwrap();
+        assert_eq!(trackers, [["b"]]);
+    }
+
+    #[test]
+    fn an_unusable_announce_list_falls_back_to_announce() {
+        [
+            "",
+            "13:announce-listle",
+            "13:announce-listllee",
+            "13:announce-list1:b",
+            "13:announce-listll7:udp://bee",
+        ]
+        .iter()
+        .for_each(|list| {
+            let trackers = parse_trackers(&format!("8:announce1:a{list}")).unwrap();
+            assert_eq!(trackers, [["a"]], "{list}");
+        });
+    }
+
+    #[test]
+    fn a_torrent_without_any_tracker_is_rejected() {
+        assert!(parse_trackers("").unwrap_err().contains("announce"));
     }
 
     #[test]

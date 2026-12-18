@@ -7,6 +7,11 @@ use super::{
     constants::NUMBER_OF_WANTED_PEERS,
 };
 
+pub fn is_http(url: &str) -> bool {
+    let url = url.to_ascii_lowercase();
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
     Started,
@@ -97,11 +102,12 @@ impl TryFrom<BencodedDictionary> for PeerInfo {
             peers: value
                 .get("peers")
                 .unwrap()
-                .try_into_string_vec()
-                .unwrap()
-                .chunks(6)
-                .map(|chunk| Peer::try_from(chunk).unwrap())
-                .collect::<Vec<Peer>>(),
+                .try_into_string_vec()?
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .map(|chunk| Peer::try_from(chunk.as_slice()))
+                .collect::<Result<Vec<Peer>, _>>()?,
         })
     }
 }
@@ -126,9 +132,9 @@ pub struct TrackerRequest {
 }
 
 impl TrackerRequest {
-    pub fn from(url: String, info_hash: String, peer_id: String, port: u32, left: u64) -> Self {
+    pub fn from(info_hash: String, peer_id: String, port: u32, left: u64) -> Self {
         Self {
-            url,
+            url: String::new(),
             info_hash,
             peer_id,
             port,
@@ -139,6 +145,13 @@ impl TrackerRequest {
             // NOTE: Default to compact format to support larger palette of peers.
             compact: true,
             event: None,
+        }
+    }
+
+    pub fn for_tracker(&self, url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            ..self.clone()
         }
     }
 
@@ -216,13 +229,7 @@ mod tests {
     use super::*;
 
     fn request() -> TrackerRequest {
-        TrackerRequest::from(
-            "http://t/announce".into(),
-            "%ab".into(),
-            "id".into(),
-            6881,
-            8,
-        )
+        TrackerRequest::from("%ab".into(), "id".into(), 6881, 8).for_tracker("http://t/announce")
     }
 
     #[test]

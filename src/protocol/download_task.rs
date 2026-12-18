@@ -17,7 +17,8 @@ use super::{
     },
     storage::Storage,
     torrent_file::{Info, TorrentFile},
-    tracker::{Event, TrackerRequest, TrackerResponse},
+    tracker::{Event, TrackerRequest},
+    tracker_tiers::TrackerTiers,
     utils::{hex, sha1},
 };
 use crate::{cli::DownloadArgs, tui::ProgressEvent};
@@ -373,14 +374,15 @@ impl DownloadSession {
 
         let peer_id = format!("-RS0001-{}", nanoid!(12));
 
-        let tracker_request =
-            TrackerRequest::from(torrent.announce, info_hash, peer_id.clone(), 6881, left);
+        let trackers = TrackerTiers::new(
+            TrackerRequest::from(info_hash, peer_id.clone(), 6881, left),
+            torrent.trackers,
+        );
 
         let _ = progress_tx.send(ProgressEvent::TrackerQuery);
 
         let response = {
-            let started_request = tracker_request.with_event(Event::Started);
-            let mut started = std::pin::pin!(started_request.fetch_peer_info());
+            let mut started = std::pin::pin!(trackers.announce());
             loop {
                 tokio::select! {
                     biased;
@@ -394,14 +396,12 @@ impl DownloadSession {
         };
         let Some(response) = response else {
             let outcome = finish(&mut recorder, Outcome::Stopped);
-            tracker_request
-                .announce_terminal(Event::Stopped, 0, left)
-                .await;
+            trackers.announce_terminal(Event::Stopped, 0, left).await;
             return outcome;
         };
 
         match response {
-            Ok(TrackerResponse::Success(peer_info)) => {
+            Ok(peer_info) => {
                 let ip_v4_peers = peer_info.ip_v4_peers();
 
                 let _ = progress_tx.send(ProgressEvent::TrackerPeers {
@@ -413,7 +413,7 @@ impl DownloadSession {
                         dialer: Dialer::new(layout, raw_info_hash, peer_id),
                         peers: &ip_v4_peers,
                         tracker_interval: peer_info.interval,
-                        tracker_request: tracker_request.clone(),
+                        trackers: trackers.clone(),
                     },
                     pieces,
                     storage,
@@ -431,20 +431,13 @@ impl DownloadSession {
                     Outcome::Failed(_) => None,
                 };
                 if let Some(event) = event {
-                    tracker_request
+                    trackers
                         .announce_terminal(event, downloaded, left - downloaded)
                         .await;
                 }
                 outcome
             }
-            Ok(TrackerResponse::Failure(reason)) => {
-                let reason = format!("tracker refused the announce: {reason}");
-                finish(&mut recorder, Outcome::Failed(reason))
-            }
-            Err(error) => {
-                let reason = format!("could not reach the tracker: {}", error.without_url());
-                finish(&mut recorder, Outcome::Failed(reason))
-            }
+            Err(reason) => finish(&mut recorder, Outcome::Failed(reason)),
         }
     }
 }

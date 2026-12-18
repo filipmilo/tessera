@@ -156,6 +156,7 @@ The client is leech-only. It connects to peers to download and has no incoming p
 | Bencode and metainfo (`.torrent`) parsing | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
 | Single-file and multi-file torrents | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
 | HTTP tracker announce with periodic re-announce | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
+| Multi-tracker `announce-list` | [12](https://www.bittorrent.org/beps/bep_0012.html) | ✅ Supported |
 | Compact peer lists | [23](https://www.bittorrent.org/beps/bep_0023.html) | ✅ Supported |
 | Peer handshake and download-side messages (choke, unchoke, interested, have, bitfield, request, piece, cancel) | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
 | Keep-alives | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
@@ -168,7 +169,6 @@ The client is leech-only. It connects to peers to download and has no incoming p
 | Incoming connections (nothing listens on the announced port) | [3](https://www.bittorrent.org/beps/bep_0003.html) | ❌ Missing |
 | Uploading / seeding (peer requests are not served, no choking algorithm) | [3](https://www.bittorrent.org/beps/bep_0003.html) | ❌ Missing |
 | UDP trackers | [15](https://www.bittorrent.org/beps/bep_0015.html) | ❌ Missing |
-| Multi-tracker `announce-list` | [12](https://www.bittorrent.org/beps/bep_0012.html) | ❌ Missing |
 | DHT | [5](https://www.bittorrent.org/beps/bep_0005.html) | ❌ Missing |
 | Peer exchange (PEX) | [11](https://www.bittorrent.org/beps/bep_0011.html) | ❌ Missing |
 | Magnet links and metadata exchange | [9](https://www.bittorrent.org/beps/bep_0009.html) | ❌ Missing |

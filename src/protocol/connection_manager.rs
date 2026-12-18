@@ -19,7 +19,8 @@ use super::{
     piece_layout::PieceLayout,
     state::{Live, STATE_WRITE_INTERVAL, StateRecorder, Status},
     storage::Storage,
-    tracker::{Peer, TrackerRequest, TrackerResponse},
+    tracker::Peer,
+    tracker_tiers::TrackerTiers,
     utils::sha1,
 };
 
@@ -86,7 +87,7 @@ pub(super) struct Swarm<'a> {
     pub dialer: Dialer,
     pub peers: &'a [Peer],
     pub tracker_interval: u64,
-    pub tracker_request: TrackerRequest,
+    pub trackers: TrackerTiers,
 }
 
 #[derive(Debug)]
@@ -130,7 +131,7 @@ impl ConnectionManager {
             dialer,
             peers,
             tracker_interval,
-            tracker_request,
+            trackers,
         } = swarm;
         let (tx, rx) = mpsc::channel::<ManagerMessage>(100);
         let (announce_tx, announce_rx) = mpsc::channel::<()>(1);
@@ -140,7 +141,7 @@ impl ConnectionManager {
             .for_each(|peer| dialer.dial(peer.clone(), tx.clone()));
 
         let replenisher = tokio::spawn(Self::replenish(
-            tracker_request,
+            trackers,
             Duration::from_secs(tracker_interval),
             announce_rx,
             tx.clone(),
@@ -175,8 +176,8 @@ impl ConnectionManager {
     // new ones -- and never sooner than MIN_ANNOUNCE_GAP, so a burst of deaths
     // cannot become a burst of announces.
     async fn replenish(
-        request: TrackerRequest,
-        interval: Duration,
+        trackers: TrackerTiers,
+        mut interval: Duration,
         mut wake: mpsc::Receiver<()>,
         tx: mpsc::Sender<ManagerMessage>,
     ) {
@@ -200,14 +201,13 @@ impl ConnectionManager {
 
             announced_at = Instant::now();
 
-            let discovered = match request.fetch_peer_info().await {
-                Ok(TrackerResponse::Success(info)) => info.ip_v4_peers(),
-                Ok(TrackerResponse::Failure(reason)) => {
-                    tracing::info!("Tracker refused the re-announce: {:?}", reason);
-                    continue;
+            let discovered = match trackers.announce().await {
+                Ok(info) => {
+                    interval = Duration::from_secs(info.interval);
+                    info.ip_v4_peers()
                 }
-                Err(error) => {
-                    tracing::info!("Re-announce failed: {}", error);
+                Err(reason) => {
+                    tracing::info!("Re-announce failed: {reason}");
                     continue;
                 }
             };
@@ -608,6 +608,7 @@ mod tests {
     use crate::protocol::{
         state::{self, StatePaths, TorrentState},
         torrent_file::{Info, Layout},
+        tracker::TrackerRequest,
     };
     use std::{fs, path::Path};
 
@@ -649,12 +650,9 @@ mod tests {
                 dialer: Dialer::new(PieceLayout::new(1, 1), vec![0; 20], "peer".into()),
                 peers: &[],
                 tracker_interval: 3_600,
-                tracker_request: TrackerRequest::from(
-                    "http://127.0.0.1:1".into(),
-                    "ab01".into(),
-                    "peer".into(),
-                    6881,
-                    1,
+                trackers: TrackerTiers::new(
+                    TrackerRequest::from("ab01".into(), "peer".into(), 6881, 1),
+                    vec![vec!["http://127.0.0.1:1".into()]],
                 ),
             },
             vec![sha1(b"x").1],
