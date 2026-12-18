@@ -365,11 +365,30 @@ mod tests {
 
     #[tokio::test]
     async fn a_malformed_peer_list_falls_through_to_the_next_tier() {
-        let malformed = FakeTracker::start(PEERS_AS_DICTIONARIES).await;
-        let accepting = FakeTracker::start(ACCEPTED).await;
-        let trackers = tiers(vec![vec![&malformed.url], vec![&accepting.url]]);
+        for body in [
+            PEERS_AS_DICTIONARIES,
+            "d8:intervali1800e5:peers1:xe",
+            "d8:intervali1800e5:peers7:\x7f\x00\x00\x01\x1a\x0axe",
+        ] {
+            let malformed = FakeTracker::start(body).await;
+            let accepting = FakeTracker::start(ACCEPTED).await;
+            let trackers = tiers(vec![vec![&malformed.url], vec![&accepting.url]]);
 
-        assert!(trackers.announce().await.is_ok());
+            assert_eq!(
+                trackers.announce().await.unwrap().peers.len(),
+                1,
+                "{body:?}"
+            );
+            assert_eq!(accepting.events(), [event("started")], "{body:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_compact_peer_list_is_a_success() {
+        let primary = FakeTracker::start("d8:intervali1800e5:peers0:e").await;
+        let trackers = tiers(vec![vec![&primary.url]]);
+
+        assert!(trackers.announce().await.unwrap().peers.is_empty());
     }
 
     #[tokio::test]

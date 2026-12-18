@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, watch};
+use tokio::{
+    sync::{mpsc, watch},
+    time,
+};
 
 use crate::{
     protocol::piece_selection::PieceSelection,
@@ -20,7 +23,7 @@ use super::{
     piece_layout::PieceLayout,
     state::{Live, STATE_WRITE_INTERVAL, StateRecorder, Status},
     storage::Storage,
-    tracker::Peer,
+    tracker::{Peer, PeerInfo},
     tracker_tiers::TrackerTiers,
     utils::sha1,
 };
@@ -143,7 +146,7 @@ impl ConnectionManager {
             .for_each(|peer| dialer.dial(peer.clone(), tx.clone()));
 
         let replenisher = tokio::spawn(Self::replenish(
-            trackers,
+            async move || trackers.announce().await,
             Duration::from_secs(tracker_interval),
             announce_rx,
             tx.clone(),
@@ -179,16 +182,16 @@ impl ConnectionManager {
     // new ones -- and never sooner than MIN_ANNOUNCE_GAP, so a burst of deaths
     // cannot become a burst of announces.
     async fn replenish(
-        trackers: TrackerTiers,
+        announce: impl AsyncFn() -> Result<PeerInfo, String>,
         mut interval: Duration,
         mut wake: mpsc::Receiver<()>,
         tx: mpsc::Sender<ManagerMessage>,
     ) {
-        let mut announced_at = Instant::now();
+        let mut announced_at = time::Instant::now();
 
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
+                _ = time::sleep(interval) => {}
                 woken = wake.recv() => {
                     if woken.is_none() {
                         return;
@@ -196,20 +199,17 @@ impl ConnectionManager {
                 }
             }
 
-            let since = announced_at.elapsed();
+            time::sleep_until(announced_at + MIN_ANNOUNCE_GAP).await;
+            let started_at = time::Instant::now();
 
-            if since < MIN_ANNOUNCE_GAP {
-                tokio::time::sleep(MIN_ANNOUNCE_GAP - since).await;
-            }
-
-            announced_at = Instant::now();
-
-            let discovered = match trackers.announce().await {
+            let discovered = match announce().await {
                 Ok(info) => {
+                    announced_at = time::Instant::now();
                     interval = Duration::from_secs(info.interval);
                     info.ip_v4_peers()
                 }
                 Err(reason) => {
+                    announced_at = started_at;
                     tracing::info!("Re-announce failed: {reason}");
                     continue;
                 }
@@ -251,7 +251,7 @@ impl ConnectionManager {
                         self.publish_peers();
                     }
                 }
-                _ = tokio::time::sleep_until(self.state.next_write().into()) => {
+                _ = time::sleep_until(self.state.next_write().into()) => {
                     let _ = self.record_state(Status::Downloading);
                 }
                 message = self.rx.recv() => {
@@ -651,6 +651,35 @@ mod tests {
         tracker::TrackerRequest,
     };
     use std::{fs, path::Path};
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_failover_does_not_shorten_the_next_announce_gap() {
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        let (tx, mut discoveries) = mpsc::channel(1);
+        let failover_time = Duration::from_secs(75);
+        let announce = async move || {
+            time::sleep(failover_time).await;
+            Ok(PeerInfo {
+                interval: 1800,
+                peers: Vec::new(),
+            })
+        };
+        let replenisher = tokio::spawn(ConnectionManager::replenish(
+            announce,
+            Duration::from_secs(1800),
+            wake_rx,
+            tx,
+        ));
+
+        discoveries.recv().await.unwrap();
+        let succeeded_at = time::Instant::now();
+        wake_tx.send(()).await.unwrap();
+        discoveries.recv().await.unwrap();
+
+        assert_eq!(succeeded_at.elapsed(), MIN_ANNOUNCE_GAP + failover_time);
+        drop(wake_tx);
+        replenisher.await.unwrap();
+    }
 
     fn manager_with_blocked_checkpoint(
         dir: &Path,

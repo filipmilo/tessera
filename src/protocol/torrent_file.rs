@@ -281,11 +281,13 @@ e4:name4:root12:piece lengthi4e6:pieces40:aaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbb
             "13:announce-listllee",
             "13:announce-list1:b",
             "13:announce-listll7:udp://bee",
+            "13:announce-listll12:http://b:badee",
+            "13:announce-listll8:https://ee",
         ]
         .iter()
         .for_each(|list| {
-            let trackers = parse_trackers(&format!("8:announce1:a{list}")).unwrap();
-            assert_eq!(trackers, [["a"]], "{list}");
+            let trackers = parse_trackers(&format!("8:announce8:http://a{list}")).unwrap();
+            assert_eq!(trackers, [["http://a"]], "{list}");
         });
     }
 
