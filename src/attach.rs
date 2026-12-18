@@ -2,9 +2,14 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime};
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use crate::cli::StopArgs;
+use crate::protocol::control::STOP_REQUEST;
+use crate::tui::ProgressEvent;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
+use tokio::net::unix::{ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 
 use crate::cli::{AttachArgs, state_dir_from_env};
 use crate::protocol::{
@@ -75,28 +80,117 @@ async fn select_socket(
     }
 }
 
-pub async fn run(args: AttachArgs) -> Result<ExitCode, String> {
+async fn request_stop(
+    writer: &mut WriteHalf<'_>,
+    lines: &mut Lines<BufReader<ReadHalf<'_>>>,
+) -> Result<ProgressEvent, String> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        writer
+            .write_all(STOP_REQUEST)
+            .await
+            .map_err(|e| format!("cannot request stop: {e}"))?;
+        while let Some(line) = lines
+            .next_line()
+            .await
+            .map_err(|e| format!("cannot confirm stop: {e}"))?
+        {
+            let event = decode_line(&line)?;
+            if matches!(
+                event,
+                ProgressEvent::Stopped | ProgressEvent::Completed | ProgressEvent::Failed { .. }
+            ) {
+                return Ok(event);
+            }
+        }
+        Err(
+            "worker disconnected without confirming stop. It may be running an older version"
+                .into(),
+        )
+    })
+    .await
+    .map_err(|_| "timed out waiting for stop confirmation".to_string())?
+}
+
+pub async fn stop(args: StopArgs) -> Result<ExitCode, String> {
+    if args.query.trim().is_empty() {
+        return Err("provide a download name or info-hash prefix".into());
+    }
     let dir = state_dir_from_env(args.state_dir)?;
-    let states = load_all(&dir);
-    let socket = match select_socket(&dir, &states, args.query.as_deref(), SystemTime::now()).await
+    let mut socket =
+        select_socket(&dir, &load_all(&dir), Some(&args.query), SystemTime::now()).await?;
+    let (reader, mut writer) = socket.split();
+    match request_stop(&mut writer, &mut BufReader::new(reader).lines()).await? {
+        ProgressEvent::Stopped => println!("Download stopped"),
+        ProgressEvent::Failed { reason } => return Err(reason),
+        ProgressEvent::Completed => return Err("download already completed".into()),
+        _ => unreachable!(),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub async fn run(args: AttachArgs) -> Result<ExitCode, String> {
+    run_with_completion(args, false).await
+}
+
+pub async fn run_with_completion(args: AttachArgs, follow: bool) -> Result<ExitCode, String> {
+    let dir = state_dir_from_env(args.state_dir.clone())?;
+    let states = load_all(&dir)
+        .into_iter()
+        .filter(|state| !follow || args.query.as_ref() == Some(&state.info_hash))
+        .collect::<Vec<_>>();
+    let mut socket = match select_socket(&dir, &states, args.query.as_deref(), SystemTime::now())
+        .await
     {
         Ok(socket) => socket,
         Err(message) => {
+            if follow
+                && let Some(hash) = &args.query
+                && let Some(state) = load_all(&dir).into_iter().find(|s| {
+                    s.info_hash == *hash && s.status != crate::protocol::state::Status::Downloading
+                })
+            {
+                print!(
+                    "{}",
+                    crate::status::render_table(std::slice::from_ref(&state), SystemTime::now())
+                );
+                return Ok(
+                    if state.status == crate::protocol::state::Status::Completed {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    },
+                );
+            }
             eprintln!("error: {message}");
             return Ok(ExitCode::FAILURE);
         }
     };
     let (tx, rx) = mpsc::unbounded_channel();
+    let (stop_tx, mut stop_rx) = oneshot::channel();
     let reader = tokio::spawn(async move {
-        let mut lines = BufReader::new(socket).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let Ok(event) = decode_line(&line) else { break };
+        let (reader, mut writer) = socket.split();
+        let mut lines = BufReader::new(reader).lines();
+        loop {
+            let event = tokio::select! {
+                requested = &mut stop_rx => {
+                    if requested.is_ok() {
+                        let event = request_stop(&mut writer, &mut lines).await.unwrap_or_else(|reason| ProgressEvent::Failed { reason });
+                        let _ = tx.send(event);
+                    }
+                    break;
+                }
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else {break};
+                    let Ok(event) = decode_line(&line) else {break};
+                    event
+                }
+            };
             if tx.send(event).is_err() {
                 break;
             }
         }
     });
-    let outcome = run_dashboard(App::new_attached(rx, Instant::now()));
+    let outcome = run_dashboard(App::new_attached(rx, Instant::now(), stop_tx));
     reader.abort();
     outcome.map(show_summary)
 }
@@ -130,6 +224,7 @@ mod tests {
             download_rate: None,
             peers_live: None,
             pid: None,
+            output_id: None,
         }
     }
 

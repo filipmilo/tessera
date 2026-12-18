@@ -52,6 +52,8 @@ pub struct PeerRow {
     pub phase: PeerPhase,
     pub available_pieces: usize,
     pub in_flight: Option<u32>,
+    #[serde(default)]
+    pub in_flight_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +71,7 @@ pub enum ProgressEvent {
     PeersDiscovered {
         count: usize,
     },
+    BytesReceived(u64),
     PieceDownloaded,
     Peers(Vec<PeerRow>),
     HashMismatch {
@@ -76,6 +79,7 @@ pub enum ProgressEvent {
     },
     EndGame,
     Completed,
+    Stopped,
     Failed {
         reason: String,
     },

@@ -9,6 +9,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, LineGauge, Padding, Paragraph, Row, Table};
 use ratatui::{Frame, Terminal};
+use tokio::sync::oneshot;
 
 use super::event_log::EventLog;
 use super::stats::{Throughput, format_bytes, format_duration, format_rate};
@@ -26,9 +27,11 @@ pub struct App {
     peers: Vec<PeerRow>,
     events: EventLog,
     throughput: Throughput,
+    receives_block_updates: bool,
     started_at: Instant,
     exit_reason: Option<ExitReason>,
     attached: bool,
+    stop_tx: Option<oneshot::Sender<()>>,
     progress_rx: UnboundedReceiver<ProgressEvent>,
 }
 
@@ -44,17 +47,21 @@ impl App {
             peers: Vec::new(),
             events: EventLog::new(EVENT_LOG_CAPACITY),
             throughput: Throughput::new(RATE_WINDOW, started_at),
+            receives_block_updates: false,
             exit_reason: None,
             attached: false,
+            stop_tx: None,
         }
     }
 
     pub fn new_attached(
         progress_rx: UnboundedReceiver<ProgressEvent>,
         started_at: Instant,
+        stop_tx: oneshot::Sender<()>,
     ) -> Self {
         Self {
             attached: true,
+            stop_tx: Some(stop_tx),
             ..Self::new(progress_rx, started_at)
         }
     }
@@ -85,11 +92,18 @@ impl App {
                     self.output_path = output_path;
                     self.events = EventLog::new(EVENT_LOG_CAPACITY);
                 }
+                ProgressEvent::BytesReceived(bytes) => {
+                    self.receives_block_updates = true;
+                    self.throughput.record(now, bytes);
+                }
                 ProgressEvent::PieceDownloaded => {
                     self.downloaded += 1;
-                    self.throughput.record(now, self.piece_length);
+                    if !self.receives_block_updates {
+                        self.throughput.record(now, self.piece_length);
+                    }
                 }
                 ProgressEvent::Peers(peers) => self.peers = peers,
+                ProgressEvent::Stopped => self.exit_reason = Some(ExitReason::Stopped),
                 ProgressEvent::Completed => self.exit_reason = Some(ExitReason::Completed),
                 ProgressEvent::Failed { reason } => {
                     self.exit_reason = Some(ExitReason::Failed(reason))
@@ -101,6 +115,18 @@ impl App {
 
     fn remaining_bytes(&self) -> u64 {
         self.total_pieces.saturating_sub(self.downloaded) as u64 * self.piece_length
+    }
+
+    fn handle_key(&mut self, key: event::KeyEvent) {
+        match key.code {
+            KeyCode::Esc if !self.attached || self.stop_tx.is_some() => self.quit(),
+            KeyCode::Char('s' | 'S') if (key.modifiers - event::KeyModifiers::SHIFT).is_empty() => {
+                if let Some(stop) = self.stop_tx.take() {
+                    let _ = stop.send(());
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn quit(&mut self) {
@@ -133,9 +159,9 @@ impl App {
 
             if event::poll(FRAME_INTERVAL)?
                 && let event::Event::Key(key) = event::read()?
-                && key.code == KeyCode::Esc
+                && key.is_press()
             {
-                self.quit();
+                self.handle_key(key);
             }
 
             self.apply_pending_events(Instant::now());
@@ -151,8 +177,10 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant) {
         .title(Line::from(format!(" 🦀 {} ", crate::cli::APP_NAME).bold()).centered())
         .title_bottom(
             Line::from(
-                if app.attached {
-                    " Esc to detach "
+                if app.stop_tx.is_some() {
+                    " S to stop · Esc to detach "
+                } else if app.attached {
+                    " Stopping… "
                 } else {
                     " Esc to quit "
                 }
@@ -244,6 +272,7 @@ fn peer_table(app: &App) -> Table<'_> {
             Cell::from(peer.ip.clone()),
             Cell::from(peer.phase.label()).style(phase_style(peer.phase)),
             Cell::from(peer.in_flight.map_or_else(dash, |index| index.to_string())),
+            Cell::from(peer.in_flight_bytes.map_or_else(dash, format_bytes)),
             Cell::from(match peer.phase.is_live() {
                 true => peer.available_pieces.to_string(),
                 false => dash(),
@@ -257,11 +286,12 @@ fn peer_table(app: &App) -> Table<'_> {
             Constraint::Length(23),
             Constraint::Length(13),
             Constraint::Length(10),
+            Constraint::Length(11),
             Constraint::Min(5),
         ],
     )
     .header(
-        Row::new(vec!["PEER", "STATE", "IN FLIGHT", "HAS"]).style(
+        Row::new(vec!["PEER", "STATE", "IN FLIGHT", "RECEIVED", "HAS"]).style(
             Style::default()
                 .fg(Color::DarkGray)
                 .add_modifier(Modifier::BOLD),
@@ -345,7 +375,7 @@ mod tests {
     #[test]
     fn a_closed_stream_without_completion_reads_as_disconnected() {
         let (tx, rx) = unbounded_channel();
-        let mut app = App::new_attached(rx, Instant::now());
+        let mut app = App::new_attached(rx, Instant::now(), oneshot::channel().0);
         tx.send(started()).unwrap();
         drop(tx);
         app.apply_pending_events(Instant::now());
@@ -362,7 +392,7 @@ mod tests {
     #[test]
     fn a_closed_stream_keeps_the_completion_reason() {
         let (tx, rx) = unbounded_channel();
-        let mut app = App::new_attached(rx, Instant::now());
+        let mut app = App::new_attached(rx, Instant::now(), oneshot::channel().0);
         tx.send(started()).unwrap();
         tx.send(ProgressEvent::Completed).unwrap();
         drop(tx);
@@ -371,9 +401,22 @@ mod tests {
     }
 
     #[test]
+    fn attached_stop_waits_for_confirmation() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, mut request) = oneshot::channel();
+        let mut app = App::new_attached(rx, Instant::now(), stop);
+        app.handle_key(KeyCode::Char('s').into());
+        request.try_recv().unwrap();
+        assert!(app.exit_reason.is_none());
+        tx.send(ProgressEvent::Stopped).unwrap();
+        app.apply_pending_events(Instant::now());
+        assert_eq!(app.exit_reason, Some(ExitReason::Stopped));
+    }
+
+    #[test]
     fn quitting_an_attached_app_detaches() {
         let (_tx, rx) = unbounded_channel();
-        let mut app = App::new_attached(rx, Instant::now());
+        let mut app = App::new_attached(rx, Instant::now(), oneshot::channel().0);
         app.quit();
         assert_eq!(app.summary(Instant::now()).reason, ExitReason::Detached);
     }
@@ -403,7 +446,39 @@ mod tests {
     }
 
     #[test]
-    fn converts_downloaded_pieces_into_bytes_for_the_rate() {
+    fn incoming_blocks_update_speed_before_verification_without_double_counting() {
+        let (mut app, tx, start) = app_with_events(vec![started()]);
+        tx.send(ProgressEvent::BytesReceived(16384)).unwrap();
+        app.apply_pending_events(start);
+        let now = start + Duration::from_secs(1);
+        assert_eq!(app.summary(now).downloaded_pieces, 0);
+        assert_eq!(app.summary(now).bytes, 16384);
+        assert!(rendered_text(&app, now, 100, 30).contains("16.0 KiB/s"));
+        tx.send(ProgressEvent::BytesReceived(13)).unwrap();
+        tx.send(ProgressEvent::PieceDownloaded).unwrap();
+        app.apply_pending_events(now);
+        assert_eq!(app.summary(now).downloaded_pieces, 1);
+        assert_eq!(app.summary(now).bytes, 16397);
+    }
+
+    #[test]
+    fn shows_the_data_received_for_each_piece_in_flight() {
+        let row = PeerRow {
+            in_flight: Some(23),
+            in_flight_bytes: Some(131072),
+            ..peer("127.0.0.1", PeerPhase::Downloading)
+        };
+        let (app, now) = app_showing(vec![row]);
+        let text = rendered_text(&app, now, 100, 30);
+        let row = text
+            .lines()
+            .find(|line| line.contains("127.0.0.1"))
+            .unwrap();
+        assert!(row.contains("23") && row.contains("128.0 KiB"), "{row}");
+    }
+
+    #[test]
+    fn older_downloads_without_block_updates_still_report_a_rate() {
         let (mut app, _tx, start) =
             app_with_events(vec![started(), ProgressEvent::PieceDownloaded]);
 
@@ -448,6 +523,7 @@ mod tests {
             phase: PeerPhase::Downloading,
             available_pieces: 12,
             in_flight: Some(7),
+            in_flight_bytes: None,
         };
         let (mut app, _tx, start) =
             app_with_events(vec![started(), ProgressEvent::Peers(vec![peer.clone()])]);
@@ -525,12 +601,14 @@ mod tests {
                 phase: PeerPhase::Downloading,
                 available_pieces: 12,
                 in_flight: Some(7),
+                in_flight_bytes: None,
             },
             PeerRow {
                 ip: "10.0.0.2".to_string(),
                 phase: PeerPhase::Choked,
                 available_pieces: 90,
                 in_flight: None,
+                in_flight_bytes: None,
             },
         ];
         let (mut app, _tx, start) = app_with_events(vec![
@@ -601,6 +679,7 @@ mod tests {
             phase,
             available_pieces: 0,
             in_flight: None,
+            in_flight_bytes: None,
         }
     }
 
@@ -676,6 +755,7 @@ mod tests {
             phase: PeerPhase::Connecting,
             available_pieces: 0,
             in_flight: None,
+            in_flight_bytes: None,
         }]);
 
         let text = rendered_text(&app, now, 100, 30);

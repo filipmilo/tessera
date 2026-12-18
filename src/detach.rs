@@ -1,25 +1,69 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::cli::{APP_NAME, DownloadArgs};
+use crate::cli::{APP_NAME, DownloadArgs, Origin};
 
 const STARTUP_ACK_ENV: &str = "BT_DETACH_STARTUP_ACK";
-const READY: &str = "ready";
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq)]
+pub enum Startup {
+    Started,
+    Resumed,
+    Complete,
+    Active,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct Started {
+    pub outcome: Startup,
+    pub pid: u32,
+    pub info_hash: String,
+    pub name: String,
+    pub destination: PathBuf,
+}
+
+impl Started {
+    pub fn message(&self, host: Option<&str>) -> String {
+        let action = match self.outcome {
+            Startup::Started => "Downloading",
+            Startup::Resumed => "Resuming",
+            Startup::Active => "Already downloading",
+            Startup::Complete => "Already downloaded",
+        };
+        format!(
+            "{action} {} on {} → {}",
+            self.name.escape_debug(),
+            host.unwrap_or("this computer"),
+            self.destination.display()
+        )
+    }
+
+    pub fn report(&self, host: Option<&str>, state_dir: Option<&Path>) {
+        let tip = status_tip(host, &self.info_hash, state_dir);
+        println!(
+            "{} (pid {})\nCheck with {tip}",
+            self.message(host),
+            self.pid
+        );
+    }
+}
 
 pub fn startup_ack_requested() -> bool {
     std::env::var_os(STARTUP_ACK_ENV).is_some()
 }
 
-pub fn acknowledge_start() -> Result<(), String> {
-    writeln!(io::stderr().lock(), "{READY}")
+pub fn acknowledge_start(started: &Started) -> Result<(), String> {
+    let result = serde_json::to_string(started).map_err(|e| e.to_string())?;
+    writeln!(io::stderr().lock(), "{result}")
         .map_err(|error| format!("cannot acknowledge detached startup: {error}"))
 }
 
-pub fn status_tip(info_hash: &str, state_dir: Option<&Path>) -> String {
-    let command = format!("{APP_NAME} status {info_hash}");
+pub fn status_tip(host: Option<&str>, info_hash: &str, state_dir: Option<&Path>) -> String {
+    let target = host.map_or_else(|| "--local".to_owned(), |host| format!("--host {host}"));
+    let command = format!("{APP_NAME} {target} status {info_hash}");
     state_dir.map_or_else(
         || command.clone(),
         |dir| {
@@ -36,27 +80,36 @@ pub fn detached_argv(args: &DownloadArgs, state_dir: &Path, cwd: &Path) -> Vec<O
         |path| cwd.join(path),
     );
     let mut argv = vec![
+        "--local".into(),
         "download".into(),
         cwd.join(&args.torrent).into_os_string(),
-        "--dest".into(),
-        cwd.join(&args.dest).into_os_string(),
+        "--origin".into(),
+        match args.origin {
+            Origin::Cli => "cli",
+            Origin::Desktop => "desktop",
+            Origin::RemoteDesktop => "remote-desktop",
+        }
+        .into(),
         "--state-dir".into(),
         state_dir.into_os_string(),
         "--log-file".into(),
         log_path.into_os_string(),
         "--headless".into(),
     ];
+    if let Some(dest) = &args.dest {
+        argv.extend(["--dest".into(), cwd.join(dest).into_os_string()]);
+    }
     argv.extend(args.recheck.then(|| OsString::from("--recheck")));
     argv
 }
 
-pub fn spawn_detached(argv: Vec<OsString>) -> std::io::Result<u32> {
+pub fn spawn_detached(argv: Vec<OsString>) -> std::io::Result<Started> {
     let mut command = Command::new(std::env::current_exe()?);
     command.args(argv);
     spawn_background(command)
 }
 
-fn spawn_background(mut command: Command) -> std::io::Result<u32> {
+fn spawn_background(mut command: Command) -> std::io::Result<Started> {
     let mut child = command
         .env(STARTUP_ACK_ENV, "1")
         .stdin(Stdio::null())
@@ -68,8 +121,8 @@ fn spawn_background(mut command: Command) -> std::io::Result<u32> {
     BufReader::new(child.stderr.take().expect("piped startup acknowledgement"))
         .read_line(&mut response)?;
     let response = response.trim_end();
-    if response == READY {
-        return Ok(child.id());
+    if let Ok(started) = serde_json::from_str(response) {
+        return Ok(started);
     }
 
     let status = child.wait()?;
@@ -112,6 +165,7 @@ mod tests {
         };
         let cli = Cli::parse_from([
             APP_NAME.into(),
+            "--local".into(),
             "download".into(),
             dir.join("sample.torrent").into_os_string(),
             "--headless".into(),
@@ -161,12 +215,12 @@ mod tests {
     #[test]
     fn status_tip_quotes_a_custom_state_directory() {
         assert_eq!(
-            super::status_tip("abcd", None),
-            format!("{APP_NAME} status abcd")
+            super::status_tip(None, "abcd", None),
+            format!("{APP_NAME} --local status abcd")
         );
         assert_eq!(
-            super::status_tip("abcd", Some(Path::new("/tmp/owner's state"))),
-            format!("{APP_NAME} status abcd --state-dir '/tmp/owner'\\''s state'")
+            super::status_tip(None, "abcd", Some(Path::new("/tmp/owner's state"))),
+            format!("{APP_NAME} --local status abcd --state-dir '/tmp/owner'\\''s state'")
         );
     }
 
@@ -174,26 +228,30 @@ mod tests {
     fn detached_argv_is_absolute_and_headless() {
         let args = DownloadArgs {
             torrent: "t.torrent".into(),
-            dest: ".".into(),
+            dest: Some(".".into()),
             state_dir: None,
             log_file: None,
             recheck: true,
             headless: false,
             detach: true,
+            origin: Default::default(),
         };
         let argv = detached_argv(&args, Path::new("/state"), Path::new("/work"));
         assert_eq!(
             argv,
             [
+                "--local",
                 "download",
                 "/work/t.torrent",
-                "--dest",
-                "/work/.",
+                "--origin",
+                "cli",
                 "--state-dir",
                 "/state",
                 "--log-file",
                 &format!("/state/{APP_NAME}.log"),
                 "--headless",
+                "--dest",
+                "/work/.",
                 "--recheck"
             ]
             .map(OsString::from)

@@ -104,6 +104,7 @@ impl Roster {
                 phase: Self::live_phase(handle),
                 available_pieces: handle.available_pieces.len(),
                 in_flight: handle.current_piece,
+                in_flight_bytes: handle.current_piece.map(|_| handle.in_flight_bytes),
             },
             (Lifecycle::Connecting, _) => Self::pending_row(address, PeerPhase::Connecting),
             (Lifecycle::Handshaking, _) => Self::pending_row(address, PeerPhase::Handshaking),
@@ -125,6 +126,7 @@ impl Roster {
             phase,
             available_pieces: 0,
             in_flight: None,
+            in_flight_bytes: None,
         }
     }
 }
@@ -164,6 +166,8 @@ mod tests {
             choked,
             is_downloading: current_piece.is_some(),
             current_piece,
+            pending_bytes: Default::default(),
+            in_flight_bytes: 0,
             available_pieces: (0..has as u32).collect(),
             tx,
         }
@@ -352,6 +356,8 @@ mod tests {
             choked: false,
             is_downloading: false,
             current_piece: None,
+            pending_bytes: Default::default(),
+            in_flight_bytes: 0,
             available_pieces: HashSet::new(),
             tx,
         }]);

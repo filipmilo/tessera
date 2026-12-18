@@ -37,6 +37,8 @@ pub struct TorrentState {
     pub peers_live: Option<usize>,
     #[serde(default)]
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -82,20 +84,31 @@ pub fn load(path: &Path) -> Result<Option<TorrentState>, String> {
     }
 }
 
-pub fn acquire_lock(path: &Path) -> Result<File, String> {
+pub fn acquire_lock(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .open(path)
-        .map_err(|error| format!("cannot open lock file {}: {error}", path.display()))?;
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot open lock file {}: {error}", path.display()),
+            )
+        })?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(format!(
-            "this torrent is already running (lock held on {})",
-            path.display()
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            ErrorKind::WouldBlock,
+            format!(
+                "this torrent is already running (lock held on {})",
+                path.display()
+            ),
         )),
-        Err(TryLockError::Error(error)) => Err(format!("cannot lock {}: {error}", path.display())),
+        Err(TryLockError::Error(error)) => Err(io::Error::new(
+            error.kind(),
+            format!("cannot lock {}: {error}", path.display()),
+        )),
     }
 }
 
@@ -125,6 +138,10 @@ impl StateRecorder {
             interval,
             last_write: None,
         }
+    }
+
+    pub fn state(&self) -> &TorrentState {
+        &self.state
     }
 
     pub fn next_write(&self) -> Instant {
@@ -288,6 +305,7 @@ mod tests {
             download_rate: None,
             peers_live: None,
             pid: None,
+            output_id: None,
         }
     }
 
@@ -366,7 +384,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ab01.lock");
         let _held = acquire_lock(&path).unwrap();
-        assert!(acquire_lock(&path).unwrap_err().contains("already running"));
+        assert!(
+            acquire_lock(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("already running")
+        );
     }
 
     #[test]

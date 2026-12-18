@@ -1,4 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -11,8 +15,8 @@ use super::{
     bitfield::Bitfield,
     connection_manager::ManagerMessage,
     constants::{
-        CONNECT_TIMEOUT, HANDSHAKE_MESSAGE, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL,
-        MAX_OUTBOUND_REQUESTS, REQUEST_BLOCK_SIZE,
+        BLOCK_IDLE_TIMEOUT, CONNECT_TIMEOUT, HANDSHAKE_MESSAGE, HANDSHAKE_TIMEOUT,
+        KEEPALIVE_INTERVAL, MAX_OUTBOUND_REQUESTS, REQUEST_BLOCK_SIZE,
     },
     piece_layout::PieceLayout,
     tracker::Peer,
@@ -153,6 +157,8 @@ pub struct ConnectionHandle {
     pub choked: bool,
     pub is_downloading: bool,
     pub current_piece: Option<u32>,
+    pub pending_bytes: Arc<AtomicU64>,
+    pub in_flight_bytes: u64,
     pub available_pieces: HashSet<u32>,
 
     pub tx: mpsc::Sender<ConnectionMessage>,
@@ -218,6 +224,7 @@ pub struct Connection {
     in_flight_requests: Vec<Messages>,
 
     in_progress: HashMap<u32, PieceProgress>,
+    pending_bytes: Arc<AtomicU64>,
 }
 
 impl Connection {
@@ -235,6 +242,7 @@ impl Connection {
         )
         .await?;
 
+        stream.set_nodelay(true)?;
         let _ = tx.send(ManagerMessage::Handshaking(peer.address())).await;
 
         let handshake = Self::construct_handshake(raw_info_hash, raw_peer_id);
@@ -273,6 +281,7 @@ impl Connection {
             download_pipeline: VecDeque::new(),
             in_flight_requests: vec![],
             in_progress: HashMap::new(),
+            pending_bytes: Arc::default(),
         })
     }
 
@@ -282,6 +291,8 @@ impl Connection {
             choked: self.choked,
             is_downloading: false,
             current_piece: None,
+            pending_bytes: self.pending_bytes.clone(),
+            in_flight_bytes: 0,
             available_pieces: HashSet::new(),
 
             tx: self.conn_tx.clone(),
@@ -290,9 +301,15 @@ impl Connection {
 
     pub async fn serve(&mut self) {
         let mut last_write = Instant::now();
+        let mut last_progress = last_write;
 
         loop {
             tokio::select! {
+                _ = tokio::time::sleep_until(last_progress + BLOCK_IDLE_TIMEOUT), if !self.in_flight_requests.is_empty() => {
+                    tracing::info!("Peer {} stopped delivering requested blocks", self.peer.address());
+                    let _ = self.tx.send(ManagerMessage::Disconnected(self.peer.address())).await;
+                    return;
+                }
                 _ = tokio::time::sleep_until(last_write + KEEPALIVE_INTERVAL) => {
                     Self::write_message(&mut self.stream, &Messages::keepalive(), &mut last_write).await;
                 }
@@ -312,10 +329,10 @@ impl Connection {
                             Messages::Have(piece_index) => {
                                 Self::declare_interest(&mut self.stream, &mut self.am_interested, &mut last_write).await;
 
-                                let _ = self.tx.try_send(ManagerMessage::PiecesAvailable(
+                                let _ = self.tx.send(ManagerMessage::PiecesAvailable(
                                     self.peer.address(),
                                     vec![piece_index],
-                                ));
+                                )).await;
                             }
                             Messages::Choke => {
                                 self.choked = true;
@@ -328,20 +345,20 @@ impl Connection {
                                 self.in_flight_requests.clear();
                                 self.in_progress.clear();
 
-                                let _ = self.tx.try_send(ManagerMessage::ChokeState(
+                                let _ = self.tx.send(ManagerMessage::ChokeState(
                                     self.peer.address(),
                                     true,
-                                ));
+                                )).await;
                             }
                             Messages::Unchoke => {
                                 self.choked = false;
 
                                 tracing::info!("Peer {} unchoked us", self.peer.address());
 
-                                let _ = self.tx.try_send(ManagerMessage::ChokeState(
+                                let _ = self.tx.send(ManagerMessage::ChokeState(
                                     self.peer.address(),
                                     false,
-                                ));
+                                )).await;
                             }
                             Messages::Bitfield(bitfield) => {
                                 let piece_indexes = Bitfield::from(bitfield, self.layout.piece_count())
@@ -357,45 +374,41 @@ impl Connection {
                                     Self::declare_interest(&mut self.stream, &mut self.am_interested, &mut last_write).await;
                                 }
 
-                                let _ = self.tx.try_send(ManagerMessage::PiecesAvailable(
+                                let _ = self.tx.send(ManagerMessage::PiecesAvailable(
                                     self.peer.address(),
                                     piece_indexes,
-                                ));
+                                )).await;
                             }
-                            Messages::Piece(index, begin, piece) => {
-                                tracing::info!("Got piece {} {}->", index, begin);
-
-                                if let Some(position) = self.in_flight_requests.iter().position(|req| {
-                                    let (idx, bgn, _) = req.get_request_fields().unwrap();
-                                    idx == index && begin == bgn
-                                }) {
-                                    self.in_flight_requests.remove(position);
-
-                                    Self::fill_pipeline(
-                                        &mut self.stream,
-                                        &mut self.download_pipeline,
-                                        &mut self.in_flight_requests,
-                                        &mut last_write,
-                                    )
-                                    .await;
+                            Messages::Piece(index, begin, block) => {
+                                let Some(position) = self.in_flight_requests.iter().position(|request| {
+                                    request.get_request_fields() == Some((index, begin, block.len() as u32))
+                                }) else {
+                                    continue;
+                                };
+                                self.in_flight_requests.swap_remove(position);
+                                let Some(progress) = self.in_progress.get_mut(&index) else {
+                                    continue;
+                                };
+                                let bytes = block.len() as u64;
+                                if !progress.add_block(begin, block) {
+                                    continue;
                                 }
+                                self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                last_progress = Instant::now();
+                                Self::fill_pipeline(
+                                    &mut self.stream,
+                                    &mut self.download_pipeline,
+                                    &mut self.in_flight_requests,
+                                    &mut last_write,
+                                ).await;
 
-
-                                // NOTE: Asserting if the piece is in progress since a piece can
-                                // arrive during cancelation.
-                                if let Some(piece_progress) = self.in_progress.get_mut(&index) {
-                                    piece_progress.add_block(begin, piece);
-
-                                    if piece_progress.is_finished() {
-                                        let _ = self.tx.try_send(ManagerMessage::PieceRecieved(
-                                            self.peer.address(),
-                                            index,
-                                            piece_progress.piece.clone(),
-                                        ));
-
-                                        self.in_progress.remove(&index);
-                                        tracing::info!("Piece {} downloaded", index);
+                                if progress.is_finished() {
+                                    let finished = self.in_progress.remove(&index).unwrap();
+                                    let message = ManagerMessage::PieceRecieved(self.peer.address(), index, finished.piece);
+                                    if self.tx.send(message).await.is_err() {
+                                        return;
                                     }
+                                    tracing::info!("Piece {} downloaded", index);
                                 }
                             }
                             _ => {}
@@ -407,6 +420,9 @@ impl Connection {
 
                     match instruction {
                         ConnectionMessage::PieceRequest(index) => {
+                            if self.in_flight_requests.is_empty() {
+                                last_progress = Instant::now();
+                            }
                             Self::declare_interest(&mut self.stream, &mut self.am_interested, &mut last_write).await;
 
                             let blocks = self.layout.blocks(index);
@@ -585,6 +601,7 @@ mod tests {
             download_pipeline: VecDeque::new(),
             in_flight_requests: vec![],
             in_progress: HashMap::new(),
+            pending_bytes: Arc::default(),
         };
 
         (connection, peer_side, manager_rx)
@@ -679,6 +696,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_peer_can_fill_a_half_megabyte_window_before_the_first_reply() {
+        let layout = PieceLayout::new(16 << 20, 16 << 20);
+        let (bytes, _peer, _rx) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            request_and_read(layout, 0, 5 + 32 * 17),
+        )
+        .await
+        .expect("the peer ran out of requests before its first response");
+        let requests = requests_in(&bytes);
+        assert_eq!(requests.len(), 32);
+        assert_eq!(requests[31], (0, 507904, 16384));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outstanding_requests_expire_even_if_the_peer_sends_keepalives() {
+        let (_, mut peer, mut manager) = request_and_read(ragged(), 1, 5 + 17).await;
+        tokio::time::advance(std::time::Duration::from_secs(55)).await;
+        peer.write_all(&Messages::KeepAlive.to_bytes())
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(40), manager.recv())
+            .await
+            .expect("a silent peer kept its piece indefinitely");
+        assert!(matches!(event, Some(ManagerMessage::Disconnected(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_completed_piece_waits_for_a_busy_manager() {
+        let (mut connection, mut peer, mut manager) = idle_connection().await;
+        let instructions = connection.conn_tx.clone();
+        for _ in 0..connection.tx.max_capacity() {
+            connection
+                .tx
+                .try_send(ManagerMessage::PeersDiscovered(vec![]))
+                .unwrap();
+        }
+        let mut task = tokio::spawn(async move { connection.serve().await });
+        instructions
+            .send(ConnectionMessage::PieceRequest(0))
+            .await
+            .unwrap();
+        peer.read_exact(&mut [0; 22]).await.unwrap();
+        peer.write_all(&Messages::Piece(0, 0, vec![7; REQUEST_BLOCK_SIZE]).to_bytes())
+            .await
+            .unwrap();
+        peer.shutdown().await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut task)
+                .await
+                .is_err()
+        );
+        let mut pieces = Vec::new();
+        while let Some(event) = manager.recv().await {
+            if let ManagerMessage::PieceRecieved(_, index, _) = event {
+                pieces.push(index);
+            }
+        }
+        assert_eq!(pieces, [0]);
+    }
+
+    #[tokio::test]
     async fn a_full_piece_is_asked_for_in_whole_blocks() {
         // interested(5) + two requests(17 each)
         let (bytes, _peer, _rx) = request_and_read(ragged(), 0, 5 + 17 + 17).await;
@@ -702,6 +780,39 @@ mod tests {
         peer.read_exact(&mut next).await.unwrap();
 
         assert_eq!(next, [0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn only_requested_blocks_of_the_right_length_count_toward_speed() {
+        let (mut connection, mut peer, mut manager) = connection_with(ragged()).await;
+        let handle = connection.create_handle();
+        tokio::spawn(async move { connection.serve().await });
+        handle
+            .tx
+            .send(ConnectionMessage::PieceRequest(0))
+            .await
+            .unwrap();
+        peer.read_exact(&mut [0; 39]).await.unwrap();
+        let first = Messages::Piece(0, 0, vec![7; REQUEST_BLOCK_SIZE]);
+        let second = Messages::Piece(0, 16384, vec![9; REQUEST_BLOCK_SIZE]);
+        for message in [
+            Messages::Piece(0, 0, vec![0; 10]),
+            Messages::Piece(0, 999, vec![0; 100]),
+            second.clone(),
+            second,
+            first,
+        ] {
+            peer.write_all(&message.to_bytes()).await.unwrap();
+        }
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), manager.recv())
+            .await
+            .unwrap();
+        let Some(ManagerMessage::PieceRecieved(_, 0, data)) = event else {
+            panic!("expected a completed piece");
+        };
+        assert_eq!(data[0], 7);
+        assert_eq!(data[16384], 9);
+        assert_eq!(handle.pending_bytes.load(Ordering::Relaxed), 32768);
     }
 
     #[tokio::test]

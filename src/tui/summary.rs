@@ -5,6 +5,7 @@ use super::stats::{format_bytes, format_duration, format_rate};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExitReason {
     Completed,
+    Stopped,
     Quit,
     Detached,
     Disconnected,
@@ -31,6 +32,7 @@ impl Summary {
     pub fn lines(&self) -> Vec<String> {
         let (headline, destination) = match &self.reason {
             ExitReason::Completed => ("Download complete".to_string(), "Saved to"),
+            ExitReason::Stopped => ("Download stopped".to_string(), "Partial file"),
             ExitReason::Quit => ("Cancelled by user".to_string(), "Partial file"),
             ExitReason::Detached => ("Detached; the download keeps running".to_string(), "Output"),
             ExitReason::Disconnected => ("The download is no longer running".to_string(), "Output"),

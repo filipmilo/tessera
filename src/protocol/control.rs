@@ -3,9 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+
+pub const STOP_REQUEST: &[u8; 5] = b"stop\n";
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
@@ -25,6 +28,7 @@ pub fn decode_line(line: &str) -> Result<ProgressEvent, String> {
 const CLIENT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct SocketGuard {
+    pub(super) download_stop: watch::Sender<bool>,
     path: PathBuf,
     shutdown: Option<oneshot::Sender<()>>,
     server: JoinHandle<()>,
@@ -72,16 +76,24 @@ pub async fn serve(path: PathBuf, hub: Arc<Hub>) -> io::Result<SocketGuard> {
     }
     let (address, _directory) = socket_address(&path)?;
     let listener = UnixListener::bind(address)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let (download_stop, _) = watch::channel(false);
     let (shutdown, stop) = oneshot::channel();
-    let server = tokio::spawn(accept_clients(listener, hub, stop));
+    let server = tokio::spawn(accept_clients(listener, hub, stop, download_stop.clone()));
     Ok(SocketGuard {
+        download_stop,
         path,
         shutdown: Some(shutdown),
         server,
     })
 }
 
-async fn accept_clients(listener: UnixListener, hub: Arc<Hub>, mut stop: oneshot::Receiver<()>) {
+async fn accept_clients(
+    listener: UnixListener,
+    hub: Arc<Hub>,
+    mut stop: oneshot::Receiver<()>,
+    download_stop: watch::Sender<bool>,
+) {
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
@@ -89,7 +101,7 @@ async fn accept_clients(listener: UnixListener, hub: Arc<Hub>, mut stop: oneshot
             _ = clients.join_next(), if !clients.is_empty() => {}
             incoming = listener.accept() => match incoming {
                 Ok((client, _)) => {
-                    clients.spawn(stream_client(client, Arc::clone(&hub)));
+                    clients.spawn(stream_client(client, Arc::clone(&hub), download_stop.clone()));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "Cannot accept attached client");
@@ -102,12 +114,17 @@ async fn accept_clients(listener: UnixListener, hub: Arc<Hub>, mut stop: oneshot
     while clients.join_next().await.is_some() {}
 }
 
-async fn stream_client(mut client: UnixStream, hub: Arc<Hub>) {
+async fn stream_client(mut client: UnixStream, hub: Arc<Hub>, download_stop: watch::Sender<bool>) {
     let (mut reader, mut writer) = client.split();
-    let mut input = [0];
+    let mut input = [0; STOP_REQUEST.len()];
     let mut events = hub.stream();
     tokio::select! {
-        _ = reader.read(&mut input) => {}
+        _ = async {
+            if reader.read_exact(&mut input).await.is_ok() && input == *STOP_REQUEST {
+                download_stop.send_replace(true);
+                std::future::pending::<()>().await;
+            }
+        } => {}
         _ = async {
             while let Some(event) = events.recv().await {
                 writer.write_all(encode_line(&event).as_bytes()).await?;
@@ -213,6 +230,7 @@ mod tests {
             phase: PeerPhase::Idle,
             available_pieces: 0,
             in_flight: None,
+            in_flight_bytes: None,
         }]))
         .unwrap();
         live.recv().await.unwrap();
@@ -278,12 +296,14 @@ mod tests {
             ProgressEvent::TrackerQuery,
             ProgressEvent::TrackerPeers { count: 2 },
             ProgressEvent::PeersDiscovered { count: 3 },
+            ProgressEvent::BytesReceived(16384),
             ProgressEvent::PieceDownloaded,
             ProgressEvent::Peers(vec![PeerRow {
                 ip: "1.2.3.4".into(),
                 phase: PeerPhase::Choked,
                 available_pieces: 2,
                 in_flight: Some(1),
+                in_flight_bytes: None,
             }]),
             ProgressEvent::HashMismatch { index: 9 },
             ProgressEvent::EndGame,

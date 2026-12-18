@@ -4,17 +4,18 @@ use std::{
 };
 
 use rand::seq::SliceRandom;
+use reqwest::Url;
 use tokio::task::JoinSet;
 
 use super::{
     constants::TRACKER_TIMEOUT,
-    tracker::{Event, PeerInfo, TrackerRequest, TrackerResponse, is_http},
+    tracker::{Event, PeerInfo, TrackerError, TrackerRequest, tracker_url},
 };
 
 #[derive(Debug)]
 struct Roster {
-    tiers: Vec<Vec<String>>,
-    joined: HashSet<String>,
+    tiers: Vec<Vec<Url>>,
+    joined: HashSet<Url>,
 }
 
 #[derive(Clone, Debug)]
@@ -28,7 +29,7 @@ impl TrackerTiers {
         let tiers = tiers
             .into_iter()
             .map(|tier| {
-                let mut tier: Vec<_> = tier.into_iter().filter(|url| is_http(url)).collect();
+                let mut tier: Vec<_> = tier.iter().filter_map(|url| tracker_url(url)).collect();
                 tier.shuffle(&mut rand::rng());
                 tier
             })
@@ -48,7 +49,7 @@ impl TrackerTiers {
         self.roster.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn promote(&self, url: &str) {
+    fn promote(&self, url: &Url) {
         let mut roster = self.roster();
         let found = roster.tiers.iter_mut().find_map(|tier| {
             let position = tier.iter().position(|candidate| candidate == url)?;
@@ -60,26 +61,18 @@ impl TrackerTiers {
         }
     }
 
-    async fn announce_to(&self, url: &str) -> Result<PeerInfo, String> {
-        let request = self.request.for_tracker(url);
-        let is_joining = self.roster().joined.insert(url.to_string());
+    async fn announce_to(&self, url: &Url) -> Result<PeerInfo, String> {
+        let is_joining = self.roster().joined.insert(url.clone());
         let request = if is_joining {
-            request.with_event(Event::Started)
+            self.request.with_event(Event::Started)
         } else {
-            request
+            self.request.clone()
         };
 
-        let result = match tokio::time::timeout(TRACKER_TIMEOUT, request.fetch_peer_info()).await {
-            Ok(Ok(TrackerResponse::Success(peer_info))) => Ok(peer_info),
-            Ok(Ok(TrackerResponse::Failure(reason))) => {
-                Err(format!("tracker refused the announce: {reason}"))
-            }
-            Ok(Err(error)) => Err(format!(
-                "could not reach the tracker: {}",
-                error.without_url()
-            )),
-            Err(_) => Err("could not reach the tracker: timed out".to_string()),
-        };
+        let result = tokio::time::timeout(TRACKER_TIMEOUT, request.fetch_peer_info(url))
+            .await
+            .unwrap_or_else(|_| Err(TrackerError::Unreachable("timed out".into())))
+            .map_err(|error| error.describe(url));
 
         if is_joining && result.is_err() {
             self.roster().joined.remove(url);
@@ -108,7 +101,7 @@ impl TrackerTiers {
         }
 
         Err(if reasons.is_empty() {
-            "the torrent lists no HTTP tracker".to_string()
+            "the torrent lists no supported tracker (HTTP, HTTPS or UDP with a port)".to_string()
         } else {
             reasons.join("; ")
         })
@@ -119,8 +112,15 @@ impl TrackerTiers {
             .roster()
             .joined
             .iter()
-            .map(|url| self.request.for_tracker(url))
-            .map(|request| async move { request.announce_terminal(event, downloaded, left).await })
+            .cloned()
+            .map(|url| {
+                let request = self.request.clone();
+                async move {
+                    request
+                        .announce_terminal(&url, event, downloaded, left)
+                        .await
+                }
+            })
             .collect();
 
         while announces.join_next().await.is_some() {}
@@ -130,14 +130,36 @@ impl TrackerTiers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
+        net::{TcpListener, UdpSocket},
     };
 
     const ACCEPTED: &str = "d8:intervali1800e5:peers6:\x7f\x00\x00\x01\x1a\x0ae";
     const REFUSED: &str = "d14:failure reason6:bannede";
     const PEERS_AS_DICTIONARIES: &str = "d8:intervali1800e5:peerslee";
+    const UDP_PEERS: &[u8] = b"\0\0\x07\x08\0\0\0\x01\0\0\0\x02\x7f\0\0\x01\x1a\xe1";
+
+    async fn answer_udp(socket: &UdpSocket, action: u32, body: &[u8]) -> Vec<u8> {
+        let mut buffer = [0; 1024];
+        let (len, client) = socket.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(len, 16);
+        assert_eq!(&buffer[..12], b"\0\0\x04\x17\x27\x10\x19\x80\0\0\0\0");
+
+        let mut stale = [b"\0\0\0\x03".as_slice(), &buffer[12..16], b"stale"].concat();
+        stale[4] ^= 1;
+        socket.send_to(&stale, client).await.unwrap();
+        let connect = [b"\0\0\0\0".as_slice(), &buffer[12..16], b"abcdefgh"].concat();
+        socket.send_to(&connect, client).await.unwrap();
+
+        let (len, sender) = socket.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(sender, client);
+        assert_eq!(&buffer[..12], b"abcdefgh\0\0\0\x01");
+        let response = [action.to_be_bytes().as_slice(), &buffer[12..16], body].concat();
+        socket.send_to(&response, client).await.unwrap();
+        buffer[..len].to_vec()
+    }
 
     struct FakeTracker {
         url: String,
@@ -200,12 +222,134 @@ mod tests {
 
     fn tiers(tiers: Vec<Vec<&str>>) -> TrackerTiers {
         TrackerTiers::new(
-            TrackerRequest::from("%ab".into(), "id".into(), 6881, 8),
+            TrackerRequest::from([0xab; 20], "-RS0001-123456789012".into(), 6881, 8),
             tiers
                 .into_iter()
                 .map(|tier| tier.into_iter().map(String::from).collect())
                 .collect(),
         )
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_http_tracker_falls_through_to_udp() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("udp://{}/dir?a=b&c=d", socket.local_addr().unwrap());
+        let trackers = tiers(vec![vec!["http://127.0.0.1:1/announce"], vec![&url]]);
+        let server = tokio::spawn(async move { answer_udp(&socket, 1, UDP_PEERS).await });
+
+        let info = trackers.announce().await.unwrap();
+        assert_eq!(info.interval, 1800);
+        assert_eq!(info.peers.len(), 1);
+        assert_eq!(info.peers[0].address(), "127.0.0.1:6881");
+        let request = server.await.unwrap();
+        assert_eq!(&request[16..36], &[0xab; 20]);
+        assert_eq!(&request[36..56], b"-RS0001-123456789012");
+        assert_eq!(&request[56..64], &0_u64.to_be_bytes());
+        assert_eq!(&request[64..72], &8_u64.to_be_bytes());
+        assert_eq!(&request[72..80], &0_u64.to_be_bytes());
+        assert_eq!(&request[80..84], &2_u32.to_be_bytes());
+        assert_eq!(&request[92..96], &100_u32.to_be_bytes());
+        assert_eq!(&request[96..98], &6881_u16.to_be_bytes());
+        assert_eq!(&request[98..], b"\x02\x0c/dir?a=b&c=d");
+    }
+
+    #[tokio::test]
+    async fn udp_reannounces_and_terminal_events_use_the_same_session() {
+        for (event, code, downloaded, left) in [
+            (Event::Completed, 1_u32, 8, 0),
+            (Event::Stopped, 3_u32, 5, 3),
+        ] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("udp://{}", socket.local_addr().unwrap());
+            let trackers = tiers(vec![vec![&url]]);
+            let server = tokio::spawn(async move {
+                let first = answer_udp(&socket, 1, UDP_PEERS).await;
+                let next = answer_udp(&socket, 1, UDP_PEERS).await;
+                let last = answer_udp(&socket, 1, UDP_PEERS).await;
+                (first, next, last)
+            });
+
+            trackers.announce().await.unwrap();
+            trackers.announce().await.unwrap();
+            trackers.announce_terminal(event, downloaded, left).await;
+            let (first, next, last) = tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.len(), 98);
+            assert_eq!(&first[88..92], &next[88..92]);
+            assert_eq!(&first[88..92], &last[88..92]);
+            assert_eq!(&next[80..84], &0_u32.to_be_bytes());
+            assert_eq!(&last[80..84], &code.to_be_bytes());
+            assert_eq!(&last[56..64], &downloaded.to_be_bytes());
+            assert_eq!(&last[64..72], &left.to_be_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_udp_responses_allow_http_fallback() {
+        for (action, body) in [(0, UDP_PEERS), (1, &UDP_PEERS[..17]), (1, &[])] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("udp://{}/announce", socket.local_addr().unwrap());
+            let backup = FakeTracker::start(ACCEPTED).await;
+            let trackers = tiers(vec![vec![&url], vec![&backup.url]]);
+            let server = tokio::spawn(async move { answer_udp(&socket, action, body).await });
+
+            trackers.announce().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(backup.events(), [event("started")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_udp_refusal_reports_the_reason_and_leaves_no_session() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "udp://{}/announce?passkey=secret",
+            socket.local_addr().unwrap()
+        );
+        let trackers = tiers(vec![vec![&url]]);
+        let server = tokio::spawn(async move { answer_udp(&socket, 3, b"denied").await });
+
+        let error = trackers.announce().await.unwrap_err();
+        assert!(error.contains("denied"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+        assert!(trackers.roster().joined.is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_udp_tracker_times_out_without_exposing_its_path() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = silent.local_addr().unwrap();
+        let url = format!("udp://{address}/secret/announce");
+        let error = tiers(vec![vec![&url]]).announce().await.unwrap_err();
+
+        assert!(error.contains("timed out"), "{error}");
+        assert!(error.contains(&address.to_string()), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn connection_errors_include_the_endpoint_and_cause_without_secrets() {
+        let url = "http://user:password@127.0.0.1:1/private-key/announce?passkey=secret";
+        let error = tiers(vec![vec![url]]).announce().await.unwrap_err();
+
+        assert!(error.contains("127.0.0.1:1"), "{error}");
+        assert!(error.to_lowercase().contains("refused"), "{error}");
+        for private in [
+            "user",
+            "password",
+            "private-key",
+            "secret",
+            "info_hash",
+            "peer_id",
+        ] {
+            assert!(!error.contains(private), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -244,23 +388,18 @@ mod tests {
         let accepting = FakeTracker::start(ACCEPTED).await;
         let backup = "http://backup/announce";
         let trackers = tiers(vec![vec![&accepting.url], vec![backup]]);
-        trackers.roster().tiers[0] = vec![
-            "http://127.0.0.1:1/a".into(),
-            "http://127.0.0.1:1/b".into(),
-            accepting.url.clone(),
-        ];
+        let first = Url::parse("http://127.0.0.1:1/a").unwrap();
+        let second = Url::parse("http://127.0.0.1:1/b").unwrap();
+        let working = Url::parse(&accepting.url).unwrap();
+        trackers.roster().tiers[0] = vec![first.clone(), second.clone(), working.clone()];
 
         trackers.announce().await.unwrap();
 
         assert_eq!(
             trackers.roster().tiers,
             vec![
-                vec![
-                    accepting.url.clone(),
-                    "http://127.0.0.1:1/a".into(),
-                    "http://127.0.0.1:1/b".into(),
-                ],
-                vec![backup.to_string()],
+                vec![working, first, second],
+                vec![Url::parse(backup).unwrap()]
             ]
         );
     }
@@ -340,12 +479,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_torrent_with_only_udp_trackers_names_the_problem() {
-        let error = tiers(vec![vec!["udp://tracker:80/announce"]])
+    async fn a_torrent_with_only_unsupported_trackers_names_the_problem() {
+        let error = tiers(vec![vec!["ws://tracker:80/announce"]])
             .announce()
             .await
             .unwrap_err();
 
-        assert!(error.contains("no HTTP tracker"), "{error}");
+        assert!(error.contains("no supported tracker"), "{error}");
     }
 }

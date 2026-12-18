@@ -11,6 +11,7 @@ const BROADCAST_CAPACITY: usize = 1024;
 pub struct Snapshot {
     started: Option<ProgressEvent>,
     downloaded: usize,
+    receives_block_updates: bool,
     peers: Option<ProgressEvent>,
     recent: VecDeque<ProgressEvent>,
     terminal: Option<ProgressEvent>,
@@ -21,8 +22,9 @@ impl Snapshot {
         match event {
             ProgressEvent::Started { .. } => self.started = Some(event.clone()),
             ProgressEvent::PieceDownloaded => self.downloaded += 1,
+            ProgressEvent::BytesReceived(_) => self.receives_block_updates = true,
             ProgressEvent::Peers(_) => self.peers = Some(event.clone()),
-            ProgressEvent::Completed | ProgressEvent::Failed { .. } => {
+            ProgressEvent::Stopped | ProgressEvent::Completed | ProgressEvent::Failed { .. } => {
                 self.terminal = Some(event.clone());
             }
             _ if event.log_line().is_some() => {
@@ -43,6 +45,10 @@ impl Snapshot {
             *already_have += self.downloaded;
         }
         std::iter::once(started)
+            .chain(
+                self.receives_block_updates
+                    .then_some(ProgressEvent::BytesReceived(0)),
+            )
             .chain(self.recent.iter().cloned())
             .chain(self.peers.clone())
             .chain(self.terminal.clone())
@@ -168,6 +174,7 @@ pub(super) mod tests {
             phase: PeerPhase::Idle,
             available_pieces: 8,
             in_flight: None,
+            in_flight_bytes: None,
         };
         snapshot.apply(&ProgressEvent::Peers(vec![peer.clone()]));
         let replay = snapshot.replay();
@@ -181,6 +188,25 @@ pub(super) mod tests {
         assert!(matches!(replay[1], ProgressEvent::EndGame));
         assert!(matches!(&replay[2], ProgressEvent::Peers(peers) if peers == &[peer]));
         assert_eq!(replay.len(), 3);
+    }
+
+    #[test]
+    fn a_new_viewer_starts_counting_blocks_from_attachment() {
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(&started(10, 2));
+        snapshot.apply(&ProgressEvent::BytesReceived(4));
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        for event in snapshot.replay() {
+            tx.send(event).unwrap();
+        }
+        tx.send(ProgressEvent::PieceDownloaded).unwrap();
+        let now = std::time::Instant::now();
+        let mut viewer =
+            crate::tui::app::App::new_attached(rx, now, tokio::sync::oneshot::channel().0);
+        viewer.apply_pending_events(now);
+        assert_eq!(viewer.summary(now).downloaded_pieces, 3);
+        assert_eq!(viewer.summary(now).bytes, 0);
     }
 
     #[test]

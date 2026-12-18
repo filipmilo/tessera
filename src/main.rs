@@ -17,9 +17,12 @@ use protocol::{
 
 mod attach;
 mod cli;
+mod config;
+mod desktop;
 mod detach;
 mod headless;
 mod protocol;
+mod remote;
 mod status;
 mod tui;
 
@@ -29,11 +32,38 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> ExitCode {
-    let result = match cli.command {
-        Command::Download(args) => download(args).await,
+    let open = matches!(cli.command, Command::Open { .. });
+    let result = dispatch(cli).await;
+    if open && let Err(error) = &result {
+        desktop::notify(error)
+    }
+    report(result)
+}
+
+async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
+    if let Command::Receive { terminal } = cli.command {
+        return remote::receive(terminal).await;
+    }
+    if matches!(cli.command, Command::InstallDesktop) {
+        if cli.host.is_some() {
+            return Err("install-desktop only installs on this machine. Omit --host".into());
+        }
+        return desktop::install();
+    }
+    if let Some(host) = config::target(cli.host, cli.local)? {
+        return remote::run(&host, cli.command);
+    }
+    match cli.command {
+        Command::Receive { .. } | Command::InstallDesktop => unreachable!(),
+        Command::Open { torrent } => download(desktop::request(torrent, false), None).await,
+        Command::Download(args) => download(args, None).await,
         Command::Status(args) => show_status(args),
+        Command::Stop(args) => attach::stop(args).await,
         Command::Attach(args) => attach::run(args).await,
-    };
+    }
+}
+
+fn report(result: Result<ExitCode, String>) -> ExitCode {
     match result {
         Ok(exit_code) => exit_code,
         Err(message) => {
@@ -68,15 +98,61 @@ fn show_status(args: StatusArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn download(args: DownloadArgs) -> Result<ExitCode, String> {
+async fn download(
+    mut args: DownloadArgs,
+    staged: Option<tempfile::NamedTempFile>,
+) -> Result<ExitCode, String> {
+    if args.origin == cli::Origin::Cli {
+        args.dest = Some(config::cli_destination(args.dest)?);
+    }
     let mode = run_mode(args.headless, args.detach, io::stdout().is_terminal());
     let state_dir = state_dir_from_env(args.state_dir.clone())?;
     let log_path = match mode {
         RunMode::Tui => Some(log_path(&args, &state_dir)),
         RunMode::Headless => args.log_file.clone(),
-        RunMode::Detach => return start_detached(&args, &state_dir),
+        RunMode::Detach => {
+            let result = start_detached(&args, &state_dir)?;
+            if args.origin == cli::Origin::Desktop {
+                desktop::notify(&result.message(None));
+            }
+            let custom = args
+                .state_dir
+                .as_ref()
+                .and_then(|_| std::path::absolute(&state_dir).ok());
+            result.report(None, custom.as_deref());
+            return Ok(ExitCode::SUCCESS);
+        }
     };
-    let locked = DownloadTask::lock(&args.torrent, &state_dir)?;
+    let locked = match DownloadTask::lock(&args.torrent, &state_dir) {
+        Ok(locked) => locked,
+        Err(e)
+            if args.origin != cli::Origin::Cli
+                && e.kind() == io::ErrorKind::WouldBlock
+                && detach::startup_ack_requested() =>
+        {
+            let (name, info_hash) = DownloadTask::describe(&args.torrent)?;
+            let paths = protocol::state::StatePaths::new(&state_dir, &info_hash);
+            let pending = "another launch is in progress, check status shortly";
+            let state = protocol::state::load(&paths.json)?
+                .filter(|state| {
+                    state.info_hash == info_hash
+                        && state.name == name
+                        && status::shown(state, SystemTime::now()) == status::Shown::Downloading
+                })
+                .ok_or(pending)?;
+            let started = detach::Started {
+                outcome: detach::Startup::Active,
+                name,
+                info_hash,
+                pid: state.pid.ok_or(pending)?,
+                destination: state.destination,
+            };
+            detach::acknowledge_start(&started)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    drop(staged);
     let _log_guard = init_logging(log_path.as_deref())?;
     let prepared = locked.prepare(&args).inspect_err(|message| {
         if log_path.is_some() {
@@ -90,24 +166,24 @@ async fn download(args: DownloadArgs) -> Result<ExitCode, String> {
     let prepared = prepared.serve(hub).await?;
     if mode == RunMode::Headless {
         return Ok(headless::exit_code(
-            &headless::run_headless(prepared, event_tx, progress).await?,
+            &headless::run_headless(
+                prepared,
+                event_tx,
+                progress,
+                args.origin == cli::Origin::Desktop,
+            )
+            .await?,
         ));
     }
 
     run_tui(prepared, event_tx, progress).await
 }
 
-fn start_detached(args: &DownloadArgs, state_dir: &Path) -> Result<ExitCode, String> {
-    let (name, info_hash) = DownloadTask::describe(&args.torrent)?;
+fn start_detached(args: &DownloadArgs, state_dir: &Path) -> Result<detach::Started, String> {
     let cwd = std::env::current_dir()
         .map_err(|error| format!("cannot read current directory: {error}"))?;
     let argv = detach::detached_argv(args, state_dir, &cwd);
-    let pid = detach::spawn_detached(argv)
-        .map_err(|error| format!("cannot start detached download: {error}"))?;
-    let custom_state_dir = args.state_dir.as_ref().map(|_| cwd.join(state_dir));
-    let tip = detach::status_tip(&info_hash, custom_state_dir.as_deref());
-    println!("started {name} (pid {pid}); check with: {tip}");
-    Ok(ExitCode::SUCCESS)
+    detach::spawn_detached(argv).map_err(|error| format!("cannot start detached download: {error}"))
 }
 
 async fn run_tui(
@@ -115,10 +191,10 @@ async fn run_tui(
     progress_tx: tokio::sync::mpsc::UnboundedSender<tui::ProgressEvent>,
     progress_rx: tokio::sync::mpsc::UnboundedReceiver<tui::ProgressEvent>,
 ) -> Result<ExitCode, String> {
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(prepared.run(progress_tx, shutdown_rx));
+    let shutdown_tx = prepared.stop_sender();
+    let task = tokio::spawn(prepared.run(progress_tx));
     let outcome = run_dashboard(tui::app::App::new(progress_rx, Instant::now()));
-    let _ = shutdown_tx.send(true);
+    shutdown_tx.send_replace(true);
     let result = task.await.map_err(|error| error.to_string())?;
     let summary = outcome?;
     if let protocol::download_task::Outcome::Failed(reason) = result

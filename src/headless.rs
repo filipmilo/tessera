@@ -4,10 +4,7 @@ use tokio::signal::{
     ctrl_c,
     unix::{SignalKind, signal},
 };
-use tokio::sync::{
-    mpsc::{UnboundedReceiver, UnboundedSender},
-    watch,
-};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::detach::{acknowledge_start, startup_ack_requested};
 use crate::protocol::download_task::{Outcome, RunningDownload};
@@ -24,13 +21,17 @@ pub async fn run_headless(
     mut prepared: RunningDownload,
     progress_tx: UnboundedSender<ProgressEvent>,
     progress_rx: UnboundedReceiver<ProgressEvent>,
+    notify: bool,
 ) -> Result<Outcome, String> {
     let terminate = signal(SignalKind::terminate())
         .map_err(|error| format!("cannot listen for SIGTERM: {error}"))?;
-    if startup_ack_requested() {
-        prepared.publish_startup()?;
-        acknowledge_start()?;
-    }
+    let announced = if startup_ack_requested() {
+        let started = prepared.publish_startup()?;
+        acknowledge_start(&started)?;
+        (notify && started.outcome != crate::detach::Startup::Complete).then_some(started.name)
+    } else {
+        None
+    };
 
     let outcome = run_until_signal(prepared, terminate, progress_tx, progress_rx).await;
 
@@ -38,6 +39,14 @@ pub async fn run_headless(
         Outcome::Completed => tracing::info!("Download completed"),
         Outcome::Stopped => tracing::info!("Download stopped"),
         Outcome::Failed(reason) => tracing::error!("{reason}"),
+    }
+    if let Some(name) = announced {
+        let message = match &outcome {
+            Outcome::Failed(reason) => format!("Download failed for {name}: {reason}"),
+            Outcome::Completed => format!("Download completed for {name}"),
+            Outcome::Stopped => format!("Download stopped for {name}"),
+        };
+        crate::desktop::notify(&message);
     }
     Ok(outcome)
 }
@@ -48,14 +57,14 @@ async fn run_until_signal(
     progress_tx: UnboundedSender<ProgressEvent>,
     progress_rx: UnboundedReceiver<ProgressEvent>,
 ) -> Outcome {
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let shutdown_tx = prepared.stop_sender();
     let progress = tokio::spawn(log_progress(progress_rx));
-    let mut download = std::pin::pin!(prepared.run(progress_tx, shutdown_rx));
+    let mut download = std::pin::pin!(prepared.run(progress_tx));
 
     let outcome = tokio::select! {
         biased;
         interrupt = ctrl_c() => {
-            let _ = shutdown_tx.send(true);
+            shutdown_tx.send_replace(true);
             let outcome = download.await;
             interrupt.map_or_else(
                 |error| Outcome::Failed(format!("cannot listen for SIGINT: {error}")),
@@ -63,7 +72,7 @@ async fn run_until_signal(
             )
         }
         _ = terminate.recv() => {
-            let _ = shutdown_tx.send(true);
+            shutdown_tx.send_replace(true);
             download.await
         }
         outcome = &mut download => outcome,

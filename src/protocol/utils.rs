@@ -1,19 +1,16 @@
 use sha1::{Digest, Sha1};
 
-pub fn sha1(candidate: &[u8]) -> (Vec<u8>, String) {
+pub fn sha1(candidate: &[u8]) -> ([u8; 20], String) {
     let mut hasher = Sha1::new();
 
     hasher.update(candidate);
 
-    let result = hasher.finalize();
+    let result = hasher.finalize().into();
+    (result, percent_encode(&result))
+}
 
-    (
-        result.to_vec(),
-        result
-            .iter()
-            .map(|&byte| format!("%{:02x}", byte))
-            .collect::<String>(),
-    )
+pub fn percent_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("%{byte:02x}")).collect()
 }
 
 pub fn hex(bytes: &[u8]) -> String {

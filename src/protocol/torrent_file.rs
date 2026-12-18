@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::{
     bencode::{BencodeState, BencodedDictionary},
-    tracker::is_http,
+    tracker::tracker_url,
 };
 
 const PIECE_HASH_LENGTH: usize = 20;
@@ -44,9 +44,9 @@ fn tracker_tiers(torrent: &BencodedDictionary) -> Result<Vec<Vec<String>>, Strin
         .filter(|tier: &Vec<String>| !tier.is_empty())
         .collect();
 
-    let has_http_tracker = tiers.iter().flatten().any(|url| is_http(url));
+    let has_supported_tracker = tiers.iter().flatten().any(|url| tracker_url(url).is_some());
     let needs_announce =
-        tiers.is_empty() || (!has_http_tracker && torrent.contains_key("announce"));
+        tiers.is_empty() || (!has_supported_tracker && torrent.contains_key("announce"));
 
     if needs_announce {
         let announce = required(torrent, "announce", "TorrentFile")?.try_into_string()?;
@@ -264,6 +264,13 @@ e4:name4:root12:piece lengthi4e6:pieces40:aaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbb
     fn an_announce_list_is_enough_without_announce() {
         let trackers = parse_trackers("13:announce-listll1:bee").unwrap();
         assert_eq!(trackers, [["b"]]);
+    }
+
+    #[test]
+    fn a_udp_only_announce_list_takes_precedence_over_announce() {
+        let trackers =
+            parse_trackers("8:announce8:http://a13:announce-listll12:udp://b:1337ee").unwrap();
+        assert_eq!(trackers, [["udp://b:1337"]]);
     }
 
     #[test]

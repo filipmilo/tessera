@@ -1,21 +1,88 @@
+use sha1::{Digest, Sha1};
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::piece_layout::PieceLayout;
-use super::torrent_file::{Info, validate_segment};
+use super::torrent_file::{Info, Layout, validate_segment};
 
 #[derive(Debug)]
 pub struct Storage {
     files: Vec<File>,
     lengths: Vec<u64>,
     layout: PieceLayout,
+    reservation: Reservation,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum OutputMode {
+    Manual,
+    Exclusive,
+    Existing,
+}
+
+#[derive(Debug, Default)]
+struct Reservation {
+    created: Vec<(PathBuf, u64, u64)>,
+}
+
+impl Reservation {
+    fn remember(&mut self, path: &Path, metadata: &Metadata) {
+        self.created
+            .push((path.into(), metadata.dev(), metadata.ino()));
+    }
+
+    fn create_dir(&mut self, path: &Path) -> io::Result<()> {
+        fs::create_dir(path)?;
+        self.remember(path, &fs::symlink_metadata(path)?);
+        Ok(())
+    }
+
+    fn create_parents(&mut self, parent: &Path) -> io::Result<()> {
+        let missing = parent
+            .ancestors()
+            .take_while(|p| !p.exists())
+            .collect::<Vec<_>>();
+        missing
+            .into_iter()
+            .rev()
+            .try_for_each(|path| self.create_dir(path))
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        for (path, dev, ino) in self.created.drain(..).rev() {
+            if let Ok(current) = fs::symlink_metadata(&path)
+                && (current.dev(), current.ino()) == (dev, ino)
+            {
+                let result = if current.is_dir() {
+                    fs::remove_dir(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                if let Err(error) = result {
+                    tracing::warn!("cannot release {}: {error}", path.display());
+                }
+            }
+        }
+    }
 }
 
 impl Storage {
+    #[cfg(test)]
     pub fn create(dest: &Path, info: &Info) -> io::Result<Self> {
+        Self::open(dest, info, OutputMode::Manual)
+    }
+
+    pub fn open(dest: &Path, info: &Info, mode: OutputMode) -> io::Result<Self> {
+        let mut reservation = Reservation::default();
+        if mode == OutputMode::Exclusive && matches!(info.layout, Layout::Multi { .. }) {
+            reservation.create_dir(&Self::root(dest, info))?;
+        }
         let entries = info.files();
         let paths = entries
             .iter()
@@ -23,21 +90,50 @@ impl Storage {
             .collect::<io::Result<Vec<_>>>()?;
         let files = paths
             .iter()
-            .map(|path| open_locked_output(path))
+            .map(|path| open_locked_output(path, mode, &mut reservation))
             .collect::<io::Result<Vec<_>>>()?;
 
         files.iter().zip(&entries).try_for_each(|(file, entry)| {
             if file.metadata()?.len() != entry.length {
+                if mode == OutputMode::Existing {
+                    return Err(io::Error::other(
+                        "saved output size changed, use download --recheck to inspect manually",
+                    ));
+                }
                 file.set_len(entry.length)?;
             }
             Ok::<_, io::Error>(())
         })?;
 
         Ok(Self {
+            reservation,
             files,
             lengths: entries.iter().map(|entry| entry.length).collect(),
             layout: PieceLayout::new(info.piece_length, info.total_length()),
         })
+    }
+
+    pub fn commit_reservation(&mut self) {
+        self.reservation.created = Vec::new();
+    }
+
+    pub fn output_id(&self) -> io::Result<String> {
+        let digest = self
+            .files
+            .iter()
+            .try_fold(Sha1::new(), |mut digest, file| {
+                let metadata = file.metadata()?;
+                digest.update(metadata.dev().to_be_bytes());
+                digest.update(metadata.ino().to_be_bytes());
+                let birth = metadata
+                    .created()
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .unwrap_or_default();
+                digest.update(birth.as_nanos().to_be_bytes());
+                Ok::<_, io::Error>(digest)
+            })?;
+        Ok(super::utils::hex(&digest.finalize()))
     }
 
     pub fn write_piece(&mut self, index: u32, piece: &[u8]) -> io::Result<()> {
@@ -69,18 +165,12 @@ impl Storage {
         Self::matches_checkpoint(dest, info, None)
     }
 
-    pub fn matches_checkpoint(
-        dest: &Path,
-        info: &Info,
-        checkpoint: Option<std::time::SystemTime>,
-    ) -> bool {
+    pub fn matches_checkpoint(dest: &Path, info: &Info, checkpoint: Option<SystemTime>) -> bool {
         info.files().iter().all(|entry| {
             checked_entry(dest, &entry.path).is_ok_and(|(_, metadata)| {
                 metadata.is_some_and(|metadata| {
                     metadata.len() == entry.length
-                        && checkpoint.is_none_or(|saved| {
-                            metadata.modified().is_ok_and(|changed| changed <= saved)
-                        })
+                        && checkpoint.is_none_or(|saved| unchanged_since(&metadata, saved))
                 })
             })
         })
@@ -122,6 +212,18 @@ impl Storage {
     }
 }
 
+fn unchanged_since(metadata: &Metadata, checkpoint: SystemTime) -> bool {
+    let Ok(stamp) = checkpoint.duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    let last_change = (metadata.ctime(), metadata.ctime_nsec());
+    let saved = (stamp.as_secs() as i64, i64::from(stamp.subsec_nanos()));
+    last_change <= saved
+        && metadata
+            .modified()
+            .is_ok_and(|modified| modified <= checkpoint)
+}
+
 fn checked_entry(dest: &Path, segments: &[String]) -> io::Result<(PathBuf, Option<Metadata>)> {
     segments.iter().enumerate().try_fold(
         (dest.to_path_buf(), None),
@@ -157,16 +259,30 @@ fn checked_entry(dest: &Path, segments: &[String]) -> io::Result<(PathBuf, Optio
     )
 }
 
-fn open_locked_output(path: &Path) -> io::Result<File> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn open_locked_output(
+    path: &Path,
+    mode: OutputMode,
+    reservation: &mut Reservation,
+) -> io::Result<File> {
+    if mode != OutputMode::Existing
+        && let Some(parent) = path.parent()
+    {
+        if mode == OutputMode::Exclusive {
+            reservation.create_parents(parent)?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
     }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(mode == OutputMode::Manual)
+        .create_new(mode == OutputMode::Exclusive)
         .truncate(false)
         .open(path)?;
+    if mode == OutputMode::Exclusive {
+        reservation.remember(path, &file.metadata()?);
+    }
     file.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -213,6 +329,26 @@ pub fn spans(file_lengths: &[u64], offset: u64, len: usize) -> Vec<Span> {
 mod tests {
     use super::*;
     use crate::protocol::torrent_file::tests::{MULTI, parse_info};
+
+    #[test]
+    fn rolling_back_a_reservation_preserves_replacements_and_unrelated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("bundle");
+        let mut reservation = Reservation::default();
+        reservation.create_dir(&root).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        let other = root.join("other");
+        let _first = open_locked_output(&first, OutputMode::Exclusive, &mut reservation).unwrap();
+        let _second = open_locked_output(&second, OutputMode::Exclusive, &mut reservation).unwrap();
+        fs::rename(&second, dir.path().join("moved")).unwrap();
+        fs::write(&second, b"replacement").unwrap();
+        fs::write(&other, b"unrelated").unwrap();
+        drop(reservation);
+        assert!(!first.exists());
+        assert_eq!(fs::read(second).unwrap(), b"replacement");
+        assert_eq!(fs::read(other).unwrap(), b"unrelated");
+    }
 
     fn multi_info() -> Info {
         parse_info(MULTI).unwrap()

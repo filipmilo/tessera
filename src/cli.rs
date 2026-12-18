@@ -2,39 +2,72 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use serde::{Deserialize, Serialize};
 
 pub const APP_NAME: &str = env!("CARGO_BIN_NAME");
 
 #[derive(Parser)]
 #[command(version, about)]
 pub struct Cli {
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "local",
+        help = "Run on an SSH host instead of the configured target"
+    )]
+    pub host: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        help = "Run on this machine, ignoring the configured host"
+    )]
+    pub local: bool,
     #[command(subcommand)]
     pub command: Command,
 }
 
 #[derive(Subcommand)]
 pub enum Command {
+    #[command(about = "Open a torrent as a background download with desktop notifications")]
+    Open {
+        #[arg(value_name = "TORRENT", help = "Local path to a .torrent file")]
+        torrent: PathBuf,
+    },
+    #[command(about = "Install the torrent file handler for the current desktop user")]
+    InstallDesktop,
     #[command(about = "Download a torrent")]
     Download(DownloadArgs),
     #[command(about = "Show saved download status")]
     Status(StatusArgs),
     #[command(about = "Attach the TUI to a running download")]
     Attach(AttachArgs),
+    #[command(about = "Stop one running download and keep its progress")]
+    Stop(StopArgs),
+    #[command(hide = true)]
+    Receive { terminal: Option<String> },
 }
 
-#[derive(Args, Clone)]
+#[derive(Clone, Copy, Default, PartialEq, clap::ValueEnum, Serialize, Deserialize)]
+pub enum Origin {
+    #[default]
+    Cli,
+    Desktop,
+    RemoteDesktop,
+}
+
+#[derive(Args, Clone, Default, Serialize, Deserialize)]
 pub struct DownloadArgs {
-    #[arg(value_name = "TORRENT", help = "Path to the .torrent file to download")]
+    #[arg(value_name = "TORRENT", help = "Local path to a .torrent file")]
+    #[serde(skip)]
     pub torrent: PathBuf,
 
     #[arg(
         short,
         long,
         value_name = "DIR",
-        default_value = ".",
-        help = "Directory the download is written into"
+        help = "Output directory on the target [default: configured dest or .]"
     )]
-    pub dest: PathBuf,
+    pub dest: Option<PathBuf>,
 
     #[arg(long, value_name = "DIR", help = state_dir_help())]
     pub state_dir: Option<PathBuf>,
@@ -57,20 +90,32 @@ pub struct DownloadArgs {
 
     #[arg(long, help = "Start a background download")]
     pub detach: bool,
+    #[arg(long, hide = true, value_enum, default_value = "cli")]
+    pub origin: Origin,
 }
 
-#[derive(Args)]
+#[derive(Args, Serialize, Deserialize)]
 pub struct StatusArgs {
+    #[arg(help = "Name substring or info-hash prefix")]
     pub query: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Print saved records as JSON")]
     pub json: bool,
     #[arg(long, value_name = "DIR", help = state_dir_help())]
     pub state_dir: Option<PathBuf>,
 }
 
-#[derive(Args)]
+#[derive(Args, Serialize, Deserialize)]
 pub struct AttachArgs {
+    #[arg(help = "Name substring or info-hash prefix")]
     pub query: Option<String>,
+    #[arg(long, value_name = "DIR", help = state_dir_help())]
+    pub state_dir: Option<PathBuf>,
+}
+
+#[derive(Args, Serialize, Deserialize)]
+pub struct StopArgs {
+    #[arg(help = "Name substring or info-hash prefix")]
+    pub query: String,
     #[arg(long, value_name = "DIR", help = state_dir_help())]
     pub state_dir: Option<PathBuf>,
 }
@@ -196,14 +241,14 @@ mod tests {
     }
 
     #[test]
-    fn dest_defaults_to_current_dir() {
+    fn omitted_destination_is_unresolved() {
         let Command::Download(args) = Cli::try_parse_from([APP_NAME, "download", "a.torrent"])
             .unwrap()
             .command
         else {
             panic!("expected download");
         };
-        assert_eq!(args.dest, PathBuf::from("."));
+        assert_eq!(args.dest, None);
         assert_eq!(args.state_dir, None);
     }
 
@@ -216,7 +261,7 @@ mod tests {
         else {
             panic!("expected download");
         };
-        assert_eq!(args.dest, PathBuf::from("/tmp/out"));
+        assert_eq!(args.dest, Some(PathBuf::from("/tmp/out")));
     }
 
     #[test]
