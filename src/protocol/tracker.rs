@@ -180,8 +180,9 @@ impl TrackerRequest {
 
     pub fn announce_url(&self) -> String {
         format!(
-            "{}?info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact={}&numwant={}{}",
+            "{}{}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact={}&numwant={}{}",
             self.url,
+            if self.url.contains('?') { '&' } else { '?' },
             self.info_hash,
             self.peer_id,
             self.port,
@@ -239,6 +240,29 @@ mod tests {
                 .with_event(Event::Stopped)
                 .announce_url()
                 .ends_with("&event=stopped")
+        );
+    }
+
+    #[test]
+    fn announce_parameters_extend_an_existing_query() {
+        let request = TrackerRequest {
+            url: "http://t/announce?passkey=secret".into(),
+            ..request()
+        };
+
+        assert!(
+            request
+                .announce_url()
+                .starts_with("http://t/announce?passkey=secret&info_hash=%ab&")
+        );
+    }
+
+    #[test]
+    fn announce_parameters_start_the_query_of_a_plain_url() {
+        assert!(
+            request()
+                .announce_url()
+                .starts_with("http://t/announce?info_hash=%ab&")
         );
     }
 
