@@ -35,42 +35,55 @@ async fn run(cli: Cli) -> ExitCode {
     let open = matches!(cli.command, Command::Open { .. });
     let result = dispatch(cli).await;
     if open && let Err(error) = &result {
-        desktop::notify(error)
+        desktop::notify(error);
     }
-    report(result)
+    let exit_code = report(result);
+    if open
+        && exit_code != ExitCode::SUCCESS
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+    {
+        eprintln!("Press Enter to close.");
+        let _ = io::stdin().read_line(&mut String::new());
+    }
+    exit_code
 }
 
 async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
-    if let Command::Receive { terminal } = cli.command {
-        return remote::receive(terminal).await;
-    }
-    if let Command::InstallDesktop { magnet } = cli.command {
-        if cli.host.is_some() {
+    let command = match cli.command {
+        Command::Receive { terminal } => return remote::receive(terminal).await,
+        Command::InstallDesktop { .. } if cli.host.is_some() => {
             return Err("install-desktop only installs on this machine. Omit --host".into());
         }
-        return desktop::install(magnet);
-    }
+        Command::InstallDesktop { magnet } => return desktop::install(magnet),
+        command => command,
+    };
     let host = config::target(cli.host, cli.local)?;
-    if let Command::Open { torrent, dest } = cli.command {
-        let Some(args) = desktop::request(torrent, dest, host.as_deref())? else {
-            return Ok(ExitCode::SUCCESS);
-        };
-        return match host {
-            Some(host) => remote::open(&host, args),
-            None => download(args, None).await,
-        };
-    }
-    if let Some(host) = host {
-        return remote::run(&host, cli.command);
-    }
-    match cli.command {
-        Command::Receive { .. } | Command::InstallDesktop { .. } | Command::Open { .. } => {
-            unreachable!()
+    match (host.as_deref(), command) {
+        (host, Command::Open { torrent, dest }) => {
+            let Some(args) = desktop::request(torrent, dest, host)? else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            match host {
+                Some(host) => remote::open(host, args),
+                None => download(args, None).await,
+            }
         }
-        Command::Download(args) => download(args, None).await,
-        Command::Status(args) => show_status(args),
-        Command::Stop(args) => attach::stop(args).await,
-        Command::Attach(args) => attach::run(args).await,
+        (host, Command::Download(args)) => {
+            let Some(args) = desktop::request_cli(args, host)? else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            match host {
+                Some(host) => remote::run(host, Command::Download(args)),
+                None => download(args, None).await,
+            }
+        }
+        (Some(host), command) => remote::run(host, command),
+        (None, Command::Status(args)) => show_status(args),
+        (None, Command::Stop(args)) => attach::stop(args).await,
+        (None, Command::Attach(args)) => attach::run(args).await,
+        (None, Command::Receive { .. } | Command::InstallDesktop { .. }) => unreachable!(),
     }
 }
 

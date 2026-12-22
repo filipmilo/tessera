@@ -36,7 +36,7 @@ pub enum Command {
             short,
             long,
             value_name = "DIR",
-            help = "Use an absolute output directory on the target and skip the desktop picker"
+            help = "Use an absolute output directory on the target and skip the terminal prompt"
         )]
         dest: Option<PathBuf>,
         #[arg(
@@ -84,7 +84,7 @@ pub struct DownloadArgs {
         short,
         long,
         value_name = "DIR",
-        help = "Output directory on the target [default: configured dest or .]"
+        help = "Output directory on the target [default: terminal prompt for interactive magnets, otherwise configured dest or .]"
     )]
     pub dest: Option<PathBuf>,
 
