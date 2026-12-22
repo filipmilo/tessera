@@ -11,6 +11,8 @@ use super::{
     utils::percent_encode,
 };
 
+const MAX_HTTP_TRACKER_RESPONSE_BYTES: usize = 1024 * 1024;
+
 pub fn tracker_url(value: &str) -> Option<Url> {
     let mut url = Url::parse(value).ok()?;
     url.host_str()?;
@@ -253,11 +255,29 @@ impl TrackerRequest {
     }
 
     pub(super) async fn read_http_response(
-        response: reqwest::Response,
+        mut response: reqwest::Response,
     ) -> Result<PeerInfo, TrackerError> {
-        let response = response.bytes().await?;
-        let decoded =
-            Bencode::decode_dict(response.to_vec()).map_err(TrackerError::InvalidResponse)?;
+        let response_too_large = || {
+            TrackerError::InvalidResponse(format!(
+                "response exceeds {MAX_HTTP_TRACKER_RESPONSE_BYTES} bytes"
+            ))
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_HTTP_TRACKER_RESPONSE_BYTES as u64)
+        {
+            return Err(response_too_large());
+        }
+
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > MAX_HTTP_TRACKER_RESPONSE_BYTES - body.len() {
+                return Err(response_too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        let decoded = Bencode::decode_dict(body).map_err(TrackerError::InvalidResponse)?;
 
         if let Some(reason) = decoded.get("failure reason") {
             return Err(TrackerError::Refused(
@@ -273,6 +293,11 @@ impl TrackerRequest {
 
 #[cfg(test)]
 mod tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
     use super::*;
 
     fn request() -> TrackerRequest {
@@ -281,6 +306,64 @@ mod tests {
 
     fn endpoint() -> Url {
         Url::parse("http://t/announce").unwrap()
+    }
+
+    async fn read_http_response(reply: Vec<u8>) -> Result<PeerInfo, TrackerError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert_ne!(stream.read(&mut request).await.unwrap(), 0);
+            stream.write_all(&reply).await.unwrap();
+        });
+        let response = reqwest::get(format!("http://{address}/announce"))
+            .await
+            .unwrap();
+        let result = TrackerRequest::read_http_response(response).await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn a_small_chunked_response_is_decoded() {
+        let response = read_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nF\r\nd8:intervali60e\r\nA\r\n5:peers0:e\r\n0\r\n\r\n"
+                .to_vec(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.interval, 60);
+        assert!(response.peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_declared_response_is_rejected_before_reading_the_body() {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_HTTP_TRACKER_RESPONSE_BYTES + 1
+        );
+
+        assert!(matches!(
+            read_http_response(reply.into_bytes()).await,
+            Err(TrackerError::InvalidResponse(reason)) if reason.starts_with("response exceeds")
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_chunked_response_is_rejected_at_the_limit() {
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{MAX_HTTP_TRACKER_RESPONSE_BYTES:X}\r\n"
+        )
+        .into_bytes();
+        reply.resize(reply.len() + MAX_HTTP_TRACKER_RESPONSE_BYTES, b'x');
+        reply.extend_from_slice(b"\r\n1\r\nx\r\n0\r\n\r\n");
+
+        assert!(matches!(
+            read_http_response(reply).await,
+            Err(TrackerError::InvalidResponse(reason)) if reason.starts_with("response exceeds")
+        ));
     }
 
     #[test]
