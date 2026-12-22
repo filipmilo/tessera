@@ -9,9 +9,12 @@ use crate::{
 };
 use std::{
     env, fs, io,
+    io::IsTerminal,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
 };
+
+mod chooser;
 
 pub fn request(
     torrent: PathBuf,
@@ -28,10 +31,10 @@ pub fn request(
                 None
             } else {
                 let (name, info_hash) = DownloadTask::describe(&torrent)?;
-                if host.is_none() && has_saved_destination(&info_hash) {
+                if host.is_none() && saved_destination(&info_hash, None).is_some() {
                     None
                 } else {
-                    let Some(dest) = choose_destination(&name, host, &presets)? else {
+                    let Some(dest) = chooser::choose(&name, host, &presets, None)? else {
                         return Ok(None);
                     };
                     Some(dest)
@@ -52,6 +55,39 @@ pub fn request(
     }))
 }
 
+pub fn request_cli(
+    mut args: DownloadArgs,
+    host: Option<&str>,
+) -> Result<Option<DownloadArgs>, String> {
+    if args.origin != Origin::Cli
+        || args.dest.is_some()
+        || args.headless
+        || !chooser::available()
+        || !io::stdout().is_terminal()
+    {
+        return Ok(Some(args));
+    }
+    if matches!(
+        TorrentSource::from_path(&args.torrent)?,
+        TorrentSource::File(_)
+    ) {
+        return Ok(Some(args));
+    }
+
+    let (name, info_hash) = DownloadTask::describe(&args.torrent)?;
+    let presets = config::named_destinations()?;
+    let saved = if host.is_none() {
+        saved_destination(&info_hash, args.state_dir.clone())
+    } else {
+        None
+    };
+    let Some(dest) = chooser::choose(&name, host, &presets, saved.as_deref())? else {
+        return Ok(None);
+    };
+    args.dest = Some(dest);
+    Ok(Some(args))
+}
+
 fn local_source(source: PathBuf) -> Result<PathBuf, String> {
     let Some(uri) = source.to_str().filter(|source| {
         source
@@ -67,19 +103,20 @@ fn local_source(source: PathBuf) -> Result<PathBuf, String> {
         .ok_or_else(|| "expected a local file URI".into())
 }
 
-fn has_saved_destination(info_hash: &str) -> bool {
-    configured_state_dir(None)
+fn saved_destination(info_hash: &str, state_dir: Option<PathBuf>) -> Option<PathBuf> {
+    configured_state_dir(state_dir)
         .ok()
         .and_then(|dir| {
             state::load(&StatePaths::new(&dir, info_hash).json)
                 .ok()
                 .flatten()
         })
-        .is_some_and(|state| {
+        .filter(|state| {
             state.version == STATE_VERSION
                 && state.info_hash == info_hash
-                && state.destination.is_absolute()
+                && config::valid_desktop_destination(&state.destination)
         })
+        .map(|state| state.destination)
 }
 
 fn absolute_destination(dest: PathBuf) -> Result<PathBuf, String> {
@@ -88,111 +125,6 @@ fn absolute_destination(dest: PathBuf) -> Result<PathBuf, String> {
     } else {
         Err("choose an absolute output directory on the download target".into())
     }
-}
-
-fn choose_destination(
-    name: &str,
-    host: Option<&str>,
-    presets: &[(String, PathBuf)],
-) -> Result<Option<PathBuf>, String> {
-    let name: String = visible_text(name).chars().take(200).collect();
-    if presets.is_empty() {
-        return custom_destination(&name, host);
-    }
-
-    let target = host.unwrap_or("this computer");
-    let mut command = zenity("Choose a download folder");
-    command
-        .args([
-            "--list",
-            "--width=640",
-            "--height=320",
-            "--column=ID",
-            "--column=Folder",
-            "--column=Path",
-            "--hide-column=1",
-            "--print-column=1",
-            "--ok-label=Choose",
-        ])
-        .arg(format!(
-            "--text=Download {} to {}. Saved downloads keep their folder.",
-            escape_markup(&name),
-            escape_markup(target)
-        ));
-    for (index, (label, path)) in presets.iter().enumerate() {
-        let label = visible_text(label);
-        let label = if label.starts_with('-') {
-            format!(" {label}")
-        } else {
-            label
-        };
-        command.args([
-            index.to_string(),
-            label,
-            visible_text(&path.to_string_lossy()),
-        ]);
-    }
-    command.args([
-        presets.len().to_string(),
-        "Custom folder…".into(),
-        "".into(),
-    ]);
-
-    let Some(choice) = dialog(command)? else {
-        return Ok(None);
-    };
-    match choice.parse::<usize>() {
-        Ok(index) if index == presets.len() => custom_destination(&name, host),
-        Ok(index) if index < presets.len() => Ok(Some(presets[index].1.clone())),
-        _ => Err("the desktop picker returned an unknown destination".into()),
-    }
-}
-
-fn custom_destination(name: &str, host: Option<&str>) -> Result<Option<PathBuf>, String> {
-    let mut command = zenity(&format!("Download {name}"));
-    if let Some(host) = host {
-        command.args(["--entry", "--width=560"]).arg(format!(
-            "--text=Enter the absolute download folder on {}. Saved downloads keep their folder.",
-            escape_markup(host)
-        ));
-    } else {
-        command.args(["--file-selection", "--directory"]);
-    }
-    command.arg("--ok-label=Download");
-    dialog(command)?
-        .map(|path| absolute_destination(path.into()))
-        .transpose()
-}
-
-fn zenity(title: &str) -> Command {
-    let mut command = Command::new("zenity");
-    command.arg(format!("--title=Tessera — {title}"));
-    command
-}
-
-fn dialog(mut command: Command) -> Result<Option<String>, String> {
-    let result = command.stdin(Stdio::null()).output().map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            "install Zenity to choose a download folder, or pass open --dest".into()
-        } else {
-            format!("cannot start the desktop picker: {error}")
-        }
-    })?;
-    if result.status.success() {
-        let choice = String::from_utf8(result.stdout)
-            .map_err(|_| "the desktop picker returned text outside UTF-8")?;
-        let choice = choice.strip_suffix('\n').unwrap_or(&choice);
-        return Ok((!choice.is_empty()).then(|| choice.to_owned()));
-    }
-    let diagnostic = String::from_utf8_lossy(&result.stderr);
-    if result.status.code() == Some(1) && diagnostic.trim().is_empty() {
-        return Ok(None);
-    }
-    Err(format!(
-        "desktop picker failed ({}). {}",
-        result.status,
-        diagnostic.trim()
-    ))
 }
 
 fn visible_text(text: &str) -> String {
