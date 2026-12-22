@@ -44,18 +44,29 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
     if let Command::Receive { terminal } = cli.command {
         return remote::receive(terminal).await;
     }
-    if matches!(cli.command, Command::InstallDesktop) {
+    if let Command::InstallDesktop { magnet } = cli.command {
         if cli.host.is_some() {
             return Err("install-desktop only installs on this machine. Omit --host".into());
         }
-        return desktop::install();
+        return desktop::install(magnet);
     }
-    if let Some(host) = config::target(cli.host, cli.local)? {
+    let host = config::target(cli.host, cli.local)?;
+    if let Command::Open { torrent, dest } = cli.command {
+        let Some(args) = desktop::request(torrent, dest, host.as_deref())? else {
+            return Ok(ExitCode::SUCCESS);
+        };
+        return match host {
+            Some(host) => remote::open(&host, args),
+            None => download(args, None).await,
+        };
+    }
+    if let Some(host) = host {
         return remote::run(&host, cli.command);
     }
     match cli.command {
-        Command::Receive { .. } | Command::InstallDesktop => unreachable!(),
-        Command::Open { torrent } => download(desktop::request(torrent, false), None).await,
+        Command::Receive { .. } | Command::InstallDesktop { .. } | Command::Open { .. } => {
+            unreachable!()
+        }
         Command::Download(args) => download(args, None).await,
         Command::Status(args) => show_status(args),
         Command::Stop(args) => attach::stop(args).await,

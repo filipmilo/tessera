@@ -1,5 +1,8 @@
 use serde_json::{Map, Value};
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 fn absolute_env(key: &str) -> Option<PathBuf> {
     env::var_os(key)
@@ -13,25 +16,61 @@ fn path() -> Option<PathBuf> {
         .map(|dir| dir.join("tessera/config.json"))
 }
 
-fn setting(key: &str) -> Result<Option<String>, String> {
-    let Some(path) = path() else { return Ok(None) };
-    let invalid = |error: String| format!("{}: {error}", path.display());
+fn settings() -> Result<Map<String, Value>, String> {
+    let Some(path) = path() else {
+        return Ok(Map::new());
+    };
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(invalid(error.to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
     };
-    let config: Map<String, Value> =
-        serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
-    config
+    serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn setting(key: &str) -> Result<Option<String>, String> {
+    settings()?
         .get(key)
         .map(|value| {
             value
                 .as_str()
                 .map(str::to_owned)
-                .ok_or_else(|| invalid(format!("{key} must be a string")))
+                .ok_or_else(|| format!("{}: {key} must be a string", config_name()))
         })
         .transpose()
+}
+
+pub fn valid_desktop_destination(path: &Path) -> bool {
+    path.is_absolute() && path.to_str().is_some_and(|text| !text.contains('\0'))
+}
+
+pub fn named_destinations() -> Result<Vec<(String, PathBuf)>, String> {
+    let Some(value) = settings()?.remove("destinations") else {
+        return Ok(Vec::new());
+    };
+    parse_destinations(&value).map_err(|error| format!("{}: {error}", config_name()))
+}
+
+fn parse_destinations(value: &Value) -> Result<Vec<(String, PathBuf)>, String> {
+    let destinations = value
+        .as_object()
+        .ok_or("destinations must map names to absolute paths on the download target")?;
+    let mut entries = destinations
+        .iter()
+        .map(|(name, value)| {
+            if name.trim().is_empty() || name.chars().any(char::is_control) {
+                return Err("destination names must contain printable text".into());
+            }
+            let path = value
+                .as_str()
+                .map(PathBuf::from)
+                .filter(|path| valid_desktop_destination(path))
+                .ok_or_else(|| format!("destination {name:?} must be an absolute path"))?;
+            Ok((name.clone(), path))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    Ok(entries)
 }
 
 fn valid_host(host: &str) -> bool {
@@ -107,4 +146,32 @@ pub fn cli_destination(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
             .map_err(|e| format!("cannot create parent of {}: {e}", dest.display()))?;
     }
     Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn destination_shortcuts_use_absolute_paths_on_the_target() {
+        assert_eq!(
+            parse_destinations(&json!({"Shows": "/srv/TV Series", "Anime": "/media/anime"}))
+                .unwrap(),
+            [
+                ("Anime".into(), PathBuf::from("/media/anime")),
+                ("Shows".into(), PathBuf::from("/srv/TV Series")),
+            ]
+        );
+        for invalid in [
+            json!(["/srv/movies"]),
+            json!({"Movies": "~/movies"}),
+            json!({"Movies": 23}),
+            json!({"Movies": "/srv/\0movies"}),
+            json!({"": "/srv/movies"}),
+            json!({"\nMovies": "/srv/movies"}),
+        ] {
+            assert!(parse_destinations(&invalid).is_err(), "{invalid}");
+        }
+    }
 }

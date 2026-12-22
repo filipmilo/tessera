@@ -432,11 +432,17 @@ fn desktop_installs_only_torrent_handler() {
     let file = h.join("applications/tessera.desktop");
     let entry = fs::read_to_string(&file).unwrap();
     assert!(
-        entry.contains("open -- %f")
-            && entry.contains("Terminal=false")
-            && entry.contains("application/x-bittorrent;")
+        entry
+            .lines()
+            .any(|line| line.starts_with("Exec=") && line.ends_with(" open -- %f"))
     );
-    assert!(!entry.contains("magnet"));
+    assert!(entry.lines().any(|line| line == "Terminal=false"));
+    assert!(
+        entry
+            .lines()
+            .any(|line| line == "MimeType=application/x-bittorrent;")
+    );
+    assert!(!h.join("applications/tessera-magnet.desktop").exists());
     if let Ok(output) = Command::new("desktop-file-validate").arg(&file).output() {
         success(output);
     }
