@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, hash_map::Entry};
 use std::fs;
 use std::iter;
 use std::path::{Path, PathBuf};
@@ -44,8 +45,8 @@ impl Shown {
 }
 
 pub fn load_all(state_dir: &Path) -> Vec<TorrentState> {
-    let mut by_hash = HashMap::new();
-    for (is_resolution, state) in fs::read_dir(state_dir)
+    let mut by_hash = HashMap::<_, StatusFile>::new();
+    for candidate in fs::read_dir(state_dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -56,16 +57,23 @@ pub fn load_all(state_dir: &Path) -> Vec<TorrentState> {
                 "json" => false,
                 _ => return None,
             };
-            load_or_warn(path).map(|state| (is_resolution, state))
+            load_or_warn(path, is_resolution)
         })
     {
-        if is_resolution {
-            by_hash.insert(state.info_hash.clone(), state);
-        } else {
-            by_hash.entry(state.info_hash.clone()).or_insert(state);
+        match by_hash.entry(candidate.state.info_hash.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(candidate);
+            }
+            Entry::Occupied(mut entry) if candidate.supersedes(entry.get()) => {
+                entry.insert(candidate);
+            }
+            Entry::Occupied(_) => {}
         }
     }
-    let mut states = by_hash.into_values().collect::<Vec<_>>();
+    let mut states = by_hash
+        .into_values()
+        .map(|candidate| candidate.state)
+        .collect::<Vec<_>>();
     states.sort_by(|left, right| {
         left.name
             .cmp(&right.name)
@@ -75,19 +83,69 @@ pub fn load_all(state_dir: &Path) -> Vec<TorrentState> {
 }
 
 pub fn load_latest(paths: &StatePaths) -> Result<Option<TorrentState>, String> {
-    match state::load(&paths.resolution)? {
-        Some(state) if state.version == STATE_VERSION => Ok(Some(state)),
-        _ => state::load(&paths.json)
-            .map(|state| state.filter(|state| state.version == STATE_VERSION)),
+    let load = |path, is_resolution| {
+        StatusFile::load(path, is_resolution)
+            .map(|file| file.filter(|file| file.state.version == STATE_VERSION))
+    };
+    let resolution = load(&paths.resolution, true)?;
+    let checkpoint = load(&paths.json, false);
+    match resolution {
+        Some(resolution) => Ok(Some(
+            checkpoint
+                .ok()
+                .flatten()
+                .filter(|file| {
+                    file.state.info_hash == resolution.state.info_hash
+                        && file.supersedes(&resolution)
+                })
+                .unwrap_or(resolution)
+                .state,
+        )),
+        None => checkpoint.map(|file| file.map(|file| file.state)),
     }
 }
 
-fn load_or_warn(path: PathBuf) -> Option<TorrentState> {
-    state::load(&path)
+struct StatusFile {
+    state: TorrentState,
+    modified: Option<SystemTime>,
+    is_resolution: bool,
+}
+
+impl StatusFile {
+    fn load(path: &Path, is_resolution: bool) -> Result<Option<Self>, String> {
+        state::load_with_modified(path).map(|file| {
+            file.map(|(state, modified)| Self {
+                state,
+                modified,
+                is_resolution,
+            })
+        })
+    }
+
+    fn supersedes(&self, other: &Self) -> bool {
+        let updated = humantime::parse_rfc3339(&self.state.updated_at)
+            .ok()
+            .zip(humantime::parse_rfc3339(&other.state.updated_at).ok())
+            .map(|(left, right)| left.cmp(&right));
+        updated
+            .filter(|ordering| !ordering.is_eq())
+            .or_else(|| {
+                self.modified
+                    .zip(other.modified)
+                    .map(|(left, right)| left.cmp(&right))
+            })
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| self.is_resolution.cmp(&other.is_resolution))
+            .is_gt()
+    }
+}
+
+fn load_or_warn(path: PathBuf, is_resolution: bool) -> Option<StatusFile> {
+    StatusFile::load(&path, is_resolution)
         .and_then(|loaded| match loaded {
-            Some(state) if state.version != STATE_VERSION => Err(format!(
+            Some(file) if file.state.version != STATE_VERSION => Err(format!(
                 "unsupported state version {} in {}",
-                state.version,
+                file.state.version,
                 path.display()
             )),
             _ => Ok(loaded),
@@ -213,6 +271,7 @@ mod tests {
     use super::*;
     use crate::protocol::bitfield::Bitfield;
     use crate::protocol::state::{STATE_VERSION, StatePaths, save_atomic};
+    use std::fs::{File, FileTimes};
     use std::path::PathBuf;
     use std::time::UNIX_EPOCH;
 
@@ -262,6 +321,20 @@ mod tests {
         table.lines().nth(1).unwrap().split_whitespace().collect()
     }
 
+    fn set_modified(path: &Path, modified: SystemTime) {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+    }
+
+    fn assert_latest(dir: &Path, paths: &StatePaths, expected: &TorrentState) {
+        assert_eq!(load_all(dir), std::slice::from_ref(expected));
+        assert_eq!(load_latest(paths).unwrap().as_ref(), Some(expected));
+    }
+
     #[test]
     fn a_fresh_downloading_state_is_downloading() {
         assert_eq!(shown(&state_updated_secs_ago(3), now()), Shown::Downloading);
@@ -276,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn resolution_status_precedes_the_checkpoint_and_has_unknown_progress() {
+    fn newer_resolution_status_precedes_the_checkpoint_and_has_unknown_progress() {
         let dir = tempfile::tempdir().unwrap();
         let checkpoint = state_named("verified.iso", "ab01");
         let paths = StatePaths::new(dir.path(), &checkpoint.info_hash);
@@ -291,11 +364,10 @@ mod tests {
             ..checkpoint.clone()
         };
         paths.record_resolution(&resolution).unwrap();
+        set_modified(&paths.json, now() - Duration::from_secs(1));
+        set_modified(&paths.resolution, now());
 
-        assert_eq!(
-            load_all(dir.path()).as_slice(),
-            std::slice::from_ref(&resolution)
-        );
+        assert_latest(dir.path(), &paths, &resolution);
         assert_eq!(shown(&resolution, now()), Shown::Resolving);
         assert_eq!(
             shown(&resolution, now() + STALE_AFTER * 2),
@@ -309,6 +381,77 @@ mod tests {
         assert!(json.get("piece_count").is_none());
         assert!(json.get("total_length").is_none());
         assert_eq!(state::load(&paths.json).unwrap(), Some(checkpoint));
+    }
+
+    #[test]
+    fn a_newer_checkpoint_takes_precedence_after_an_interrupted_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = state_named("verified.iso", "ab01");
+        let paths = StatePaths::new(dir.path(), &checkpoint.info_hash);
+        let resolution = TorrentState {
+            name: "Pending".into(),
+            status: Status::Resolving,
+            ..checkpoint.clone()
+        };
+        paths.record_resolution(&resolution).unwrap();
+        save_atomic(&checkpoint, &paths).unwrap();
+        set_modified(&paths.resolution, now() - Duration::from_secs(1));
+        set_modified(&paths.json, now());
+
+        assert_latest(dir.path(), &paths, &checkpoint);
+    }
+
+    #[test]
+    fn precise_timestamps_order_checkpoint_and_resolution_with_identical_file_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let timestamp = |millis| {
+            humantime::format_rfc3339_nanos(now() + Duration::from_millis(millis)).to_string()
+        };
+        let checkpoint = TorrentState {
+            status: Status::Completed,
+            updated_at: timestamp(200),
+            ..state_named("verified.iso", "ab01")
+        };
+        let paths = StatePaths::new(dir.path(), &checkpoint.info_hash);
+        let mut resolution = TorrentState {
+            name: "Pending".into(),
+            status: Status::Resolving,
+            updated_at: timestamp(100),
+            ..checkpoint.clone()
+        };
+        save_atomic(&checkpoint, &paths).unwrap();
+        paths.record_resolution(&resolution).unwrap();
+        set_modified(&paths.json, now());
+        set_modified(&paths.resolution, now());
+        assert_latest(dir.path(), &paths, &checkpoint);
+
+        for status in [Status::Resolving, Status::Stopped, Status::Failed] {
+            resolution.status = status;
+            resolution.updated_at = timestamp(300);
+            paths.record_resolution(&resolution).unwrap();
+            set_modified(&paths.resolution, now());
+            assert_latest(dir.path(), &paths, &resolution);
+        }
+    }
+
+    #[test]
+    fn a_newer_unsupported_checkpoint_does_not_supersede_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolution = TorrentState {
+            status: Status::Resolving,
+            ..state_named("Pending", "ab01")
+        };
+        let paths = StatePaths::new(dir.path(), &resolution.info_hash);
+        let checkpoint = TorrentState {
+            version: STATE_VERSION + 1,
+            ..state_updated_secs_ago(0)
+        };
+        paths.record_resolution(&resolution).unwrap();
+        save_atomic(&checkpoint, &paths).unwrap();
+        set_modified(&paths.resolution, now() - Duration::from_secs(1));
+        set_modified(&paths.json, now());
+
+        assert_latest(dir.path(), &paths, &resolution);
     }
 
     #[test]

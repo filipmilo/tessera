@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -111,9 +111,33 @@ fn write_atomic(state: &TorrentState, path: &Path, tmp: &Path) -> io::Result<()>
 }
 
 pub fn load(path: &Path) -> Result<Option<TorrentState>, String> {
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
+    load_file(path, |state, _| state)
+}
+
+pub fn load_with_modified(
+    path: &Path,
+) -> Result<Option<(TorrentState, Option<SystemTime>)>, String> {
+    load_file(path, |state, file| {
+        let modified = file
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        (state, modified)
+    })
+}
+
+fn load_file<T>(
+    path: &Path,
+    loaded: impl FnOnce(TorrentState, File) -> T,
+) -> Result<Option<T>, String> {
+    let opened = File::open(path).and_then(|mut file| {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((file, bytes))
+    });
+    match opened {
+        Ok((file, bytes)) => serde_json::from_slice(&bytes)
+            .map(|state| Some(loaded(state, file)))
             .map_err(|error| format!("invalid state file {}: {error}", path.display())),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!(
@@ -152,7 +176,7 @@ pub fn acquire_lock(path: &Path) -> io::Result<File> {
 }
 
 pub fn now_rfc3339() -> String {
-    humantime::format_rfc3339_seconds(SystemTime::now()).to_string()
+    humantime::format_rfc3339_nanos(SystemTime::now()).to_string()
 }
 
 #[derive(Default)]
