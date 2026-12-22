@@ -1,12 +1,13 @@
 mod udp;
 
-use std::{error::Error, time::Duration};
+use std::{error::Error, net::SocketAddr, time::Duration};
 
 use reqwest::Url;
 
 use super::{
     bencode::{Bencode, BencodedDictionary},
     constants::NUMBER_OF_WANTED_PEERS,
+    discovery,
     utils::percent_encode,
 };
 
@@ -167,6 +168,7 @@ pub struct TrackerRequest {
     left: u64,
     key: u32,
     event: Option<Event>,
+    public_discovery: bool,
 }
 
 impl TrackerRequest {
@@ -180,6 +182,14 @@ impl TrackerRequest {
             downloaded: 0,
             key: rand::random(),
             event: None,
+            public_discovery: false,
+        }
+    }
+
+    pub(super) fn with_public_discovery(self) -> Self {
+        Self {
+            public_discovery: true,
+            ..self
         }
     }
 
@@ -206,7 +216,7 @@ impl TrackerRequest {
         let _ = tokio::time::timeout(Duration::from_secs(2), request.fetch_peer_info(url)).await;
     }
 
-    fn announce_url(&self, url: &Url) -> String {
+    pub(super) fn announce_url(&self, url: &Url) -> String {
         format!(
             "{url}{}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant={}{}",
             if url.query().is_some() { '&' } else { '?' },
@@ -224,11 +234,28 @@ impl TrackerRequest {
     }
 
     pub async fn fetch_peer_info(&self, url: &Url) -> Result<PeerInfo, TrackerError> {
+        if self.public_discovery {
+            return discovery::fetch_peer_info(self, url).await;
+        }
         if url.scheme() == "udp" {
             return udp::announce(self, url).await;
         }
 
-        let response = reqwest::get(self.announce_url(url)).await?.bytes().await?;
+        Self::read_http_response(reqwest::get(self.announce_url(url)).await?).await
+    }
+
+    pub(super) async fn fetch_udp_from(
+        &self,
+        url: &Url,
+        address: SocketAddr,
+    ) -> Result<PeerInfo, TrackerError> {
+        udp::announce_to(self, url, address).await
+    }
+
+    pub(super) async fn read_http_response(
+        response: reqwest::Response,
+    ) -> Result<PeerInfo, TrackerError> {
+        let response = response.bytes().await?;
         let decoded =
             Bencode::decode_dict(response.to_vec()).map_err(TrackerError::InvalidResponse)?;
 

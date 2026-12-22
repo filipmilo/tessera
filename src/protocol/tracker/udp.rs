@@ -29,6 +29,14 @@ pub(super) async fn announce(
         .await?
         .find(SocketAddr::is_ipv4)
         .ok_or_else(|| TrackerError::Unreachable("no IPv4 address".into()))?;
+    announce_to(request, url, address).await
+}
+
+pub(super) async fn announce_to(
+    request: &TrackerRequest,
+    url: &Url,
+    address: SocketAddr,
+) -> Result<PeerInfo, TrackerError> {
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
     socket.connect(address).await?;
     let mut buffer = vec![0; 65535];

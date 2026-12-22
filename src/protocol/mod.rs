@@ -4,6 +4,7 @@ mod connection;
 mod connection_manager;
 mod constants;
 pub mod control;
+mod discovery;
 pub mod download_task;
 mod extensions;
 pub mod hub;

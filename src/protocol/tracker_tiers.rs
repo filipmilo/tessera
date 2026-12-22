@@ -45,6 +45,13 @@ impl TrackerTiers {
         }
     }
 
+    pub fn with_public_discovery(self) -> Self {
+        Self {
+            request: self.request.with_public_discovery(),
+            ..self
+        }
+    }
+
     fn roster(&self) -> MutexGuard<'_, Roster> {
         self.roster.lock().unwrap_or_else(PoisonError::into_inner)
     }
