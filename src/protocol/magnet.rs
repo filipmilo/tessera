@@ -147,7 +147,8 @@ fn decode_info_hash(encoded: &str) -> Option<[u8; INFO_HASH_LENGTH]> {
         }
         32 => {
             let (groups, _) = encoded.as_chunks::<8>();
-            for (bytes, group) in hash.chunks_exact_mut(5).zip(groups) {
+            let (chunks, _) = hash.as_chunks_mut::<5>();
+            for (bytes, group) in chunks.iter_mut().zip(groups) {
                 let value = group.iter().try_fold(0u64, |value, &digit| {
                     Some((value << 5) | u64::from(base32_digit(digit)?))
                 })?;
