@@ -263,6 +263,7 @@ impl ConnectionHandle {
 
 #[derive(Debug)]
 struct PieceProgress {
+    size: usize,
     piece: Vec<u8>,
     progress: Vec<bool>,
 }
@@ -270,7 +271,8 @@ struct PieceProgress {
 impl PieceProgress {
     fn new(size: usize, block_count: usize) -> Self {
         Self {
-            piece: vec![0; size],
+            size,
+            piece: Vec::new(),
             progress: vec![false; block_count],
         }
     }
@@ -279,7 +281,10 @@ impl PieceProgress {
         let begin_indx = begin as usize;
         let progress_indx = begin_indx / REQUEST_BLOCK_SIZE;
 
-        if begin_indx + block.len() <= self.piece.len() && !self.progress[progress_indx] {
+        if begin_indx + block.len() <= self.size && !self.progress[progress_indx] {
+            if self.piece.is_empty() {
+                self.piece = vec![0; self.size];
+            }
             self.piece[begin_indx..begin_indx + block.len()].copy_from_slice(&block);
             self.progress[progress_indx] = true;
 
@@ -676,6 +681,19 @@ mod tests {
         };
 
         (connection, peer_side, manager_rx)
+    }
+
+    #[test]
+    fn a_piece_buffer_is_not_allocated_before_the_first_block() {
+        let mut progress = PieceProgress::new(2 * REQUEST_BLOCK_SIZE, 2);
+        assert_eq!(progress.piece.capacity(), 0);
+
+        assert!(!progress.add_block(2 * REQUEST_BLOCK_SIZE as u32, vec![1]));
+        assert_eq!(progress.piece.capacity(), 0);
+
+        assert!(progress.add_block(REQUEST_BLOCK_SIZE as u32, vec![1; REQUEST_BLOCK_SIZE]));
+        assert_eq!(progress.piece.len(), 2 * REQUEST_BLOCK_SIZE);
+        assert!(!progress.is_finished());
     }
 
     #[test]
