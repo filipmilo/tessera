@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -246,7 +246,7 @@ pub struct ConnectionHandle {
     pub current_piece: Option<u32>,
     pub pending_bytes: Arc<AtomicU64>,
     pub in_flight_bytes: u64,
-    pub available_pieces: HashSet<u32>,
+    pub available_pieces: Bitfield,
 
     pub tx: mpsc::Sender<ConnectionMessage>,
 }
@@ -387,7 +387,7 @@ impl Connection {
             current_piece: None,
             pending_bytes: self.pending_bytes.clone(),
             in_flight_bytes: 0,
-            available_pieces: HashSet::new(),
+            available_pieces: Bitfield::new(self.layout.piece_count()),
 
             tx: self.conn_tx.clone(),
         }
@@ -423,9 +423,9 @@ impl Connection {
                             Messages::Have(piece_index) => {
                                 Self::declare_interest(&mut self.stream, &mut self.am_interested, &mut last_write).await;
 
-                                let _ = self.tx.send(ManagerMessage::PiecesAvailable(
+                                let _ = self.tx.send(ManagerMessage::PieceAvailable(
                                     self.peer.address(),
-                                    vec![piece_index],
+                                    piece_index,
                                 )).await;
                             }
                             Messages::Choke => {
@@ -455,22 +455,22 @@ impl Connection {
                                 )).await;
                             }
                             Messages::Bitfield(bitfield) => {
-                                let piece_indexes = Bitfield::from(bitfield, self.layout.piece_count())
-                                    .get_available_pieces();
+                                let offered = Bitfield::from(bitfield, self.layout.piece_count());
+                                let offered_count = offered.count();
 
                                 tracing::info!(
                                     "Peer {} announced {} pieces by bitfield",
                                     self.peer.address(),
-                                    piece_indexes.len()
+                                    offered_count
                                 );
 
-                                if !piece_indexes.is_empty() {
+                                if offered_count > 0 {
                                     Self::declare_interest(&mut self.stream, &mut self.am_interested, &mut last_write).await;
                                 }
 
-                                let _ = self.tx.send(ManagerMessage::PiecesAvailable(
+                                let _ = self.tx.send(ManagerMessage::BitfieldReceived(
                                     self.peer.address(),
-                                    piece_indexes,
+                                    offered,
                                 )).await;
                             }
                             Messages::Piece(index, begin, block) => {
@@ -959,6 +959,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bitfield_reaches_the_manager_without_bits_beyond_the_torrent() {
+        let (mut connection, mut peer, mut manager_rx) = idle_connection().await;
+        let piece_count = connection.layout.piece_count();
+
+        tokio::spawn(async move { connection.serve().await });
+
+        peer.write_all(&Messages::Bitfield(vec![0xFF; 100]).to_bytes())
+            .await
+            .unwrap();
+
+        let offered = loop {
+            if let ManagerMessage::BitfieldReceived(_, offered) = manager_rx.recv().await.unwrap() {
+                break offered;
+            }
+        };
+
+        assert_eq!(offered.count(), piece_count);
+    }
+
+    #[tokio::test]
     async fn interest_is_declared_once_however_many_pieces_are_announced() {
         let (mut connection, mut peer, _manager_rx) = idle_connection().await;
         let instructions = connection.conn_tx.clone();
@@ -1177,7 +1197,7 @@ mod tests {
 
         assert!(matches!(
             next_event(&mut manager).await,
-            Some(ManagerMessage::PiecesAvailable(_, pieces)) if pieces == [0, 1]
+            Some(ManagerMessage::BitfieldReceived(_, offered)) if offered.get_available_pieces() == [0, 1]
         ));
         assert!(matches!(
             next_event(&mut manager).await,
@@ -1198,7 +1218,7 @@ mod tests {
 
         assert!(matches!(
             next_event(&mut manager).await,
-            Some(ManagerMessage::PiecesAvailable(_, pieces)) if pieces == [0, 1]
+            Some(ManagerMessage::BitfieldReceived(_, offered)) if offered.get_available_pieces() == [0, 1]
         ));
     }
 }
