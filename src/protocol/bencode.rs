@@ -232,8 +232,13 @@ impl Bencode {
     }
 
     pub fn decode_dict(slice: Vec<u8>) -> Result<BencodedDictionary, String> {
+        Self::decode_dict_prefix(&slice).map(|(dictionary, _)| dictionary)
+    }
+
+    pub fn decode_dict_prefix(slice: &[u8]) -> Result<(BencodedDictionary, usize), String> {
         match slice.first() {
-            Some(b'd') => Self::parse_dictionary(&slice, 0, 0).map(|(_, dictionary, _)| dictionary),
+            Some(b'd') => Self::parse_dictionary(slice, 0, 0)
+                .map(|(consumed, dictionary, _)| (dictionary, consumed)),
             _ => Err(String::from("invalid bencode: input is not a dictionary")),
         }
     }
@@ -314,6 +319,14 @@ mod tests {
     fn trailing_bytes_after_the_dictionary_are_ignored() {
         let dict = Bencode::decode_dict(b"d1:ai1eejunk".to_vec()).unwrap();
         assert_eq!(dict.get("a").unwrap().try_into_int().unwrap(), 1);
+    }
+
+    #[test]
+    fn dictionary_prefix_reports_where_binary_payload_begins() {
+        let input = b"d1:ai1ee\xffe\x00";
+        let (dictionary, consumed) = Bencode::decode_dict_prefix(input).unwrap();
+        assert_eq!(dictionary["a"].try_into_int().unwrap(), 1);
+        assert_eq!(&input[consumed..], b"\xffe\x00");
     }
 
     #[test]

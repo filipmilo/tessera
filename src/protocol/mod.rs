@@ -5,6 +5,7 @@ mod connection_manager;
 mod constants;
 pub mod control;
 pub mod download_task;
+mod extensions;
 pub mod hub;
 pub mod magnet;
 mod peer_roster;
