@@ -3,7 +3,6 @@ use std::{
     fs,
     future::Future,
     io,
-    net::SocketAddr,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Output,
@@ -190,10 +189,15 @@ async fn listener() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").await.unwrap()
 }
 
-async fn track(tracker: TcpListener, peer: SocketAddr) {
-    let mut body = b"d8:intervali1800e5:peers6:".to_vec();
-    body.extend_from_slice(&[127, 0, 0, 1]);
-    body.extend_from_slice(&peer.port().to_be_bytes());
+async fn track(tracker: TcpListener, peer_port: Option<u16>) {
+    let mut body = if let Some(port) = peer_port {
+        let mut body = b"d8:intervali1800e5:peers6:".to_vec();
+        body.extend_from_slice(&[127, 0, 0, 1]);
+        body.extend_from_slice(&port.to_be_bytes());
+        body
+    } else {
+        b"d8:intervali1800e5:peers0:".to_vec()
+    };
     body.push(b'e');
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -330,8 +334,54 @@ async fn network() -> (TcpListener, String, tokio::task::JoinHandle<()>) {
     let peer = listener().await;
     let tracker = listener().await;
     let tracker_url = format!("http://{}/announce", tracker.local_addr().unwrap());
-    let server = tokio::spawn(track(tracker, peer.local_addr().unwrap()));
+    let server = tokio::spawn(track(tracker, Some(peer.local_addr().unwrap().port())));
     (peer, tracker_url, server)
+}
+
+#[tokio::test]
+async fn magnet_download_tries_the_next_tracker_when_a_response_has_no_usable_peers() {
+    for unusable in [None, Some(0)] {
+        let dir = tempdir();
+        let home = dir.path();
+        let destination = home.join("downloads");
+        let torrent = Torrent::fixture();
+        let first_tracker = listener().await;
+        let first_url = format!("http://{}/announce", first_tracker.local_addr().unwrap());
+        let first_tracker = tokio::spawn(track(first_tracker, unusable));
+        let (peer, second_url, second_tracker) = network().await;
+        let uri = format!("{}&tr={second_url}", torrent.magnet(Some(&first_url)));
+
+        let mut command = discovery_cli(home);
+        command.args([
+            "download",
+            "--headless",
+            "--dest",
+            destination.to_str().unwrap(),
+            "--",
+            &uri,
+        ]);
+        let (result, ()) = tokio::join!(
+            output(&mut command),
+            within(async {
+                let (stream, client_id) =
+                    metadata_requests(&peer, torrent.hash, torrent.info.len()).await;
+                send_metadata(stream, client_id, &torrent.info).await;
+                send_payload(&peer, torrent.hash, &[0, 1]).await;
+            })
+        );
+
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(
+            fs::read(destination.join("payload/a")).unwrap(),
+            PAYLOAD[..FILE_BOUNDARY]
+        );
+        assert_eq!(
+            fs::read(destination.join("payload/b")).unwrap(),
+            PAYLOAD[FILE_BOUNDARY..]
+        );
+        first_tracker.abort();
+        second_tracker.abort();
+    }
 }
 
 #[tokio::test]

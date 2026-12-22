@@ -22,6 +22,7 @@ struct Roster {
 pub struct TrackerTiers {
     request: TrackerRequest,
     roster: Arc<Mutex<Roster>>,
+    prefer_peers: bool,
 }
 
 impl TrackerTiers {
@@ -42,12 +43,14 @@ impl TrackerTiers {
                 tiers,
                 joined: HashSet::new(),
             })),
+            prefer_peers: false,
         }
     }
 
     pub fn with_public_discovery(self) -> Self {
         Self {
             request: self.request.with_public_discovery(),
+            prefer_peers: true,
             ..self
         }
     }
@@ -91,9 +94,18 @@ impl TrackerTiers {
     pub async fn announce(&self) -> Result<PeerInfo, String> {
         let candidates = self.roster().tiers.concat();
         let mut reasons = Vec::new();
+        let mut empty_response: Option<PeerInfo> = None;
 
         for url in candidates {
             match self.announce_to(&url).await {
+                Ok(peer_info) if self.prefer_peers && peer_info.peers.is_empty() => {
+                    if empty_response
+                        .as_ref()
+                        .is_none_or(|current| peer_info.interval < current.interval)
+                    {
+                        empty_response = Some(peer_info);
+                    }
+                }
                 Ok(peer_info) => {
                     self.promote(&url);
                     return Ok(peer_info);
@@ -107,10 +119,13 @@ impl TrackerTiers {
             }
         }
 
-        Err(if reasons.is_empty() {
-            "the torrent lists no supported tracker (HTTP, HTTPS or UDP with a port)".to_string()
-        } else {
-            reasons.join("; ")
+        empty_response.ok_or_else(|| {
+            if reasons.is_empty() {
+                "the torrent lists no supported tracker (HTTP, HTTPS or UDP with a port)"
+                    .to_string()
+            } else {
+                reasons.join("; ")
+            }
         })
     }
 
@@ -144,6 +159,7 @@ mod tests {
     };
 
     const ACCEPTED: &str = "d8:intervali1800e5:peers6:\x7f\x00\x00\x01\x1a\x0ae";
+    const EMPTY: &str = "d8:intervali1800e5:peers0:e";
     const REFUSED: &str = "d14:failure reason6:bannede";
     const PEERS_AS_DICTIONARIES: &str = "d8:intervali1800e5:peerslee";
     const UDP_PEERS: &[u8] = b"\0\0\x07\x08\0\0\0\x01\0\0\0\x02\x7f\0\0\x01\x1a\xe1";
@@ -392,10 +408,37 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_compact_peer_list_is_a_success() {
-        let primary = FakeTracker::start("d8:intervali1800e5:peers0:e").await;
-        let trackers = tiers(vec![vec![&primary.url]]);
+        let primary = FakeTracker::start(EMPTY).await;
+        let backup = FakeTracker::start(ACCEPTED).await;
+        let trackers = tiers(vec![vec![&primary.url], vec![&backup.url]]);
 
         assert!(trackers.announce().await.unwrap().peers.is_empty());
+        assert!(backup.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_peer_lists_keep_the_shortest_retry_interval_and_the_tracker_sessions() {
+        let primary = FakeTracker::start(EMPTY).await;
+        let backup = FakeTracker::start("d8:intervali300e5:peers0:e").await;
+        let trackers = TrackerTiers {
+            prefer_peers: true,
+            ..tiers(vec![vec![&primary.url], vec![&backup.url]])
+        };
+
+        let response = trackers.announce().await.unwrap();
+        assert!(response.peers.is_empty());
+        assert_eq!(response.interval, 300);
+
+        backup.reply_with(ACCEPTED);
+        assert_eq!(trackers.announce().await.unwrap().peers.len(), 1);
+        trackers.announce_terminal(Event::Completed, 8, 0).await;
+
+        for tracker in [primary, backup] {
+            assert_eq!(
+                tracker.events(),
+                [event("started"), None, event("completed")]
+            );
+        }
     }
 
     #[tokio::test]
