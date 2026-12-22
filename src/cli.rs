@@ -28,14 +28,21 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    #[command(about = "Open a torrent as a background download with desktop notifications")]
+    #[command(
+        about = "Open a torrent file or magnet URI as a background download with desktop notifications"
+    )]
     Open {
-        #[arg(value_name = "TORRENT", help = "Local path to a .torrent file")]
+        #[arg(
+            value_name = "TORRENT",
+            help = "Local path to a .torrent file or a BitTorrent v1 magnet URI"
+        )]
         torrent: PathBuf,
     },
-    #[command(about = "Install the torrent file handler for the current desktop user")]
+    #[command(
+        about = "Install the torrent file and magnet URI handler for the current desktop user"
+    )]
     InstallDesktop,
-    #[command(about = "Download a torrent")]
+    #[command(about = "Download from a torrent file or magnet URI")]
     Download(DownloadArgs),
     #[command(about = "Show saved download status")]
     Status(StatusArgs),
@@ -57,7 +64,10 @@ pub enum Origin {
 
 #[derive(Args, Clone, Default, Serialize, Deserialize)]
 pub struct DownloadArgs {
-    #[arg(value_name = "TORRENT", help = "Local path to a .torrent file")]
+    #[arg(
+        value_name = "TORRENT",
+        help = "Local path to a .torrent file or a BitTorrent v1 magnet URI"
+    )]
     #[serde(skip)]
     pub torrent: PathBuf,
 
@@ -241,6 +251,20 @@ mod tests {
     }
 
     #[test]
+    fn download_and_open_preserve_the_magnet_argument() {
+        let magnet = "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213&tr=https://tracker.example/a//b";
+        for command in ["download", "open"] {
+            let cli = Cli::try_parse_from([APP_NAME, command, "--", magnet]).unwrap();
+            let torrent = match cli.command {
+                Command::Download(args) => args.torrent,
+                Command::Open { torrent } => torrent,
+                _ => panic!("expected a torrent command"),
+            };
+            assert_eq!(torrent.as_os_str(), magnet);
+        }
+    }
+
+    #[test]
     fn omitted_destination_is_unresolved() {
         let Command::Download(args) = Cli::try_parse_from([APP_NAME, "download", "a.torrent"])
             .unwrap()
@@ -325,6 +349,7 @@ mod tests {
         assert!(help.contains("--dest"));
         assert!(help.contains("--state-dir"));
         assert!(help.contains("--log-file"));
+        assert!(help.contains("BitTorrent v1 magnet URI"));
         assert!(help.contains(&state_dir_env_var()));
     }
 
