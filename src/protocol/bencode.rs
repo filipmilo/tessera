@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
 #[derive(Clone, Debug)]
 pub enum BencodeState {
     String(Vec<u8>),
-    Dictionary(HashMap<String, BencodeState>, Vec<u8>),
+    Dictionary(BencodedDictionary, Range<usize>),
     List(Vec<BencodeState>),
     Int(u64),
 }
@@ -39,20 +39,13 @@ impl BencodeState {
             _ => Err(String::from("Error parsing list!")),
         }
     }
-
-    pub fn try_into_dict(&self) -> Result<(HashMap<String, BencodeState>, Vec<u8>), String> {
-        match self {
-            BencodeState::Dictionary(value, raw) => Ok((value.clone(), raw.clone())),
-            _ => Err(String::from("Error parsing dictionary")),
-        }
-    }
 }
 
 pub struct Bencode {}
 
 const MAX_NESTING_DEPTH: usize = 64;
 
-type Parsed<T> = Result<(usize, T, Vec<u8>), String>;
+type Parsed<T> = Result<(usize, T), String>;
 
 impl Bencode {
     fn ensure_depth_within_limit(depth: usize) -> Result<(), String> {
@@ -88,18 +81,11 @@ impl Bencode {
             .checked_add(length)
             .ok_or_else(|| String::from("invalid bencode: string runs past the end of input"))?;
 
-        let raw = slice
-            .get(offset..value_end)
-            .ok_or_else(|| String::from("invalid bencode: string runs past the end of input"))?
-            .to_vec();
+        let value = slice
+            .get(value_start..value_end)
+            .ok_or_else(|| String::from("invalid bencode: string runs past the end of input"))?;
 
-        let value = raw
-            .iter()
-            .skip(digit_count + 1)
-            .copied()
-            .collect::<Vec<u8>>();
-
-        Ok((value_end, value, raw))
+        Ok((value_end, value.to_vec()))
     }
 
     fn parse_int(slice: &[u8], offset: usize) -> Parsed<u64> {
@@ -114,46 +100,36 @@ impl Bencode {
             .position(|&byte| byte == b'e')
             .ok_or_else(|| String::from("invalid bencode: integer is not terminated"))?;
 
-        let digits = tail
-            .iter()
-            .take(digits_length)
-            .copied()
-            .collect::<Vec<u8>>();
-
-        let value = String::from_utf8_lossy(&digits)
+        let digits = &tail[..digits_length];
+        let value = String::from_utf8_lossy(digits)
             .parse::<u64>()
             .map_err(|_| String::from("invalid bencode: integer is not a valid number"))?;
 
-        let raw = std::iter::once(b'i')
-            .chain(digits.iter().copied())
-            .chain(std::iter::once(b'e'))
-            .collect::<Vec<u8>>();
-
-        Ok((digits_start + digits_length + 1, value, raw))
+        Ok((digits_start + digits_length + 1, value))
     }
 
     fn parse_value(slice: &[u8], offset: usize, depth: usize) -> Parsed<BencodeState> {
         match slice.get(offset) {
             None => Err(String::from("invalid bencode: unexpected end of input")),
             Some(b'd') => {
-                let (end, value, raw) = Self::parse_dictionary(slice, offset, depth)?;
+                let (end, value) = Self::parse_dictionary(slice, offset, depth)?;
 
-                Ok((end, BencodeState::Dictionary(value, raw.clone()), raw))
+                Ok((end, BencodeState::Dictionary(value, offset..end)))
             }
             Some(b'i') => {
-                let (end, value, raw) = Self::parse_int(slice, offset)?;
+                let (end, value) = Self::parse_int(slice, offset)?;
 
-                Ok((end, BencodeState::Int(value), raw))
+                Ok((end, BencodeState::Int(value)))
             }
             Some(b'l') => {
-                let (end, value, raw) = Self::parse_list(slice, offset, depth)?;
+                let (end, value) = Self::parse_list(slice, offset, depth)?;
 
-                Ok((end, BencodeState::List(value), raw))
+                Ok((end, BencodeState::List(value)))
             }
             Some(_) => {
-                let (end, value, raw) = Self::parse_string(slice, offset)?;
+                let (end, value) = Self::parse_string(slice, offset)?;
 
-                Ok((end, BencodeState::String(value), raw))
+                Ok((end, BencodeState::String(value)))
             }
         }
     }
@@ -162,7 +138,6 @@ impl Bencode {
         Self::ensure_depth_within_limit(depth)?;
 
         let mut list: Vec<BencodeState> = vec![];
-        let mut raw: Vec<u8> = vec![b'l'];
 
         let mut new_offset = offset + 1;
 
@@ -170,30 +145,26 @@ impl Bencode {
             match slice.get(new_offset) {
                 None => return Err(String::from("invalid bencode: list is not terminated")),
                 Some(b'e') => {
-                    raw.push(b'e');
                     new_offset += 1;
                     break;
                 }
                 Some(_) => {
-                    let (value_end, value, raw_value) =
-                        Self::parse_value(slice, new_offset, depth + 1)?;
+                    let (value_end, value) = Self::parse_value(slice, new_offset, depth + 1)?;
 
                     new_offset = value_end;
 
-                    raw.extend(raw_value);
                     list.push(value);
                 }
             }
         }
 
-        Ok((new_offset, list, raw))
+        Ok((new_offset, list))
     }
 
     fn parse_dictionary(slice: &[u8], offset: usize, depth: usize) -> Parsed<BencodedDictionary> {
         Self::ensure_depth_within_limit(depth)?;
 
         let mut dictionary: BencodedDictionary = HashMap::new();
-        let mut raw: Vec<u8> = vec![b'd'];
 
         let mut new_offset = offset + 1;
 
@@ -205,20 +176,15 @@ impl Bencode {
                     ));
                 }
                 Some(b'e') => {
-                    raw.push(b'e');
                     new_offset += 1;
                     break;
                 }
                 Some(_) => {
-                    let (key_end, key, raw_key) = Self::parse_string(slice, new_offset)?;
+                    let (key_end, key) = Self::parse_string(slice, new_offset)?;
 
-                    let (value_end, value, raw_value) =
-                        Self::parse_value(slice, key_end, depth + 1)?;
+                    let (value_end, value) = Self::parse_value(slice, key_end, depth + 1)?;
 
                     new_offset = value_end;
-
-                    raw.extend(raw_key);
-                    raw.extend(raw_value);
 
                     dictionary.insert(
                         key.iter().map(|&it| char::from(it)).collect::<String>(),
@@ -228,7 +194,7 @@ impl Bencode {
             }
         }
 
-        Ok((new_offset, dictionary, raw))
+        Ok((new_offset, dictionary))
     }
 
     pub fn decode_dict(slice: Vec<u8>) -> Result<BencodedDictionary, String> {
@@ -238,7 +204,7 @@ impl Bencode {
     pub fn decode_dict_prefix(slice: &[u8]) -> Result<(BencodedDictionary, usize), String> {
         match slice.first() {
             Some(b'd') => Self::parse_dictionary(slice, 0, 0)
-                .map(|(consumed, dictionary, _)| (dictionary, consumed)),
+                .map(|(consumed, dictionary)| (dictionary, consumed)),
             _ => Err(String::from("invalid bencode: input is not a dictionary")),
         }
     }

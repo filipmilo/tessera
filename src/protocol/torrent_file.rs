@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use super::{
     bencode::{BencodeState, BencodedDictionary},
     tracker::tracker_url,
@@ -14,16 +12,25 @@ pub struct TorrentFile {
     pub info_raw: Vec<u8>,
 }
 
-impl TryFrom<BencodedDictionary> for TorrentFile {
-    type Error = String;
-
-    fn try_from(value: BencodedDictionary) -> Result<Self, Self::Error> {
-        let (info, raw) = required(&value, "info", "TorrentFile")?.try_into_dict()?;
+impl TorrentFile {
+    pub(super) fn from_dictionary(
+        mut value: BencodedDictionary,
+        bytes: &[u8],
+    ) -> Result<Self, String> {
+        let info = value
+            .remove("info")
+            .ok_or("Error parsing TorrentFile, missing \"info\".")?;
+        let BencodeState::Dictionary(info, raw) = info else {
+            return Err("Error parsing dictionary".into());
+        };
 
         Ok(TorrentFile {
             trackers: tracker_tiers(&value)?,
             info: Info::try_from(info)?,
-            info_raw: raw,
+            info_raw: bytes
+                .get(raw)
+                .ok_or("invalid info dictionary range")?
+                .to_vec(),
         })
     }
 }
@@ -84,6 +91,26 @@ impl Info {
         }
     }
 
+    pub fn validated_length(&self) -> Result<u64, String> {
+        let total_length = self.total_length();
+        let (hashes, remainder) = self.pieces.as_chunks::<PIECE_HASH_LENGTH>();
+
+        match total_length {
+            0 => Err("the torrent has no content".into()),
+            _ if self.piece_length.min(total_length) > u64::from(u32::MAX) => {
+                Err("the piece length exceeds the supported range".into())
+            }
+            _ if !remainder.is_empty()
+                || !u32::try_from(hashes.len()).is_ok_and(|count| {
+                    u64::from(count) == total_length.div_ceil(self.piece_length)
+                }) =>
+            {
+                Err("the piece hashes do not match the torrent length".into())
+            }
+            _ => Ok(total_length),
+        }
+    }
+
     pub fn files(&self) -> Vec<FileEntry> {
         match &self.layout {
             Layout::Single { length } => vec![FileEntry {
@@ -126,20 +153,26 @@ fn required<'a>(
         .ok_or_else(|| format!("Error parsing {context}, missing \"{key}\"."))
 }
 
-fn reject_duplicate_paths(files: &[FileEntry]) -> Result<(), String> {
-    let mut seen = HashSet::new();
-
-    files
-        .iter()
-        .map(|file| file.path.join("/"))
-        .try_for_each(|path| {
-            if seen.contains(&path) {
-                Err(format!("Error parsing Info, duplicate file path {path:?}."))
-            } else {
-                seen.insert(path);
-                Ok(())
-            }
-        })
+fn validate_file_paths(files: &[FileEntry]) -> Result<(), String> {
+    let mut paths: Vec<_> = files.iter().map(|file| &file.path).collect();
+    paths.sort_unstable();
+    paths.windows(2).try_for_each(|pair| {
+        let first = pair[0];
+        let second = pair[1];
+        if first == second {
+            Err(format!(
+                "Error parsing Info, duplicate file path {:?}.",
+                first.join("/")
+            ))
+        } else if second.starts_with(first) {
+            Err(format!(
+                "Error parsing Info, file path {:?} is also a directory.",
+                first.join("/")
+            ))
+        } else {
+            Ok(())
+        }
+    })
 }
 
 fn safe_segment(value: &BencodeState) -> Result<String, String> {
@@ -184,7 +217,7 @@ impl TryFrom<BencodedDictionary> for Info {
                 .try_fold(0u64, |total, file| total.checked_add(file.length))
                 .ok_or_else(|| String::from("Error parsing Info, file lengths overflow."))?;
 
-            reject_duplicate_paths(files)?;
+            validate_file_paths(files)?;
         }
 
         let piece_length = required(&value, "piece length", "Info")?.try_into_int()?;
@@ -214,9 +247,11 @@ impl TryFrom<&BencodeState> for FileEntry {
     type Error = String;
 
     fn try_from(value: &BencodeState) -> Result<Self, Self::Error> {
-        let (entry, _) = value.try_into_dict()?;
+        let BencodeState::Dictionary(entry, _) = value else {
+            return Err("Error parsing dictionary".into());
+        };
 
-        let path = required(&entry, "path", "file entry")?
+        let path = required(entry, "path", "file entry")?
             .try_into_list()?
             .iter()
             .map(safe_segment)
@@ -227,7 +262,7 @@ impl TryFrom<&BencodeState> for FileEntry {
         }
 
         Ok(FileEntry {
-            length: required(&entry, "length", "file entry")?.try_into_int()?,
+            length: required(entry, "length", "file entry")?.try_into_int()?,
             path,
         })
     }
@@ -249,7 +284,8 @@ e4:name4:root12:piece lengthi4e6:pieces40:aaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbb
     fn parse_trackers(entries: &str) -> Result<Vec<Vec<String>>, String> {
         let info = "4:infod6:lengthi1e4:name1:a12:piece lengthi4e6:pieces20:aaaaaaaaaaaaaaaaaaaae";
         let torrent = format!("d{entries}{info}e").into_bytes();
-        TorrentFile::try_from(Bencode::decode_dict(torrent)?).map(|torrent| torrent.trackers)
+        TorrentFile::from_dictionary(Bencode::decode_dict_prefix(&torrent)?.0, &torrent)
+            .map(|torrent| torrent.trackers)
     }
 
     #[test]

@@ -6,7 +6,7 @@ const MAGNET_SCHEME: &[u8] = b"magnet:";
 const MAGNET_PREFIX: &str = "magnet:?";
 const BTIH_PREFIX: &str = "urn:btih:";
 const INFO_HASH_LENGTH: usize = 20;
-const MAX_URI_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_URI_BYTES: usize = 64 * 1024;
 const MAX_NAME_CHARS: usize = 200;
 
 pub enum TorrentSource<'a> {
@@ -34,6 +34,7 @@ pub struct Magnet {
     pub info_hash: [u8; INFO_HASH_LENGTH],
     pub display_name: Option<String>,
     pub trackers: Vec<String>,
+    pub has_tracker_parameters: bool,
     pub uri: String,
 }
 
@@ -51,11 +52,12 @@ impl Magnet {
         let mut info_hash = None;
         let mut display_name = None;
         let mut trackers = Vec::new();
+        let mut has_tracker_parameters = false;
         let mut seen_trackers = HashSet::new();
 
         for (key, value) in query
             .split('&')
-            .filter_map(|parameter| parameter.split_once('='))
+            .map(|parameter| parameter.split_once('=').unwrap_or((parameter, "")))
             .filter_map(|(key, value)| Some((decode_parameter(key)?, value)))
         {
             match key.as_str() {
@@ -76,6 +78,7 @@ impl Magnet {
                     display_name = decode_parameter(value).and_then(sanitize_name);
                 }
                 "tr" => {
+                    has_tracker_parameters = true;
                     if let Some(tracker) = decode_parameter(value)
                         .filter(|value| !value.chars().any(char::is_control))
                         .and_then(|value| tracker_url(&value))
@@ -94,6 +97,7 @@ impl Magnet {
                 .ok_or("magnet URI requires a BitTorrent v1 exact topic (xt=urn:btih:...)")?,
             display_name,
             trackers,
+            has_tracker_parameters,
             uri: uri.to_owned(),
         })
     }

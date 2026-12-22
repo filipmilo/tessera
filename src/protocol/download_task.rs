@@ -451,8 +451,8 @@ impl Metainfo {
     }
 
     fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
-        let torrent = DownloadTask::parse_file(bytes.clone())?;
-        let total_length = DownloadTask::validated_length(&torrent.info)?;
+        let torrent = DownloadTask::parse_file(&bytes)?;
+        let total_length = torrent.info.validated_length()?;
         Ok(Self {
             bytes,
             torrent,
@@ -480,29 +480,10 @@ impl DownloadTask {
             .collect()
     }
 
-    fn parse_file(file: Vec<u8>) -> Result<TorrentFile, String> {
-        let decoded_dictionary = Bencode::decode_dict(file)?;
+    fn parse_file(file: &[u8]) -> Result<TorrentFile, String> {
+        let (decoded_dictionary, _) = Bencode::decode_dict_prefix(file)?;
 
-        TorrentFile::try_from(decoded_dictionary)
-    }
-
-    fn validated_length(info: &Info) -> Result<u64, String> {
-        let total_length = info.total_length();
-
-        match total_length {
-            0 => Err("the torrent has no content".to_string()),
-            _ if !Self::has_matching_piece_hashes(info, total_length) => {
-                Err("the piece hashes do not match the torrent length".to_string())
-            }
-            _ => Ok(total_length),
-        }
-    }
-
-    fn has_matching_piece_hashes(info: &Info, total_length: u64) -> bool {
-        let (hashes, remainder) = info.pieces.as_chunks::<HASH_LENGTH>();
-        let expected_count = total_length.div_ceil(info.piece_length);
-        remainder.is_empty()
-            && u32::try_from(hashes.len()).is_ok_and(|count| u64::from(count) == expected_count)
+        TorrentFile::from_dictionary(decoded_dictionary, file)
     }
 }
 
@@ -922,8 +903,8 @@ mod tests {
     fn rehash_downloaded_torrent() {
         let torrent_path = PathBuf::from(std::env::var_os("VERIFY_TORRENT").unwrap());
         let dest = PathBuf::from(std::env::var_os("VERIFY_DEST").unwrap());
-        let torrent = DownloadTask::parse_file(std::fs::read(torrent_path).unwrap()).unwrap();
-        DownloadTask::validated_length(&torrent.info).unwrap();
+        let torrent = DownloadTask::parse_file(&std::fs::read(torrent_path).unwrap()).unwrap();
+        torrent.info.validated_length().unwrap();
 
         assert!(
             Storage::files_match(&dest, &torrent.info),
