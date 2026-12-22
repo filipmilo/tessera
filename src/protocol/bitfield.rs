@@ -1,3 +1,5 @@
+use std::iter::successors;
+
 use super::utils::hex;
 
 #[derive(Debug)]
@@ -14,14 +16,15 @@ impl Bitfield {
         }
     }
 
-    // A peer's bitfield is padded to a byte boundary and arrives from the
-    // network, so it is read through `piece_count` rather than trusted for its
-    // length: spare bits cannot invent pieces and a short one cannot panic.
-    pub fn from(pieces: Vec<u8>, piece_count: usize) -> Self {
-        Self {
-            value: pieces,
-            piece_count,
+    pub fn from(mut value: Vec<u8>, piece_count: usize) -> Self {
+        value.resize(piece_count.div_ceil(8), 0);
+        value.shrink_to_fit();
+
+        if let Some(last) = value.last_mut() {
+            *last &= 0xFF << (piece_count.next_multiple_of(8) - piece_count);
         }
+
+        Self { value, piece_count }
     }
 
     pub fn check_piece(&self, piece_index: u32) -> bool {
@@ -33,31 +36,66 @@ impl Bitfield {
             .is_some_and(|byte| byte & mask != 0)
     }
 
-    pub fn set_downloaded(&mut self, piece_index: usize) {
-        let byte_index = piece_index / 8;
-        let mask = 1 << (7 - piece_index % 8);
+    pub fn insert(&mut self, piece_index: u32) -> bool {
+        let is_new = (piece_index as usize) < self.piece_count && !self.check_piece(piece_index);
 
-        self.value[byte_index] |= mask;
+        if is_new {
+            self.value[(piece_index / 8) as usize] |= 1 << (7 - piece_index % 8);
+        }
+
+        is_new
     }
 
-    fn indexes(&self) -> impl Iterator<Item = u32> {
-        0..self.piece_count as u32
+    pub fn remove(&mut self, piece_index: u32) {
+        if let Some(byte) = self.value.get_mut((piece_index / 8) as usize) {
+            *byte &= !(1 << (7 - piece_index % 8));
+        }
+    }
+
+    pub fn set_downloaded(&mut self, piece_index: usize) {
+        self.insert(piece_index as u32);
+    }
+
+    pub fn pieces(&self) -> impl Iterator<Item = u32> + '_ {
+        set_bits(self.value.iter().copied())
+    }
+
+    pub fn pieces_outside<'a>(
+        &'a self,
+        first: &'a Bitfield,
+        second: &'a Bitfield,
+    ) -> impl Iterator<Item = u32> + 'a {
+        set_bits(
+            self.value
+                .iter()
+                .enumerate()
+                .map(|(position, byte)| byte & !(first.byte(position) | second.byte(position))),
+        )
+    }
+
+    pub fn count_union(&self, other: &Bitfield) -> usize {
+        ones(
+            self.value
+                .iter()
+                .enumerate()
+                .map(|(position, byte)| byte | other.byte(position)),
+        )
+    }
+
+    fn byte(&self, position: usize) -> u8 {
+        self.value.get(position).copied().unwrap_or(0)
     }
 
     pub fn get_available_pieces(&self) -> Vec<u32> {
-        self.indexes()
-            .filter(|index| self.check_piece(*index))
-            .collect()
+        self.pieces().collect()
     }
 
     pub fn is_completed(&self) -> bool {
-        self.indexes().all(|index| self.check_piece(index))
+        self.count() == self.piece_count
     }
 
     pub fn count(&self) -> usize {
-        self.indexes()
-            .filter(|index| self.check_piece(*index))
-            .count()
+        ones(self.value.iter().copied())
     }
 
     pub fn to_hex(&self) -> String {
@@ -96,6 +134,20 @@ impl Bitfield {
 
         Ok(Self::from(value, piece_count))
     }
+}
+
+fn ones(bytes: impl Iterator<Item = u8>) -> usize {
+    bytes.map(|byte| byte.count_ones() as usize).sum()
+}
+
+fn set_bits(bytes: impl Iterator<Item = u8>) -> impl Iterator<Item = u32> {
+    bytes.enumerate().flat_map(|(position, byte)| {
+        successors((byte != 0).then_some(byte), |rest| {
+            let next = rest & !(0x80 >> rest.leading_zeros());
+            (next != 0).then_some(next)
+        })
+        .map(move |rest| position as u32 * 8 + rest.leading_zeros())
+    })
 }
 
 #[cfg(test)]
@@ -175,6 +227,63 @@ mod tests {
             (0..8).collect::<Vec<u32>>()
         );
         assert!(!bitfield.check_piece(21753));
+    }
+
+    #[test]
+    fn inserting_reports_only_pieces_that_are_new() {
+        let mut bitfield = Bitfield::new(10);
+
+        assert!(bitfield.insert(9));
+        assert!(!bitfield.insert(9));
+        assert_eq!(bitfield.count(), 1);
+    }
+
+    #[test]
+    fn inserting_beyond_the_torrent_changes_nothing() {
+        let mut bitfield = Bitfield::new(10);
+
+        assert!(!bitfield.insert(10));
+        assert!(!bitfield.insert(u32::MAX));
+        assert_eq!(bitfield.count(), 0);
+        assert_eq!(bitfield.to_hex(), "0000");
+    }
+
+    #[test]
+    fn spare_and_surplus_bytes_are_never_counted_or_kept() {
+        let bitfield = Bitfield::from(vec![0xFF; 64], 10);
+
+        assert_eq!(bitfield.count(), 10);
+        assert_eq!(bitfield.to_hex(), "ffc0");
+    }
+
+    #[test]
+    fn a_removed_piece_is_no_longer_held() {
+        let mut bitfield = completed(10);
+
+        bitfield.remove(9);
+        bitfield.remove(400);
+
+        assert_eq!(bitfield.count(), 9);
+        assert!(!bitfield.check_piece(9));
+    }
+
+    #[test]
+    fn pieces_outside_two_other_fields_are_listed_in_order() {
+        let offered = Bitfield::from(vec![0xFF, 0xFF, 0xF0], 20);
+        let mut have = Bitfield::new(20);
+        let mut requested = Bitfield::new(20);
+        (0..8).for_each(|index| have.set_downloaded(index));
+        [9, 19].iter().for_each(|&index| {
+            requested.insert(index);
+        });
+
+        assert_eq!(
+            offered
+                .pieces_outside(&have, &requested)
+                .collect::<Vec<u32>>(),
+            vec![8, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        );
+        assert_eq!(have.count_union(&requested), 10);
     }
 
     #[test]

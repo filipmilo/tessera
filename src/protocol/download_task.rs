@@ -19,7 +19,7 @@ use super::{
     torrent_file::{Info, TorrentFile},
     tracker::{Event, TrackerRequest},
     tracker_tiers::TrackerTiers,
-    utils::{hex, percent_encode, sha1},
+    utils::{hex, sha1},
 };
 use crate::detach::{Started, Startup};
 use crate::{cli::DownloadArgs, tui::ProgressEvent};
@@ -98,7 +98,7 @@ struct DownloadSession {
     total_length: u64,
     output_path: PathBuf,
     storage: Storage,
-    pieces: Vec<String>,
+    pieces: Vec<[u8; HASH_LENGTH]>,
     have: Bitfield,
     recorder: StateRecorder,
     resumed: bool,
@@ -108,7 +108,7 @@ impl DownloadTask {
     pub fn lock(torrent_path: &Path, state_dir: &Path) -> std::io::Result<LockedDownload> {
         let (bytes, torrent, total_length) =
             Self::read_torrent(torrent_path).map_err(std::io::Error::other)?;
-        let info_hash = hex(&sha1(&torrent.info_raw).0);
+        let info_hash = hex(&sha1(&torrent.info_raw));
         let paths = StatePaths::new(state_dir, &info_hash);
         let lock = acquire_lock(&paths.lock)?;
         Ok(LockedDownload {
@@ -311,7 +311,7 @@ impl LockedDownload {
 impl DownloadTask {
     pub fn describe(path: &Path) -> Result<(String, String), String> {
         let (_, torrent, _) = Self::read_torrent(path)?;
-        let info_hash = hex(&sha1(&torrent.info_raw).0);
+        let info_hash = hex(&sha1(&torrent.info_raw));
         Ok((torrent.info.name, info_hash))
     }
 
@@ -324,13 +324,8 @@ impl DownloadTask {
         Ok((bytes, torrent, total_length))
     }
 
-    fn piece_hashes(info: &Info) -> Vec<String> {
-        info.pieces
-            .as_chunks::<HASH_LENGTH>()
-            .0
-            .iter()
-            .map(|chunk| percent_encode(chunk))
-            .collect()
+    fn piece_hashes(info: &Info) -> Vec<[u8; HASH_LENGTH]> {
+        info.pieces.as_chunks::<HASH_LENGTH>().0.to_vec()
     }
 
     fn parse_file(file: Vec<u8>) -> Result<TorrentFile, String> {
@@ -468,7 +463,7 @@ impl DownloadSession {
                 .map(|index| layout.piece_size(index) as u64)
                 .sum::<u64>();
 
-        let (info_hash, _) = sha1(&torrent.info_raw);
+        let info_hash = sha1(&torrent.info_raw);
 
         let peer_id = format!("-RS0001-{}", nanoid!(12));
 
@@ -649,7 +644,7 @@ mod tests {
                 let piece = storage
                     .read_piece(index as u32)
                     .unwrap_or_else(|error| panic!("cannot read piece {index}: {error}"));
-                let (actual, _) = sha1(&piece);
+                let actual = sha1(&piece);
                 assert_eq!(
                     actual.as_slice(),
                     expected,

@@ -102,7 +102,7 @@ impl Roster {
             (Lifecycle::Live, Some(handle)) if !handle.tx.is_closed() => PeerRow {
                 ip: address.to_string(),
                 phase: Self::live_phase(handle),
-                available_pieces: handle.available_pieces.len(),
+                available_pieces: handle.available_pieces.count(),
                 in_flight: handle.current_piece,
                 in_flight_bytes: handle.current_piece.map(|_| handle.in_flight_bytes),
             },
@@ -136,6 +136,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::protocol::bitfield::Bitfield;
 
     fn peers(addresses: &[&str]) -> Vec<Peer> {
         addresses
@@ -168,7 +169,7 @@ mod tests {
             current_piece,
             pending_bytes: Default::default(),
             in_flight_bytes: 0,
-            available_pieces: (0..has as u32).collect(),
+            available_pieces: Bitfield::from(vec![0xFF; has.div_ceil(8)], has),
             tx,
         }
     }
@@ -358,7 +359,7 @@ mod tests {
             current_piece: None,
             pending_bytes: Default::default(),
             in_flight_bytes: 0,
-            available_pieces: HashSet::new(),
+            available_pieces: Bitfield::new(0),
             tx,
         }]);
 

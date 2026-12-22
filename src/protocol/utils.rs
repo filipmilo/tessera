@@ -1,12 +1,7 @@
 use sha1::{Digest, Sha1};
 
-pub fn sha1(candidate: &[u8]) -> ([u8; 20], String) {
-    let mut hasher = Sha1::new();
-
-    hasher.update(candidate);
-
-    let result = hasher.finalize().into();
-    (result, percent_encode(&result))
+pub fn sha1(candidate: &[u8]) -> [u8; 20] {
+    Sha1::digest(candidate).into()
 }
 
 pub fn percent_encode(bytes: &[u8]) -> String {
