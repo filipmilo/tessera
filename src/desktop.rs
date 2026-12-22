@@ -300,7 +300,7 @@ fn write_entry(
 ) -> Result<PathBuf, String> {
     let path = dir.join(filename);
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Tessera\nExec=\"{exec}\" open -- {field_code}\nTerminal=false\nNoDisplay=true\nMimeType={mime};\n"
+        "[Desktop Entry]\nType=Application\nName=Tessera\nExec=\"{exec}\" open -- {field_code}\nTerminal=true\nNoDisplay=true\nMimeType={mime};\n"
     );
     fs::write(&path, entry).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
