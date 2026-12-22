@@ -419,32 +419,41 @@ fn desktop_local_starts_exclusively_and_reports_active() {
 }
 
 #[test]
-fn desktop_installs_only_torrent_handler() {
+fn desktop_installs_terminal_handlers_with_the_requested_mime_types() {
     let dir = tempdir().unwrap();
     let h = dir.path();
-    success(
-        cli(h)
-            .arg("install-desktop")
-            .env("XDG_DATA_HOME", h)
-            .output()
-            .unwrap(),
-    );
-    let file = h.join("applications/tessera.desktop");
-    let entry = fs::read_to_string(&file).unwrap();
-    assert!(
-        entry
-            .lines()
-            .any(|line| line.starts_with("Exec=") && line.ends_with(" open -- %f"))
-    );
-    assert!(entry.lines().any(|line| line == "Terminal=false"));
-    assert!(
-        entry
-            .lines()
-            .any(|line| line == "MimeType=application/x-bittorrent;")
-    );
-    assert!(!h.join("applications/tessera-magnet.desktop").exists());
-    if let Ok(output) = Command::new("desktop-file-validate").arg(&file).output() {
-        success(output);
+    let install = || {
+        let mut command = cli(h);
+        command.arg("install-desktop").env("XDG_DATA_HOME", h);
+        command
+    };
+    let applications = h.join("applications");
+    let torrent_entry = applications.join("tessera.desktop");
+    let magnet_entry = applications.join("tessera-magnet.desktop");
+
+    success(install().output().unwrap());
+    assert!(torrent_entry.is_file());
+    assert!(!magnet_entry.exists());
+
+    success(install().arg("--magnet").output().unwrap());
+    let binary = fs::canonicalize(env!("CARGO_BIN_EXE_tessera")).unwrap();
+    for (file, field_code, mime_type) in [
+        (torrent_entry, "%f", "application/x-bittorrent"),
+        (magnet_entry, "%u", "x-scheme-handler/magnet"),
+    ] {
+        let entry = fs::read_to_string(&file).unwrap();
+        let exec = format!("Exec=\"{}\" open -- {field_code}", binary.display());
+        assert!(entry.lines().any(|line| line == exec), "{entry}");
+        assert!(entry.lines().any(|line| line == "Terminal=true"), "{entry}");
+        assert!(
+            entry
+                .lines()
+                .any(|line| line == format!("MimeType={mime_type};")),
+            "{entry}"
+        );
+        if let Ok(output) = Command::new("desktop-file-validate").arg(&file).output() {
+            success(output);
+        }
     }
 }
 

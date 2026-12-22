@@ -59,17 +59,17 @@ fn prompt(
         || "this computer".into(),
         |host| format!("SSH {}", visible_text(host)),
     );
-    writeln!(output, "Tessera · Choose a download folder")?;
+    writeln!(output, "Tessera - Choose a download folder")?;
     writeln!(output, "  Download  {name}")?;
     writeln!(output, "  Target    {target}\n")?;
     for (index, (label, path)) in presets.iter().enumerate() {
         let label = visible_text(label);
         let path = visible_text(&path.to_string_lossy());
-        writeln!(output, "  {}) {label} — {path}", index + 1)?;
+        writeln!(output, "  {}) {label} - {path}", index + 1)?;
     }
     if let Some((label, path)) = &default {
         let path = visible_text(&path.to_string_lossy());
-        writeln!(output, "  Enter) {label} — {path}")?;
+        writeln!(output, "  Enter) {label} - {path}")?;
     }
 
     let instructions = if presets.is_empty() {
@@ -134,7 +134,7 @@ mod tests {
         assert_eq!(result.as_deref(), Some(Path::new("/srv/my folder ")));
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("Target    SSH seedbox"));
-        assert!(output.contains("1) Movies — /srv/Movies"));
+        assert!(output.contains("1) Movies - /srv/Movies"));
         assert_eq!(output.matches("Invalid folder choice.").count(), 2);
     }
 
@@ -154,7 +154,7 @@ mod tests {
         assert_eq!(result, Some(path));
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("Download  Sample Video"));
-        assert!(output.contains("1) Movies — /srv/ Movies"));
+        assert!(output.contains("1) Movies - /srv/ Movies"));
         assert!(!output.contains(['\x1b', '\u{202e}', '\u{200e}']));
     }
 
@@ -177,7 +177,7 @@ mod tests {
             .unwrap();
             assert_eq!(result, expected);
             let output = String::from_utf8(output).unwrap();
-            assert!(output.contains("Enter) Use configured folder — /downloads"));
+            assert!(output.contains("Enter) Use configured folder - /downloads"));
             assert_eq!(output.contains("Download canceled."), expected.is_none());
         }
     }

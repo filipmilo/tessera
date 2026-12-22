@@ -5,7 +5,7 @@ use std::{
     io,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::Output,
+    process::{Output, Stdio},
     time::Duration,
 };
 
@@ -14,7 +14,7 @@ use sha1::{Digest, Sha1};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     net::{TcpListener, TcpStream, UnixStream},
-    process::Command,
+    process::{Child, Command},
     sync::oneshot,
     time::{sleep, timeout},
 };
@@ -26,6 +26,8 @@ const METADATA_BLOCK: usize = 16 * 1024;
 const PEER_METADATA_ID: u8 = 42;
 const STATE_DIR: &str = ".local/state/tessera";
 const LIMIT: Duration = Duration::from_secs(20);
+const CHOOSER: &str = "Choose a download folder";
+const FOLDER_PROMPT: &str = "Folder > ";
 
 struct Torrent {
     info: Vec<u8>,
@@ -86,8 +88,8 @@ fn tempdir() -> tempfile::TempDir {
         .unwrap()
 }
 
-fn cli(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessera"));
+fn fixture_command(home: &Path, program: &str) -> Command {
+    let mut command = Command::new(program);
     command
         .current_dir(home)
         .env_clear()
@@ -96,6 +98,10 @@ fn cli(home: &Path) -> Command {
         .env("TOKIO_WORKER_THREADS", "2")
         .kill_on_drop(true);
     command
+}
+
+fn cli(home: &Path) -> Command {
+    fixture_command(home, env!("CARGO_BIN_EXE_tessera"))
 }
 
 fn discovery_cli(home: &Path) -> Command {
@@ -112,10 +118,95 @@ async fn output(command: &mut Command) -> Output {
     within(command.output()).await.unwrap()
 }
 
-async fn run(command: &mut Command) -> String {
-    let result = output(command).await;
+fn success(result: Output) -> String {
     assert!(result.status.success(), "{result:?}");
     String::from_utf8(result.stdout).unwrap()
+}
+
+async fn run(command: &mut Command) -> String {
+    success(output(command).await)
+}
+
+struct Terminal {
+    child: Child,
+    transcript: Vec<u8>,
+}
+
+impl Terminal {
+    fn command(home: &Path, args: &[&str]) -> Option<Command> {
+        let script = "/usr/bin/script";
+        if !Path::new(script).is_file() {
+            return None;
+        }
+        let binary = env!("CARGO_BIN_EXE_tessera");
+        let mut command = fixture_command(home, script);
+        command.env("SHELL", "/bin/sh").env("TERM", "xterm");
+        if cfg!(target_os = "linux") {
+            let quoted = std::iter::once(binary)
+                .chain(args.iter().copied())
+                .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            command.args(["-q", "-e", "-c", &format!("exec {quoted}"), "/dev/null"]);
+        } else if cfg!(target_os = "macos") {
+            command.args(["-q", "/dev/null", binary]).args(args);
+        } else {
+            return None;
+        }
+        Some(command)
+    }
+
+    fn spawn(mut command: Command) -> Self {
+        let child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self {
+            child,
+            transcript: Vec::new(),
+        }
+    }
+
+    async fn wait_for(&mut self, text: &str) {
+        within(async {
+            while !String::from_utf8_lossy(&self.transcript).contains(text) {
+                assert!(
+                    self.child
+                        .stdout
+                        .as_mut()
+                        .unwrap()
+                        .read_buf(&mut self.transcript)
+                        .await
+                        .unwrap()
+                        > 0,
+                    "terminal exited without {text:?}: {}",
+                    String::from_utf8_lossy(&self.transcript)
+                );
+            }
+        })
+        .await;
+    }
+
+    async fn enter(&mut self, input: &[u8]) {
+        self.child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input)
+            .await
+            .unwrap();
+    }
+
+    async fn finish(mut self) -> Output {
+        let input = self.child.stdin.take();
+        let mut result = within(self.child.wait_with_output()).await.unwrap();
+        drop(input);
+        self.transcript.append(&mut result.stdout);
+        result.stdout = self.transcript;
+        result
+    }
 }
 
 async fn records(home: &Path) -> Vec<Value> {
@@ -167,15 +258,6 @@ printf '%s\n' "$@" > "$HOME/ssh-args"
 export HOME="$HOME/remote"
 cd "$HOME" || exit 1
 exec tessera receive
-"#,
-    );
-    executable(
-        &home.join("zenity"),
-        r#"
-printf '%s\n' "$@" > "$HOME/picker-args"
-case "$1 $2" in *' --list') ;; *) exit 2 ;; esac
-[ -n "$TESSERA_FIXTURE_CHOICE" ] || exit 1
-printf '%s\n' "$TESSERA_FIXTURE_CHOICE"
 "#,
     );
     executable(
@@ -409,21 +491,33 @@ async fn desktop_magnet_downloads_on_ssh_target_and_reopens_from_cache() {
         send_payload(&peer, hash, &[1]).await;
     });
 
-    let launch = run(discovery_cli(home)
-        .env("TESSERA_FIXTURE_CHOICE", "1")
-        .args(["open", "--", &uri]))
-    .await;
+    let launch = if let Some(mut command) = Terminal::command(home, &["open", "--", &uri]) {
+        command.env("TESSERA_ALLOW_PRIVATE_MAGNET_NETWORK", "1");
+        let mut terminal = Terminal::spawn(command);
+        terminal.wait_for(FOLDER_PROMPT).await;
+        assert!(!home.join("ssh-args").exists());
+        terminal.enter(b"2\n").await;
+        let transcript = success(terminal.finish().await);
+        for expected in [
+            "Pending name".to_owned(),
+            "SSH nas".to_owned(),
+            format!("1) Alternate - {}", alternate.display()),
+            format!("2) Chosen - {}", selected.display()),
+        ] {
+            assert!(transcript.contains(&expected), "{transcript}");
+        }
+        transcript
+    } else {
+        run(discovery_cli(home).args(["open", "--dest", selected.to_str().unwrap(), "--", &uri]))
+            .await
+    };
     assert!(
         launch.contains("Resolving metadata for Pending name on nas"),
         "{launch}"
     );
     assert!(launch.contains(selected.to_str().unwrap()), "{launch}");
     assert!(launch.contains(&format!("--host nas status {}", torrent.hash())));
-    let picker = fs::read_to_string(home.join("picker-args")).unwrap();
-    assert!(
-        picker.contains(&format!("\n1\nChosen\n{}\n", selected.display())),
-        "{picker}"
-    );
+    assert!(home.join("ssh-args").is_file());
     let notification = fs::read_to_string(home.join("notifications")).unwrap();
     assert!(
         notification.contains("Resolving metadata for Pending name on nas"),
@@ -502,7 +596,7 @@ async fn desktop_magnet_downloads_on_ssh_target_and_reopens_from_cache() {
 }
 
 #[tokio::test]
-async fn cancelling_desktop_magnet_never_calls_ssh_or_starts_a_worker() {
+async fn terminal_cancellation_and_eof_never_call_ssh_or_start_a_worker() {
     let dir = tempdir();
     let home = dir.path();
     let destination = home.join("remote/downloads");
@@ -512,13 +606,219 @@ async fn cancelling_desktop_magnet_never_calls_ssh_or_starts_a_worker() {
     );
     let uri = Torrent::fixture().magnet(None);
 
-    assert!(run(cli(home).args(["open", "--", &uri])).await.is_empty());
-    assert!(home.join("picker-args").is_file());
+    for args in [["open", "--", &uri], ["download", "--", &uri]] {
+        for input in [&b"q\n"[..], &b"\x04"[..]] {
+            let Some(command) = Terminal::command(home, &args) else {
+                return;
+            };
+            let mut terminal = Terminal::spawn(command);
+            terminal.wait_for(FOLDER_PROMPT).await;
+            terminal.enter(input).await;
+            let transcript = success(terminal.finish().await);
+            assert!(transcript.contains("Download canceled"), "{transcript}");
+        }
+    }
     assert!(!home.join("ssh-args").exists());
     assert!(!home.join("notifications").exists());
     assert!(!home.join(STATE_DIR).exists());
     assert!(!remote.join(STATE_DIR).exists());
     assert!(!destination.exists());
+}
+
+#[tokio::test]
+async fn opening_a_fresh_magnet_without_a_terminal_requires_an_explicit_destination() {
+    let dir = tempdir();
+    let home = dir.path();
+    let remote = desktop(home, json!({"host": "nas"}));
+    let uri = Torrent::fixture().magnet(None);
+
+    let result = output(cli(home).args(["open", "--", &uri])).await;
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{result:?}");
+    assert!(error.contains("--dest"), "{error}");
+    assert!(!error.contains(CHOOSER), "{error}");
+    assert!(!error.contains("Press Enter to close."), "{error}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    assert!(!home.join("ssh-args").exists());
+    assert!(!home.join(STATE_DIR).exists());
+    assert!(!remote.join(STATE_DIR).exists());
+}
+
+#[tokio::test]
+async fn a_terminal_handler_keeps_an_open_error_visible_until_enter() {
+    let dir = tempdir();
+    let home = dir.path();
+    let Some(command) = Terminal::command(home, &["open", "--", "magnet:?"]) else {
+        return;
+    };
+    executable(&home.join("notify-send"), "exit 0");
+
+    let mut terminal = Terminal::spawn(command);
+    terminal.wait_for("Press Enter to close.").await;
+    terminal.enter(b"\n").await;
+    let result = terminal.finish().await;
+    assert!(!result.status.success(), "{result:?}");
+    let transcript = String::from_utf8(result.stdout).unwrap();
+    assert!(transcript.contains("error:"), "{transcript}");
+}
+
+fn capture_ssh_request(home: &Path, torrent: &Torrent, destination: &Path) {
+    let response = json!({"Ok": {
+        "outcome": "Complete",
+        "pid": 1,
+        "info_hash": torrent.hash(),
+        "name": "payload",
+        "destination": destination,
+    }});
+    fs::write(home.join("ssh-response"), response.to_string()).unwrap();
+    executable(
+        &home.join("ssh"),
+        r#"
+/bin/cat > "$HOME/ssh-request" || exit 1
+/bin/cat "$HOME/ssh-response"
+"#,
+    );
+}
+
+fn sent_magnet(home: &Path, uri: &str) -> Value {
+    let payload = fs::read(home.join("ssh-request")).unwrap();
+    let header_len = u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize;
+    let (header, body) = payload[4..].split_at(header_len);
+    let request: Value = serde_json::from_slice(header).unwrap();
+    assert_eq!(request["version"], 2);
+    assert_eq!(request["length"], body.len());
+    assert_eq!(body, uri.as_bytes());
+    request["action"]["Magnet"].clone()
+}
+
+#[tokio::test]
+async fn direct_terminal_download_sends_the_custom_destination_to_ssh() {
+    let dir = tempdir();
+    let home = dir.path();
+    let torrent = Torrent::fixture();
+    let uri = torrent.magnet(None);
+    let destination = home.join("remote/owner's files");
+    let Some(command) = Terminal::command(home, &["download", &uri]) else {
+        return;
+    };
+    desktop(home, json!({"host": "nas"}));
+    capture_ssh_request(home, &torrent, &destination);
+
+    let mut terminal = Terminal::spawn(command);
+    terminal.wait_for(FOLDER_PROMPT).await;
+    assert!(!home.join("ssh-request").exists());
+    terminal
+        .enter(format!("{}\n", destination.display()).as_bytes())
+        .await;
+    let transcript = success(terminal.finish().await);
+    assert!(transcript.contains("Already downloaded"), "{transcript}");
+    assert_eq!(sent_magnet(home, &uri)["dest"], json!(destination));
+}
+
+#[tokio::test]
+async fn terminal_download_offers_the_saved_folder_and_open_reuses_it() {
+    let dir = tempdir();
+    let home = dir.path();
+    let torrent = Torrent::fixture();
+    let uri = torrent.magnet(None);
+    let destination = home.join("saved files");
+    let file = "fixture.torrent";
+    let tracker = listener().await;
+    let tracker_url = format!("http://{}/announce", tracker.local_addr().unwrap());
+    fs::write(home.join(file), torrent.metainfo(&tracker_url)).unwrap();
+    fs::create_dir_all(destination.join("payload")).unwrap();
+    fs::write(destination.join("payload/a"), &PAYLOAD[..FILE_BOUNDARY]).unwrap();
+    fs::write(destination.join("payload/b"), &PAYLOAD[FILE_BOUNDARY..]).unwrap();
+    executable(&home.join("notify-send"), "exit 0");
+    run(cli(home).args([
+        "download",
+        "--headless",
+        "--recheck",
+        "--dest",
+        destination.to_str().unwrap(),
+        file,
+    ]))
+    .await;
+
+    let reopened = run(cli(home).args(["open", "--", &uri])).await;
+    assert!(
+        reopened.contains(destination.to_str().unwrap()),
+        "{reopened}"
+    );
+    wait_for_worker(home, &torrent).await;
+    assert_eq!(
+        wait_for_state(home, "completed").await["destination"],
+        json!(destination)
+    );
+
+    if let Some(command) = Terminal::command(home, &["download", "--detach", &uri]) {
+        let mut terminal = Terminal::spawn(command);
+        terminal.wait_for(FOLDER_PROMPT).await;
+        terminal.enter(b"\n").await;
+        let transcript = success(terminal.finish().await);
+        assert!(
+            transcript.contains(&format!("Reuse saved folder - {}", destination.display())),
+            "{transcript}"
+        );
+        wait_for_worker(home, &torrent).await;
+        assert_eq!(
+            wait_for_state(home, "completed").await["destination"],
+            json!(destination)
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_terminal_destinations_and_headless_downloads_skip_the_chooser() {
+    let dir = tempdir();
+    let home = dir.path();
+    let torrent = Torrent::fixture();
+    let uri = torrent.magnet(None);
+    let destination = home.join("remote/owner's files");
+    let explicit = destination.to_str().unwrap();
+    desktop(
+        home,
+        json!({"host": "nas", "destinations": {"Suggested": explicit}}),
+    );
+    capture_ssh_request(home, &torrent, &destination);
+
+    for (args, sent_destination) in [
+        (vec!["open", "--dest", explicit, &uri], json!(destination)),
+        (
+            vec!["download", "--dest", explicit, &uri],
+            json!(destination),
+        ),
+        (vec!["download", "--headless", &uri], Value::Null),
+    ] {
+        let Some(command) = Terminal::command(home, &args) else {
+            return;
+        };
+        let transcript = success(Terminal::spawn(command).finish().await);
+        assert!(!transcript.contains(CHOOSER), "{transcript}");
+        assert_eq!(sent_magnet(home, &uri)["dest"], sent_destination);
+        fs::remove_file(home.join("ssh-request")).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn nonterminal_download_leaves_destination_selection_to_the_target() {
+    let dir = tempdir();
+    let home = dir.path();
+    let torrent = Torrent::fixture();
+    let uri = torrent.magnet(None);
+    let destination = home.join("remote/downloads");
+    desktop(
+        home,
+        json!({"host": "nas", "destinations": {"Suggested": destination}}),
+    );
+    capture_ssh_request(home, &torrent, &destination);
+
+    let result = output(cli(home).args(["download", &uri])).await;
+    assert!(result.stderr.is_empty(), "{result:?}");
+    assert!(!success(result).contains(CHOOSER));
+    let args = sent_magnet(home, &uri);
+    assert_eq!(args["headless"], true);
+    assert_eq!(args["dest"], Value::Null);
 }
 
 #[tokio::test]
