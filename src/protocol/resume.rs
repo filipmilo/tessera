@@ -103,6 +103,7 @@ mod tests {
             peers_live: None,
             pid: None,
             output_id: None,
+            error: None,
         }
     }
 

@@ -10,6 +10,7 @@ const BROADCAST_CAPACITY: usize = 1024;
 #[derive(Default)]
 pub struct Snapshot {
     started: Option<ProgressEvent>,
+    metadata: Option<ProgressEvent>,
     downloaded: usize,
     receives_block_updates: bool,
     peers: Option<ProgressEvent>,
@@ -20,7 +21,12 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn apply(&mut self, event: &ProgressEvent) {
         match event {
-            ProgressEvent::Started { .. } => self.started = Some(event.clone()),
+            ProgressEvent::Resolving { .. } => self.started = Some(event.clone()),
+            ProgressEvent::MetadataProgress { .. } => self.metadata = Some(event.clone()),
+            ProgressEvent::Started { .. } => {
+                self.started = Some(event.clone());
+                self.metadata = None;
+            }
             ProgressEvent::PieceDownloaded => self.downloaded += 1,
             ProgressEvent::BytesReceived(_) => self.receives_block_updates = true,
             ProgressEvent::Peers(_) => self.peers = Some(event.clone()),
@@ -38,13 +44,13 @@ impl Snapshot {
     }
 
     pub fn replay(&self) -> Vec<ProgressEvent> {
-        let Some(mut started) = self.started.clone() else {
-            return Vec::new();
-        };
-        if let ProgressEvent::Started { already_have, .. } = &mut started {
+        let mut started = self.started.clone();
+        if let Some(ProgressEvent::Started { already_have, .. }) = &mut started {
             *already_have += self.downloaded;
         }
-        std::iter::once(started)
+        started
+            .into_iter()
+            .chain(self.metadata.clone())
             .chain(
                 self.receives_block_updates
                     .then_some(ProgressEvent::BytesReceived(0)),
@@ -212,6 +218,38 @@ pub(super) mod tests {
     #[test]
     fn replay_before_start_is_empty() {
         assert!(Snapshot::default().replay().is_empty());
+    }
+
+    #[test]
+    fn replay_keeps_the_latest_resolution_progress_until_the_download_starts() {
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(&ProgressEvent::Resolving {
+            name: "Pending".into(),
+        });
+        snapshot.apply(&ProgressEvent::MetadataProgress {
+            received: 1,
+            total: 4,
+        });
+        snapshot.apply(&ProgressEvent::MetadataProgress {
+            received: 2,
+            total: 4,
+        });
+        assert!(matches!(
+            snapshot.replay().as_slice(),
+            [
+                ProgressEvent::Resolving { .. },
+                ProgressEvent::MetadataProgress {
+                    received: 2,
+                    total: 4
+                }
+            ]
+        ));
+
+        snapshot.apply(&started(10, 0));
+        assert!(matches!(
+            snapshot.replay().as_slice(),
+            [ProgressEvent::Started { .. }]
+        ));
     }
 
     #[tokio::test]

@@ -5,11 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::cli::{APP_NAME, DownloadArgs, Origin};
+use crate::protocol::magnet::TorrentSource;
 
 const STARTUP_ACK_ENV: &str = "BT_DETACH_STARTUP_ACK";
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq)]
 pub enum Startup {
+    Resolving,
+    ResolvingActive,
     Started,
     Resumed,
     Complete,
@@ -28,6 +31,8 @@ pub struct Started {
 impl Started {
     pub fn message(&self, host: Option<&str>) -> String {
         let action = match self.outcome {
+            Startup::Resolving => "Resolving metadata for",
+            Startup::ResolvingActive => "Already resolving metadata for",
             Startup::Started => "Downloading",
             Startup::Resumed => "Resuming",
             Startup::Active => "Already downloading",
@@ -79,10 +84,14 @@ pub fn detached_argv(args: &DownloadArgs, state_dir: &Path, cwd: &Path) -> Vec<O
         || state_dir.join(format!("{APP_NAME}.log")),
         |path| cwd.join(path),
     );
+    let source = match TorrentSource::from_path(&args.torrent) {
+        Ok(TorrentSource::File(path)) => cwd.join(path),
+        Ok(TorrentSource::Magnet(_)) | Err(_) => args.torrent.clone(),
+    };
     let mut argv = vec![
         "--local".into(),
         "download".into(),
-        cwd.join(&args.torrent).into_os_string(),
+        source.into_os_string(),
         "--origin".into(),
         match args.origin {
             Origin::Cli => "cli",

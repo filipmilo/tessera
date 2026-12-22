@@ -130,19 +130,25 @@ async fn download(
                 && e.kind() == io::ErrorKind::WouldBlock
                 && detach::startup_ack_requested() =>
         {
-            let (name, info_hash) = DownloadTask::describe(&args.torrent)?;
+            let (_, info_hash) = DownloadTask::describe(&args.torrent)?;
             let paths = protocol::state::StatePaths::new(&state_dir, &info_hash);
             let pending = "another launch is in progress, check status shortly";
-            let state = protocol::state::load(&paths.json)?
+            let state = status::load_latest(&paths)?
                 .filter(|state| {
                     state.info_hash == info_hash
-                        && state.name == name
-                        && status::shown(state, SystemTime::now()) == status::Shown::Downloading
+                        && status::shown(state, SystemTime::now()).is_active()
                 })
                 .ok_or(pending)?;
+            protocol::control::connect(&paths.sock)
+                .await
+                .map_err(|_| pending)?;
             let started = detach::Started {
-                outcome: detach::Startup::Active,
-                name,
+                outcome: if state.status == protocol::state::Status::Resolving {
+                    detach::Startup::ResolvingActive
+                } else {
+                    detach::Startup::Active
+                },
+                name: state.name,
                 info_hash,
                 pid: state.pid.ok_or(pending)?,
                 destination: state.destination,
@@ -154,25 +160,19 @@ async fn download(
     };
     drop(staged);
     let _log_guard = init_logging(log_path.as_deref())?;
-    let prepared = locked.prepare(&args).inspect_err(|message| {
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let hub = Arc::new(Hub::spawn(event_rx));
+    let progress = hub.forward();
+    let notify = args.origin == cli::Origin::Desktop;
+    let prepared = locked.serve(args, hub).await.inspect_err(|message| {
         if log_path.is_some() {
             tracing::error!("{message}");
         }
     })?;
 
-    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
-    let hub = Arc::new(Hub::spawn(event_rx));
-    let progress = hub.forward();
-    let prepared = prepared.serve(hub).await?;
     if mode == RunMode::Headless {
         return Ok(headless::exit_code(
-            &headless::run_headless(
-                prepared,
-                event_tx,
-                progress,
-                args.origin == cli::Origin::Desktop,
-            )
-            .await?,
+            &headless::run_headless(prepared, event_tx, progress, notify).await?,
         ));
     }
 

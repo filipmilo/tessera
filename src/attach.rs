@@ -16,7 +16,7 @@ use crate::protocol::{
     control::{connect, decode_line},
     state::{StatePaths, TorrentState},
 };
-use crate::status::{Shown, load_all, matches, shown};
+use crate::status::{load_all, matches, shown};
 use crate::tui::app::App;
 use crate::{run_dashboard, show_summary};
 
@@ -46,8 +46,7 @@ async fn select_socket(
     let candidates: Vec<_> = states
         .iter()
         .filter(|state| {
-            shown(state, now) == Shown::Downloading
-                && query.is_none_or(|query| matches(state, query))
+            shown(state, now).is_active() && query.is_none_or(|query| matches(state, query))
         })
         .collect();
 
@@ -145,9 +144,9 @@ pub async fn run_with_completion(args: AttachArgs, follow: bool) -> Result<ExitC
         Err(message) => {
             if follow
                 && let Some(hash) = &args.query
-                && let Some(state) = load_all(&dir).into_iter().find(|s| {
-                    s.info_hash == *hash && s.status != crate::protocol::state::Status::Downloading
-                })
+                && let Some(state) = load_all(&dir)
+                    .into_iter()
+                    .find(|s| s.info_hash == *hash && !shown(s, SystemTime::now()).is_active())
             {
                 print!(
                     "{}",
@@ -225,6 +224,7 @@ mod tests {
             peers_live: None,
             pid: None,
             output_id: None,
+            error: None,
         }
     }
 

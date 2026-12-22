@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::fs;
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::protocol::bitfield::Bitfield;
-use crate::protocol::state::{self, STATE_VERSION, Status, TorrentState};
+use crate::protocol::state::{self, STATE_VERSION, StatePaths, Status, TorrentState};
 use crate::tui::stats::format_rate;
 
 const STALE_AFTER: Duration = Duration::from_secs(15);
@@ -17,6 +18,7 @@ const UNKNOWN_PROGRESS: &str = "?";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Shown {
+    Resolving,
     Downloading,
     Interrupted,
     Stopped,
@@ -25,8 +27,13 @@ pub enum Shown {
 }
 
 impl Shown {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Resolving | Self::Downloading)
+    }
+
     fn label(self) -> &'static str {
         match self {
+            Shown::Resolving => "resolving metadata",
             Shown::Downloading => "downloading",
             Shown::Interrupted => "interrupted",
             Shown::Stopped => "stopped",
@@ -37,23 +44,42 @@ impl Shown {
 }
 
 pub fn load_all(state_dir: &Path) -> Vec<TorrentState> {
-    let mut states: Vec<TorrentState> = fs::read_dir(state_dir)
+    let mut by_hash = HashMap::new();
+    for (is_resolution, state) in fs::read_dir(state_dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json")
+        .filter_map(|path| {
+            let is_resolution = match path.extension()?.to_str()? {
+                "resolve" => true,
+                "json" => false,
+                _ => return None,
+            };
+            load_or_warn(path).map(|state| (is_resolution, state))
         })
-        .filter_map(load_or_warn)
-        .collect();
+    {
+        if is_resolution {
+            by_hash.insert(state.info_hash.clone(), state);
+        } else {
+            by_hash.entry(state.info_hash.clone()).or_insert(state);
+        }
+    }
+    let mut states = by_hash.into_values().collect::<Vec<_>>();
     states.sort_by(|left, right| {
         left.name
             .cmp(&right.name)
             .then_with(|| left.info_hash.cmp(&right.info_hash))
     });
     states
+}
+
+pub fn load_latest(paths: &StatePaths) -> Result<Option<TorrentState>, String> {
+    match state::load(&paths.resolution)? {
+        Some(state) if state.version == STATE_VERSION => Ok(Some(state)),
+        _ => state::load(&paths.json)
+            .map(|state| state.filter(|state| state.version == STATE_VERSION)),
+    }
 }
 
 fn load_or_warn(path: PathBuf) -> Option<TorrentState> {
@@ -78,8 +104,9 @@ pub fn matches(state: &TorrentState, query: &str) -> bool {
 
 pub fn shown(state: &TorrentState, now: SystemTime) -> Shown {
     match state.status {
+        Status::Resolving if is_fresh(&state.updated_at, now) => Shown::Resolving,
         Status::Downloading if is_fresh(&state.updated_at, now) => Shown::Downloading,
-        Status::Downloading => Shown::Interrupted,
+        Status::Resolving | Status::Downloading => Shown::Interrupted,
         Status::Stopped => Shown::Stopped,
         Status::Completed => Shown::Completed,
         Status::Failed => Shown::Failed,
@@ -133,7 +160,7 @@ fn row_cells(state: &TorrentState, now: SystemTime) -> [String; 5] {
     let shown = shown(state, now);
     let is_live = shown == Shown::Downloading;
     [
-        state.name.clone(),
+        state.name.escape_debug().to_string(),
         progress_cell(state),
         live_cell(is_live, || {
             format_rate(state.download_rate.map(|rate| rate as f64))
@@ -143,7 +170,10 @@ fn row_cells(state: &TorrentState, now: SystemTime) -> [String; 5] {
                 .peers_live
                 .map_or_else(|| NOT_APPLICABLE.to_string(), |peers| peers.to_string())
         }),
-        shown.label().to_string(),
+        state.error.as_ref().map_or_else(
+            || shown.label().to_string(),
+            |error| format!("{} — {}", shown.label(), error.escape_debug()),
+        ),
     ]
 }
 
@@ -156,6 +186,9 @@ fn live_cell(is_live: bool, render: impl FnOnce() -> String) -> String {
 }
 
 fn progress_cell(state: &TorrentState) -> String {
+    if state.piece_count == 0 {
+        return UNKNOWN_PROGRESS.into();
+    }
     let have = Bitfield::from_hex(&state.have, state.piece_count)
         .map(|bitfield| bitfield.count())
         .ok();
@@ -203,6 +236,7 @@ mod tests {
             peers_live: None,
             pid: None,
             output_id: None,
+            error: None,
         }
     }
 
@@ -239,6 +273,42 @@ mod tests {
             shown(&state_updated_secs_ago(16), now()),
             Shown::Interrupted
         );
+    }
+
+    #[test]
+    fn resolution_status_precedes_the_checkpoint_and_has_unknown_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = state_named("verified.iso", "ab01");
+        let paths = StatePaths::new(dir.path(), &checkpoint.info_hash);
+        save_atomic(&checkpoint, &paths).unwrap();
+        let resolution = TorrentState {
+            name: "Pending".into(),
+            status: Status::Resolving,
+            piece_count: 0,
+            piece_length: 0,
+            total_length: 0,
+            have: String::new(),
+            ..checkpoint.clone()
+        };
+        paths.record_resolution(&resolution).unwrap();
+
+        assert_eq!(
+            load_all(dir.path()).as_slice(),
+            std::slice::from_ref(&resolution)
+        );
+        assert_eq!(shown(&resolution, now()), Shown::Resolving);
+        assert_eq!(
+            shown(&resolution, now() + STALE_AFTER * 2),
+            Shown::Interrupted
+        );
+        assert_eq!(
+            cells_of_first_data_row(&render_table(std::slice::from_ref(&resolution), now())),
+            ["Pending", "?", "-", "-", "resolving", "metadata"]
+        );
+        let json = serde_json::to_value(resolution).unwrap();
+        assert!(json.get("piece_count").is_none());
+        assert!(json.get("total_length").is_none());
+        assert_eq!(state::load(&paths.json).unwrap(), Some(checkpoint));
     }
 
     #[test]

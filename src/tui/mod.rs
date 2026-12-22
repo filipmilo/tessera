@@ -58,6 +58,13 @@ pub struct PeerRow {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ProgressEvent {
+    Resolving {
+        name: String,
+    },
+    MetadataProgress {
+        received: usize,
+        total: usize,
+    },
     Started {
         already_have: usize,
         total_pieces: usize,
@@ -88,6 +95,9 @@ pub enum ProgressEvent {
 impl ProgressEvent {
     pub fn log_line(&self) -> Option<String> {
         match self {
+            Self::Resolving { name } => {
+                Some(format!("Resolving metadata for {}", name.escape_debug()))
+            }
             Self::TrackerQuery => Some("Contacting tracker".to_string()),
             Self::TrackerPeers { count } => Some(format!("Tracker returned {count} peers")),
             Self::PeersDiscovered { count } => Some(format!("Re-announced, {count} new peers")),

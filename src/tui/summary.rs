@@ -39,6 +39,10 @@ impl Summary {
             ExitReason::Failed(reason) => (format!("Download failed — {reason}"), "Partial file"),
         };
 
+        if self.total_pieces == 0 {
+            return vec![headline, "Torrent metadata unavailable".into()];
+        }
+
         vec![
             format!(
                 "{headline} — {}/{} pieces ({:.1}%)",
@@ -57,10 +61,6 @@ impl Summary {
     }
 
     fn percentage(&self) -> f64 {
-        if self.total_pieces == 0 {
-            return 0.0;
-        }
-
         self.downloaded_pieces as f64 / self.total_pieces as f64 * 100.0
     }
 
@@ -169,6 +169,11 @@ mod tests {
             output_path: String::new(),
         };
 
-        assert!(empty.lines().join("\n").contains("0.0%"));
+        assert!(
+            empty
+                .lines()
+                .join("\n")
+                .contains("Torrent metadata unavailable")
+        );
     }
 }

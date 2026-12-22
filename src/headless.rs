@@ -18,7 +18,7 @@ pub fn exit_code(outcome: &Outcome) -> ExitCode {
 }
 
 pub async fn run_headless(
-    mut prepared: RunningDownload,
+    prepared: RunningDownload,
     progress_tx: UnboundedSender<ProgressEvent>,
     progress_rx: UnboundedReceiver<ProgressEvent>,
     notify: bool,
@@ -26,9 +26,10 @@ pub async fn run_headless(
     let terminate = signal(SignalKind::terminate())
         .map_err(|error| format!("cannot listen for SIGTERM: {error}"))?;
     let announced = if startup_ack_requested() {
-        let started = prepared.publish_startup()?;
-        acknowledge_start(&started)?;
-        (notify && started.outcome != crate::detach::Startup::Complete).then_some(started.name)
+        let started = prepared.startup();
+        acknowledge_start(started)?;
+        (notify && started.outcome != crate::detach::Startup::Complete)
+            .then(|| started.name.clone())
     } else {
         None
     };
@@ -88,6 +89,11 @@ async fn log_progress(mut progress: UnboundedReceiver<ProgressEvent>) {
             tracing::info!("{line}");
         }
         match event {
+            ProgressEvent::MetadataProgress { received, total }
+                if received == total || received.is_multiple_of(256 * 1024) =>
+            {
+                tracing::info!("Received {received}/{total} metadata bytes");
+            }
             ProgressEvent::Started {
                 already_have,
                 total_pieces,

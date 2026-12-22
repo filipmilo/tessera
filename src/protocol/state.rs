@@ -13,6 +13,7 @@ pub const STATE_VERSION: u32 = 1;
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
+    Resolving,
     Downloading,
     Stopped,
     Completed,
@@ -25,9 +26,13 @@ pub struct TorrentState {
     pub info_hash: String,
     pub name: String,
     pub destination: PathBuf,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub total_length: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub piece_length: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub piece_count: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub have: String,
     pub status: Status,
     pub updated_at: String,
@@ -39,15 +44,23 @@ pub struct TorrentState {
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
-#[derive(Debug)]
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[derive(Clone, Debug)]
 pub struct StatePaths {
     pub json: PathBuf,
     pub tmp: PathBuf,
     pub torrent: PathBuf,
     pub lock: PathBuf,
     pub sock: PathBuf,
+    pub resolution: PathBuf,
+    resolution_tmp: PathBuf,
 }
 
 impl StatePaths {
@@ -59,16 +72,42 @@ impl StatePaths {
             torrent: named("torrent"),
             lock: named("lock"),
             sock: named("sock"),
+            resolution: named("resolve"),
+            resolution_tmp: named("resolve.tmp"),
+        }
+    }
+
+    pub fn record_resolution(&self, state: &TorrentState) -> Result<(), String> {
+        write_atomic(state, &self.resolution, &self.resolution_tmp).map_err(|error| {
+            format!(
+                "cannot save metadata status {}: {error}",
+                self.resolution.display()
+            )
+        })
+    }
+
+    pub fn clear_resolution(&self) -> Result<(), String> {
+        match fs::remove_file(&self.resolution) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "cannot remove metadata status {}: {error}",
+                self.resolution.display()
+            )),
         }
     }
 }
 
 pub fn save_atomic(state: &TorrentState, paths: &StatePaths) -> io::Result<()> {
+    write_atomic(state, &paths.json, &paths.tmp)
+}
+
+fn write_atomic(state: &TorrentState, path: &Path, tmp: &Path) -> io::Result<()> {
     let serialised = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
-    let mut file = File::create(&paths.tmp)?;
+    let mut file = File::create(tmp)?;
     file.write_all(&serialised)?;
     file.sync_all()?;
-    fs::rename(&paths.tmp, &paths.json)
+    fs::rename(tmp, path)
 }
 
 pub fn load(path: &Path) -> Result<Option<TorrentState>, String> {
@@ -306,6 +345,7 @@ mod tests {
             peers_live: None,
             pid: None,
             output_id: None,
+            error: None,
         }
     }
 

@@ -20,6 +20,7 @@ const RATE_WINDOW: Duration = Duration::from_secs(5);
 const FRAME_INTERVAL: Duration = Duration::from_millis(200);
 
 pub struct App {
+    metadata: Option<(usize, usize)>,
     total_pieces: usize,
     piece_length: u64,
     output_path: String,
@@ -41,6 +42,7 @@ impl App {
             progress_rx,
             started_at,
             total_pieces: 0,
+            metadata: None,
             piece_length: 0,
             output_path: String::new(),
             downloaded: 0,
@@ -80,12 +82,16 @@ impl App {
                 self.events.push(line);
             }
             match event {
+                ProgressEvent::MetadataProgress { received, total } => {
+                    self.metadata = Some((received, total));
+                }
                 ProgressEvent::Started {
                     total_pieces,
                     piece_length,
                     output_path,
                     already_have,
                 } => {
+                    self.metadata = None;
                     self.total_pieces = total_pieces;
                     self.downloaded = already_have;
                     self.piece_length = piece_length;
@@ -201,8 +207,20 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant) {
     .spacing(1)
     .areas(inner);
 
-    frame.render_widget(piece_gauge(app), gauge_area);
-    frame.render_widget(transfer_stats(app, now), stats_area);
+    if app.total_pieces == 0 {
+        frame.render_widget(Paragraph::new("Resolving metadata"), gauge_area);
+        if let Some((received, total)) = app.metadata {
+            let received = format_bytes(received as u64);
+            let total = format_bytes(total as u64);
+            frame.render_widget(
+                Paragraph::new(format!("Metadata received {received} / {total}")),
+                stats_area,
+            );
+        }
+    } else {
+        frame.render_widget(piece_gauge(app), gauge_area);
+        frame.render_widget(transfer_stats(app, now), stats_area);
+    }
     frame.render_widget(peer_table(app), peers_area);
     frame.render_widget(event_log(app), events_area);
 }
