@@ -53,23 +53,29 @@ pub fn request(
         };
         target
     };
-    let dest = dest.or_else(|| {
-        target
-            .host
-            .is_none()
-            .then(|| saved_destination(&info_hash, None))
-            .flatten()
-    });
-    let dest = match dest {
-        Some(dest) => Some(dest),
-        None => chooser::choose_folder(
-            &name,
-            &chooser::target_label(&target),
-            &target.destinations,
-            folder_default(None, target.host.as_deref()),
-            explicit_target,
-        )?,
-    };
+    request_target(torrent, dest, target, &name, explicit_target, || {
+        saved_destination(&info_hash, None).is_some()
+    })
+}
+
+fn request_target(
+    torrent: PathBuf,
+    dest: Option<PathBuf>,
+    target: config::DesktopTarget,
+    name: &str,
+    explicit_target: bool,
+    has_saved_destination: impl FnOnce() -> bool,
+) -> Result<Option<(DownloadArgs, Option<String>)>, String> {
+    if dest.is_some() || target.host.is_none() && has_saved_destination() {
+        return Ok(Some(background_request(torrent, dest, target.host)));
+    }
+    let dest = chooser::choose_folder(
+        name,
+        &chooser::target_label(&target),
+        &target.destinations,
+        folder_default(None, target.host.as_deref()),
+        explicit_target,
+    )?;
     Ok(dest.map(|dest| background_request(torrent, Some(dest), target.host)))
 }
 
@@ -331,6 +337,40 @@ fn write_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_profile_preflight_leaves_the_saved_folder_to_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("sample.torrent");
+        let explicit = dir.path().join("explicit");
+
+        for dest in [None, Some(explicit)] {
+            let target = config::DesktopTarget {
+                name: "This computer".into(),
+                host: None,
+                destinations: vec![("Downloads".into(), dir.path().join("downloads"))],
+            };
+            let (args, host) = request_target(
+                torrent.clone(),
+                dest.clone(),
+                target,
+                "Sample",
+                true,
+                || {
+                    assert!(
+                        dest.is_none(),
+                        "an explicit folder does not need the saved hint"
+                    );
+                    true
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(args.torrent, torrent);
+            assert_eq!(args.dest, dest);
+            assert!(host.is_none());
+        }
+    }
 
     #[test]
     fn desktop_file_uris_decode_local_paths_only() {
