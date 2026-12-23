@@ -19,40 +19,106 @@ mod chooser;
 pub fn request(
     torrent: PathBuf,
     dest: Option<PathBuf>,
-    host: Option<&str>,
-) -> Result<Option<DownloadArgs>, String> {
+    host: Option<String>,
+    local: bool,
+) -> Result<Option<(DownloadArgs, Option<String>)>, String> {
     let torrent = local_source(torrent)?;
-    let source = TorrentSource::from_path(&torrent)?;
-    let dest = match dest {
-        Some(dest) => Some(absolute_destination(dest)?),
-        None => {
-            let presets = config::named_destinations()?;
-            if presets.is_empty() && matches!(source, TorrentSource::File(_)) {
-                None
-            } else {
-                let (name, info_hash) = DownloadTask::describe(&torrent)?;
-                if host.is_none() && saved_destination(&info_hash, None).is_some() {
-                    None
-                } else {
-                    let Some(dest) = chooser::choose(&name, host, &presets, None)? else {
-                        return Ok(None);
-                    };
-                    Some(dest)
-                }
-            }
-        }
+    let is_file = matches!(TorrentSource::from_path(&torrent)?, TorrentSource::File(_));
+    let dest = dest.map(absolute_destination).transpose()?;
+    let explicit_target = host.is_some() || local;
+    if explicit_target && dest.is_some() {
+        let host = config::target(host, local)?;
+        return Ok(Some(background_request(torrent, dest, host)));
+    }
+    let Some(targets) = config::desktop_targets()? else {
+        let host = config::target(host, local)?;
+        return request_legacy(torrent, is_file, dest, host);
     };
-    Ok(Some(DownloadArgs {
-        torrent,
-        dest,
-        detach: true,
-        origin: if host.is_some() {
-            Origin::RemoteDesktop
-        } else {
-            Origin::Desktop
+    if !chooser::available() {
+        let flags = match (explicit_target, dest.is_some()) {
+            (false, false) => "--local or --host, and --dest",
+            (false, true) => "--local or --host",
+            (true, _) => "--dest",
+        };
+        return Err(format!("opening without a terminal requires {flags}"));
+    }
+
+    let (name, info_hash) = DownloadTask::describe(&torrent)?;
+    let target = if explicit_target {
+        let host = config::target(host, local)?;
+        config::desktop_target(host.as_deref())?
+    } else {
+        let Some(target) = chooser::choose_target(&name, targets)? else {
+            return Ok(None);
+        };
+        target
+    };
+    let dest = dest.or_else(|| {
+        target
+            .host
+            .is_none()
+            .then(|| saved_destination(&info_hash, None))
+            .flatten()
+    });
+    let dest = match dest {
+        Some(dest) => Some(dest),
+        None => chooser::choose_folder(
+            &name,
+            &chooser::target_label(&target),
+            &target.destinations,
+            folder_default(None, target.host.as_deref()),
+            explicit_target,
+        )?,
+    };
+    Ok(dest.map(|dest| background_request(torrent, Some(dest), target.host)))
+}
+
+fn request_legacy(
+    torrent: PathBuf,
+    is_file: bool,
+    dest: Option<PathBuf>,
+    host: Option<String>,
+) -> Result<Option<(DownloadArgs, Option<String>)>, String> {
+    if dest.is_some() {
+        return Ok(Some(background_request(torrent, dest, host)));
+    }
+    let presets = config::desktop_target(host.as_deref())?.destinations;
+    if presets.is_empty() && is_file {
+        return Ok(Some(background_request(torrent, None, host)));
+    }
+    let (name, info_hash) = DownloadTask::describe(&torrent)?;
+    if host.is_none() && saved_destination(&info_hash, None).is_some() {
+        return Ok(Some(background_request(torrent, None, host)));
+    }
+    let dest = chooser::choose_folder(
+        &name,
+        &legacy_target_label(host.as_deref()),
+        &presets,
+        folder_default(None, host.as_deref()),
+        true,
+    )?;
+    Ok(dest.map(|dest| background_request(torrent, Some(dest), host)))
+}
+
+fn background_request(
+    torrent: PathBuf,
+    dest: Option<PathBuf>,
+    host: Option<String>,
+) -> (DownloadArgs, Option<String>) {
+    (
+        DownloadArgs {
+            torrent,
+            dest,
+            detach: true,
+            origin: if host.is_some() {
+                Origin::RemoteDesktop
+            } else {
+                Origin::Desktop
+            },
+            ..Default::default()
         },
-        ..Default::default()
-    }))
+        host,
+    )
 }
 
 pub fn request_cli(
@@ -75,17 +141,41 @@ pub fn request_cli(
     }
 
     let (name, info_hash) = DownloadTask::describe(&args.torrent)?;
-    let presets = config::named_destinations()?;
+    let presets = config::desktop_target(host)?.destinations;
     let saved = if host.is_none() {
         saved_destination(&info_hash, args.state_dir.clone())
     } else {
         None
     };
-    let Some(dest) = chooser::choose(&name, host, &presets, saved.as_deref())? else {
+    let Some(dest) = chooser::choose_folder(
+        &name,
+        &legacy_target_label(host),
+        &presets,
+        folder_default(saved, host),
+        false,
+    )?
+    else {
         return Ok(None);
     };
     args.dest = Some(dest);
     Ok(Some(args))
+}
+
+fn legacy_target_label(host: Option<&str>) -> String {
+    host.map_or_else(|| "this computer".into(), |host| format!("SSH {host}"))
+}
+
+fn folder_default(saved: Option<PathBuf>, host: Option<&str>) -> Option<(&'static str, PathBuf)> {
+    if let Some(saved) = saved {
+        Some(("Reuse saved folder", saved))
+    } else if host.is_none() {
+        config::destination(false)
+            .ok()
+            .filter(|path| config::valid_desktop_destination(path))
+            .map(|path| ("Use configured folder", path))
+    } else {
+        None
+    }
 }
 
 fn local_source(source: PathBuf) -> Result<PathBuf, String> {
