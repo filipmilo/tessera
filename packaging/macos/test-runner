@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+
+source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+fixture_dir=$(mktemp -d /tmp/tessera-test.XXXXXXXX)
+request_dir=
+trap 'rm -rf "$fixture_dir"; if [ -n "$request_dir" ]; then rm -rf "$request_dir"; fi' EXIT
+
+tessera="$fixture_dir/a tessera \$binary with a quote '
+"
+cat > "$tessera" <<'EOF'
+#!/bin/sh
+printf '%s\000' "$@"
+EOF
+chmod 700 "$tessera"
+
+make_request_directory() {
+    request_dir=$(mktemp -d /tmp/tessera.XXXXXXXX)
+    install -m 700 "$source_dir/run.command" "$request_dir/open.command"
+    printf '%s' "$tessera" > "$request_dir/tessera-path"
+}
+
+check_request() {
+    make_request_directory
+    printf '%s' "$1" > "$request_dir/request"
+    printf '%s\000' open -- "$1" > "$fixture_dir/expected"
+    "$request_dir/open.command" > "$fixture_dir/actual"
+    cmp "$fixture_dir/expected" "$fixture_dir/actual"
+    test ! -e "$request_dir"
+}
+
+check_request 'magnet:?xt=urn:btih:fb731a527a349cc61c6381c37dae97173d1c069d&dn="$(false)"&tr=https://tracker.example/a%26b+c'
+check_request "/tmp/Čačak 'episode \$1.torrent
+
+"
+make_request_directory
+if "$request_dir/open.command" 2>/dev/null; then
+    printf 'The launcher succeeded without a request file.\n' >&2
+    exit 1
+fi
+test ! -e "$request_dir"
+printf 'Verified literal arguments and request cleanup.\n'
