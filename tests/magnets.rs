@@ -29,7 +29,9 @@ const PEER_METADATA_ID: u8 = 42;
 const STATE_DIR: &str = ".local/state/tessera";
 const LIMIT: Duration = Duration::from_secs(20);
 const CHOOSER: &str = "Choose a download folder";
+const TARGET_PROMPT: &str = "Target > ";
 const FOLDER_PROMPT: &str = "Folder > ";
+const PATH_PROMPT: &str = "Path > ";
 
 struct Torrent {
     info: Vec<u8>,
@@ -269,6 +271,21 @@ exec tessera receive
         r#"printf '%s\n' "$@" >> "$HOME/notifications""#,
     );
     remote
+}
+
+fn desktop_profiles(home: &Path) -> PathBuf {
+    desktop(
+        home,
+        json!({"targets": [
+            {"name": "This computer", "destinations": [
+                {"name": "Downloads", "path": home.join("downloads")},
+            ]},
+            {"name": "Home server", "host": "nas", "destinations": [
+                {"name": "Movies", "path": home.join("remote/movies")},
+                {"name": "Anime", "path": home.join("remote/anime")},
+            ]},
+        ]}),
+    )
 }
 
 async fn listener() -> TcpListener {
@@ -678,6 +695,7 @@ fn capture_ssh_request(home: &Path, torrent: &Torrent, destination: &Path) {
     executable(
         &home.join("ssh"),
         r#"
+printf '%s\n' "$@" > "$HOME/ssh-args"
 /bin/cat > "$HOME/ssh-request" || exit 1
 /bin/cat "$HOME/ssh-response"
 "#,
@@ -693,6 +711,186 @@ fn sent_magnet(home: &Path, uri: &str) -> Value {
     assert_eq!(request["length"], body.len());
     assert_eq!(body, uri.as_bytes());
     request["action"]["Magnet"].clone()
+}
+
+#[tokio::test]
+async fn desktop_target_choice_limits_folders_to_the_selected_profile() {
+    let dir = tempdir();
+    let home = dir.path();
+    let torrent = Torrent::fixture();
+    let uri = torrent.magnet(None);
+    let Some(command) = Terminal::command(home, &["open", "--", &uri]) else {
+        return;
+    };
+    let remote = desktop_profiles(home);
+    let destination = remote.join("anime");
+    capture_ssh_request(home, &torrent, &destination);
+
+    let mut terminal = Terminal::spawn(command);
+    terminal.wait_for(TARGET_PROMPT).await;
+    assert!(!String::from_utf8_lossy(&terminal.transcript).contains(FOLDER_PROMPT));
+    assert!(!home.join("ssh-args").exists());
+    terminal.enter(b"2\n").await;
+    terminal.wait_for(FOLDER_PROMPT).await;
+    assert!(!home.join("ssh-args").exists());
+    terminal.enter(b"2\n").await;
+    let transcript = success(terminal.finish().await);
+    for expected in [
+        "Choose a download target".into(),
+        "1) This computer".into(),
+        "2) Home server (nas)".into(),
+        format!("1) Movies - {}", remote.join("movies").display()),
+        format!("2) Anime - {}", destination.display()),
+        "3) Custom path".into(),
+    ] {
+        assert!(transcript.contains(&expected), "{transcript}");
+    }
+    assert!(!transcript.contains("Downloads - "), "{transcript}");
+    let ssh_args = fs::read_to_string(home.join("ssh-args")).unwrap();
+    assert!(ssh_args.lines().any(|arg| arg == "nas"), "{ssh_args}");
+    assert_eq!(sent_magnet(home, &uri)["dest"], json!(destination));
+    assert!(!home.join(STATE_DIR).exists());
+}
+
+#[tokio::test]
+async fn desktop_local_target_starts_a_worker_in_the_selected_folder() {
+    let dir = tempdir();
+    let home = dir.path();
+    let file = "fixture.torrent";
+    let Some(command) = Terminal::command(home, &["open", "--", file]) else {
+        return;
+    };
+    let remote = desktop_profiles(home);
+    let destination = home.join("downloads");
+    let torrent = Torrent::fixture();
+    let (peer, tracker_url, tracker) = network().await;
+    fs::write(home.join(file), torrent.metainfo(&tracker_url)).unwrap();
+
+    let mut terminal = Terminal::spawn(command);
+    terminal.wait_for(TARGET_PROMPT).await;
+    terminal.enter(b"1\n").await;
+    terminal.wait_for(FOLDER_PROMPT).await;
+    terminal.enter(b"1\n").await;
+    let transcript = success(terminal.finish().await);
+    assert!(
+        transcript.contains(&format!("1) Downloads - {}", destination.display())),
+        "{transcript}"
+    );
+    assert!(!transcript.contains("Movies - "), "{transcript}");
+    within(send_payload(&peer, torrent.hash, &[0, 1])).await;
+    let completed = wait_for_state(home, "completed").await;
+    assert_eq!(completed["destination"], json!(destination));
+    wait_for_worker(home, &torrent).await;
+    assert!(!home.join("ssh-args").exists());
+    assert!(!remote.join(STATE_DIR).exists());
+    tracker.abort();
+}
+
+#[tokio::test]
+async fn desktop_profile_flags_skip_their_corresponding_prompts() {
+    let dir = tempdir();
+    let home = dir.path();
+    let torrent = Torrent::fixture();
+    let uri = torrent.magnet(None);
+    let remote = desktop_profiles(home);
+    let destination = remote.join("owner's files");
+    let explicit = destination.to_str().unwrap();
+    capture_ssh_request(home, &torrent, &destination);
+
+    let Some(command) = Terminal::command(home, &["--local", "open", "--", &uri]) else {
+        return;
+    };
+    let mut terminal = Terminal::spawn(command);
+    terminal.wait_for(FOLDER_PROMPT).await;
+    terminal.enter(b"q\n").await;
+    let transcript = success(terminal.finish().await);
+    assert!(!transcript.contains(TARGET_PROMPT), "{transcript}");
+    assert!(transcript.contains("1) Downloads - "), "{transcript}");
+    assert!(!home.join("ssh-args").exists());
+
+    let command = Terminal::command(home, &["--host", "nas", "open", "--", &uri]).unwrap();
+    let mut terminal = Terminal::spawn(command);
+    terminal.wait_for(FOLDER_PROMPT).await;
+    terminal.enter(b"3\n").await;
+    terminal.wait_for(PATH_PROMPT).await;
+    assert!(!home.join("ssh-args").exists());
+    terminal.enter(format!("{explicit}\n").as_bytes()).await;
+    let transcript = success(terminal.finish().await);
+    assert!(!transcript.contains(TARGET_PROMPT), "{transcript}");
+    assert!(transcript.contains("1) Movies - "), "{transcript}");
+    assert_eq!(sent_magnet(home, &uri)["dest"], json!(destination));
+    fs::remove_file(home.join("ssh-request")).unwrap();
+
+    let command = Terminal::command(home, &["open", "--dest", explicit, "--", &uri]).unwrap();
+    let mut terminal = Terminal::spawn(command);
+    terminal.wait_for(TARGET_PROMPT).await;
+    terminal.enter(b"2\n").await;
+    let transcript = success(terminal.finish().await);
+    assert!(!transcript.contains(CHOOSER), "{transcript}");
+    assert_eq!(sent_magnet(home, &uri)["dest"], json!(destination));
+}
+
+#[tokio::test]
+async fn desktop_profile_cancellation_at_any_prompt_starts_nothing() {
+    let dir = tempdir();
+    let home = dir.path();
+    let remote = desktop_profiles(home);
+    let uri = Torrent::fixture().magnet(None);
+
+    let choices = [(TARGET_PROMPT, b"2\n"), (FOLDER_PROMPT, b"3\n")];
+    for (index, prompt) in [TARGET_PROMPT, FOLDER_PROMPT, PATH_PROMPT]
+        .into_iter()
+        .enumerate()
+    {
+        for input in [&b"q\n"[..], &b"\x04"[..]] {
+            let Some(command) = Terminal::command(home, &["open", "--", &uri]) else {
+                return;
+            };
+            let mut terminal = Terminal::spawn(command);
+            for (prompt, choice) in &choices[..index] {
+                terminal.wait_for(prompt).await;
+                terminal.enter(*choice).await;
+            }
+            terminal.wait_for(prompt).await;
+            terminal.enter(input).await;
+            let transcript = success(terminal.finish().await);
+            assert!(transcript.contains("Download canceled"), "{transcript}");
+        }
+    }
+    assert!(!home.join("ssh-args").exists());
+    assert!(!home.join("notifications").exists());
+    assert!(!home.join(STATE_DIR).exists());
+    assert!(!remote.join(STATE_DIR).exists());
+}
+
+#[tokio::test]
+async fn desktop_profiles_require_an_explicit_target_and_folder_without_a_terminal() {
+    let dir = tempdir();
+    let home = dir.path();
+    let torrent = Torrent::fixture();
+    let uri = torrent.magnet(None);
+    let remote = desktop_profiles(home);
+    let destination = remote.join("movies");
+    let explicit = destination.to_str().unwrap();
+
+    for (args, flags) in [
+        (vec!["open", &uri], "--local or --host, and --dest"),
+        (vec!["open", "--dest", explicit, &uri], "--local or --host"),
+        (vec!["--host", "nas", "open", &uri], "--dest"),
+    ] {
+        let result = output(cli(home).args(args)).await;
+        assert!(!result.status.success(), "{result:?}");
+        assert!(result.stdout.is_empty(), "{result:?}");
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains(flags), "{error}");
+    }
+    assert!(!home.join("ssh-args").exists());
+    assert!(!home.join(STATE_DIR).exists());
+    assert!(!remote.join(STATE_DIR).exists());
+
+    capture_ssh_request(home, &torrent, &destination);
+    run(cli(home).args(["--host", "nas", "open", "--dest", explicit, &uri])).await;
+    assert_eq!(sent_magnet(home, &uri)["dest"], json!(destination));
 }
 
 #[tokio::test]
