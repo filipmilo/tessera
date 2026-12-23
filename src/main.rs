@@ -3,7 +3,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::Parser;
 
@@ -11,7 +11,7 @@ use cli::{
     APP_NAME, Cli, Command, DownloadArgs, RunMode, StatusArgs, run_mode, state_dir_from_env,
 };
 use protocol::{
-    download_task::{DownloadTask, RunningDownload},
+    download_task::{DownloadTask, LockedDownload, RunningDownload},
     hub::Hub,
 };
 
@@ -25,6 +25,9 @@ mod protocol;
 mod remote;
 mod status;
 mod tui;
+
+const HANDOVER_LIMIT: Duration = Duration::from_secs(5);
+const HANDOVER_POLL: Duration = Duration::from_millis(50);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -98,6 +101,54 @@ fn show_status(args: StatusArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+enum Claim {
+    Locked(Box<LockedDownload>),
+    Active(detach::Started),
+}
+
+async fn claim(args: &DownloadArgs, state_dir: &Path) -> Result<Claim, String> {
+    let deadline = Instant::now() + HANDOVER_LIMIT;
+    let may_wait = args.origin != cli::Origin::Cli && detach::startup_ack_requested();
+
+    loop {
+        match DownloadTask::lock(&args.torrent, state_dir) {
+            Ok(locked) => return Ok(Claim::Locked(Box::new(locked))),
+            Err(error) if !may_wait || error.kind() != io::ErrorKind::WouldBlock => {
+                return Err(error.to_string());
+            }
+            Err(_) => {}
+        }
+        if let Some(started) = active_download(&args.torrent, state_dir)? {
+            return Ok(Claim::Active(started));
+        }
+        if Instant::now() >= deadline {
+            return Err("another launch is in progress, check status shortly".into());
+        }
+        tokio::time::sleep(HANDOVER_POLL).await;
+    }
+}
+
+fn active_download(torrent: &Path, state_dir: &Path) -> Result<Option<detach::Started>, String> {
+    let (name, info_hash) = DownloadTask::describe(torrent)?;
+    let paths = protocol::state::StatePaths::new(state_dir, &info_hash);
+
+    Ok(protocol::state::load(&paths.json)?
+        .filter(|state| {
+            state.info_hash == info_hash
+                && state.name == name
+                && status::shown(state, SystemTime::now()) == status::Shown::Downloading
+        })
+        .and_then(|state| {
+            Some(detach::Started {
+                outcome: detach::Startup::Active,
+                pid: state.pid?,
+                destination: state.destination,
+                name,
+                info_hash,
+            })
+        }))
+}
+
 async fn download(
     mut args: DownloadArgs,
     staged: Option<tempfile::NamedTempFile>,
@@ -123,34 +174,12 @@ async fn download(
             return Ok(ExitCode::SUCCESS);
         }
     };
-    let locked = match DownloadTask::lock(&args.torrent, &state_dir) {
-        Ok(locked) => locked,
-        Err(e)
-            if args.origin != cli::Origin::Cli
-                && e.kind() == io::ErrorKind::WouldBlock
-                && detach::startup_ack_requested() =>
-        {
-            let (name, info_hash) = DownloadTask::describe(&args.torrent)?;
-            let paths = protocol::state::StatePaths::new(&state_dir, &info_hash);
-            let pending = "another launch is in progress, check status shortly";
-            let state = protocol::state::load(&paths.json)?
-                .filter(|state| {
-                    state.info_hash == info_hash
-                        && state.name == name
-                        && status::shown(state, SystemTime::now()) == status::Shown::Downloading
-                })
-                .ok_or(pending)?;
-            let started = detach::Started {
-                outcome: detach::Startup::Active,
-                name,
-                info_hash,
-                pid: state.pid.ok_or(pending)?,
-                destination: state.destination,
-            };
+    let locked = match claim(&args, &state_dir).await? {
+        Claim::Locked(locked) => *locked,
+        Claim::Active(started) => {
             detach::acknowledge_start(&started)?;
             return Ok(ExitCode::SUCCESS);
         }
-        Err(e) => return Err(e.to_string()),
     };
     drop(staged);
     let _log_guard = init_logging(log_path.as_deref())?;
