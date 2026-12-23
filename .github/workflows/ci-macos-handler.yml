@@ -1,0 +1,40 @@
+name: macOS handler
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - packaging/macos/**
+      - .github/workflows/ci-macos-handler.yml
+  push:
+    branches: [main]
+    paths:
+      - packaging/macos/**
+      - .github/workflows/ci-macos-handler.yml
+
+permissions:
+  contents: read
+
+jobs:
+  handler:
+    runs-on: macos-26-intel
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compile, install and verify the handler
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/tessera-handler.XXXXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          test_home="$scratch/home with spaces"
+          mkdir "$test_home"
+          HOME="$test_home" ./packaging/macos/install-handler /usr/bin/true
+          app="$test_home/Applications/Tessera Terminal.app"
+          plist="$app/Contents/Info.plist"
+          /usr/bin/codesign --verify "$app"
+          test "$(/usr/bin/plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw -o - "$plist")" = magnet
+          test "$(/usr/bin/plutil -extract CFBundleDocumentTypes.0.LSItemContentTypes.0 raw -o - "$plist")" = org.bittorrent.torrent
+          cmp ./packaging/macos/run.command "$app/Contents/Resources/run.command"
+      - name: Verify launcher argument forwarding and cleanup
+        run: ./packaging/macos/test-runner
