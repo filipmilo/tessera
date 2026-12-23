@@ -458,7 +458,12 @@ impl ConnectionManager {
                 outcome = failure;
             }
         }
-        outcome
+
+        if outcome == Outcome::Stopped && self.bitfield.is_completed() {
+            Outcome::Completed
+        } else {
+            outcome
+        }
     }
 
     fn handle_message(&mut self, message: ManagerMessage) -> Option<Outcome> {
@@ -1518,7 +1523,7 @@ mod tests {
         let gate = std::sync::Mutex::new(gate);
         let write = manager.write_piece.clone();
         manager.write_piece = Arc::new(move |index, piece: &[u8]| {
-            entered_tx.send(index).unwrap();
+            let _ = entered_tx.send(index);
             let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
             write(index, piece)
         });
@@ -1625,6 +1630,29 @@ mod tests {
             &info,
             Some(checkpoint)
         ));
+    }
+
+    #[tokio::test]
+    async fn stopping_during_the_final_write_completes_the_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 1, shutdown);
+        let _requests = add_peer(&mut manager, "a", &[0]);
+        let mut writes = block_writes(&mut manager);
+        let messages = manager.tx.clone();
+        let download = run(manager);
+
+        messages.send(piece_from("a", 0, b"x")).await.unwrap();
+        writes.entered.recv().await.unwrap();
+        shutdown_tx.send(true).unwrap();
+        writes.release();
+
+        assert_eq!(download.await.unwrap(), Outcome::Completed);
+        let saved = saved_state(dir.path());
+        assert_eq!(
+            (saved.status, saved.have.as_str()),
+            (Status::Completed, "80")
+        );
     }
 
     #[tokio::test]
