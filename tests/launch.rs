@@ -290,6 +290,38 @@ fn desktop_requires_destination_and_protects_occupied_output() {
 }
 
 #[test]
+fn desktop_reopen_waits_for_a_finishing_launch_to_let_go() {
+    let dir = tempdir().unwrap();
+    let h = dir.path();
+    fixture(h);
+    completed(h, "out");
+    success(
+        cli(h)
+            .args([
+                "download",
+                "sample file.torrent",
+                "--headless",
+                "--recheck",
+                "--dest",
+                "out",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let lock = fs::File::open(h.join(format!(".local/state/tessera/{HASH}.lock"))).unwrap();
+    lock.try_lock().unwrap();
+    let finishing = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        drop(lock);
+    });
+
+    let text = success(open(h));
+
+    assert!(text.contains("Already downloaded"), "{text}");
+    finishing.join().unwrap();
+}
+
+#[test]
 fn desktop_remote_reopens_on_server_and_reports_here() {
     let dir = pair();
     let h = dir.path();
