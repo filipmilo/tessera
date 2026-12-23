@@ -26,7 +26,7 @@ use super::{
     storage::Storage,
     tracker::{Peer, PeerInfo},
     tracker_tiers::TrackerTiers,
-    utils::sha1,
+    utils::{hex, sha1},
 };
 
 #[derive(Debug, Clone)]
@@ -88,7 +88,8 @@ pub enum ManagerMessage {
     ConnectionFailed(String),
     Disconnected(String),
     PieceRecieved(String, u32, Vec<u8>),
-    PiecesAvailable(String, Vec<u32>),
+    PieceAvailable(String, u32),
+    BitfieldReceived(String, Bitfield),
     ChokeState(String, bool),
 }
 
@@ -101,7 +102,7 @@ pub(super) struct Swarm<'a> {
 
 #[derive(Debug)]
 pub struct ConnectionManager {
-    piece_hashes: Vec<String>,
+    piece_hashes: Vec<[u8; 20]>,
     bitfield: Bitfield,
     state: StateRecorder,
     throughput: Throughput,
@@ -122,7 +123,7 @@ pub struct ConnectionManager {
     progress_tx: mpsc::UnboundedSender<ProgressEvent>,
 
     piece_availability: PieceSelection,
-    requested_pieces: HashSet<u32>,
+    requested_pieces: Bitfield,
     piece_owners: HashMap<u32, HashSet<String>>,
     end_game: bool,
 }
@@ -130,7 +131,7 @@ pub struct ConnectionManager {
 impl ConnectionManager {
     pub(super) fn new(
         swarm: Swarm<'_>,
-        piece_hashes: Vec<String>,
+        piece_hashes: Vec<[u8; 20]>,
         storage: Storage,
         progress_tx: mpsc::UnboundedSender<ProgressEvent>,
         have: Bitfield,
@@ -157,7 +158,8 @@ impl ConnectionManager {
             tx.clone(),
         ));
 
-        let piece_availability = PieceSelection::with_downloaded(piece_hashes.len(), have.count());
+        let piece_count = piece_hashes.len();
+        let piece_availability = PieceSelection::with_downloaded(piece_count, have.count());
 
         ConnectionManager {
             rx,
@@ -176,7 +178,7 @@ impl ConnectionManager {
             roster: Roster::from(peers),
             connections: HashMap::new(),
             piece_availability,
-            requested_pieces: HashSet::new(),
+            requested_pieces: Bitfield::new(piece_count),
             piece_owners: HashMap::new(),
             end_game: false,
         }
@@ -371,29 +373,13 @@ impl ConnectionManager {
 
                 None
             }
-            ManagerMessage::PiecesAvailable(peer_ip, pieces) => {
-                let conn = self.connections.get_mut(&peer_ip)?;
+            ManagerMessage::PieceAvailable(peer_ip, piece) => {
+                self.record_announcement(&peer_ip, std::iter::once(piece));
 
-                // A `Have` only nudges the piece count by one, and arrives once per
-                // piece per peer. Only the first announcement adds a table row.
-                let joined_the_swarm = conn.available_pieces.is_empty();
-
-                // Counted once per peer per piece, so losing the peer can take
-                // exactly as much back off again.
-                let fresh = pieces
-                    .into_iter()
-                    .filter(|piece| conn.available_pieces.insert(*piece))
-                    .collect::<Vec<u32>>();
-
-                for piece in fresh {
-                    self.piece_availability.increment_piece(piece as usize);
-                }
-
-                self.fill_request_slots();
-
-                if joined_the_swarm {
-                    self.publish_peers();
-                }
+                None
+            }
+            ManagerMessage::BitfieldReceived(peer_ip, offered) => {
+                self.record_announcement(&peer_ip, offered.pieces());
 
                 None
             }
@@ -412,14 +398,14 @@ impl ConnectionManager {
                     return None;
                 }
 
-                let (_, hex_hash) = sha1(&piece);
+                let digest = sha1(&piece);
 
-                if self.piece_hashes[index as usize] != hex_hash {
+                if self.piece_hashes[index as usize] != digest {
                     tracing::info!(
                         "Piece Hash Validation Failed -> {}: {} != {}, discarding and re-requesting",
                         index,
-                        self.piece_hashes[index as usize],
-                        hex_hash
+                        hex(&self.piece_hashes[index as usize]),
+                        hex(&digest)
                     );
 
                     let _ = self.progress_tx.send(ProgressEvent::HashMismatch { index });
@@ -439,7 +425,7 @@ impl ConnectionManager {
 
                 self.verified_bytes += piece.len() as u64;
                 self.bitfield.set_downloaded(index as usize);
-                self.requested_pieces.remove(&index);
+                self.requested_pieces.remove(index);
                 self.piece_availability.increment_download_count();
                 self.finalize_piece(index, &from);
                 let _ = self.progress_tx.send(ProgressEvent::PieceDownloaded);
@@ -460,6 +446,28 @@ impl ConnectionManager {
         let _ = self
             .progress_tx
             .send(ProgressEvent::Peers(self.roster.rows(&self.connections)));
+    }
+
+    fn record_announcement(&mut self, address: &str, pieces: impl Iterator<Item = u32>) {
+        let Some(conn) = self.connections.get_mut(address) else {
+            return;
+        };
+
+        // A `Have` only nudges the piece count by one, and arrives once per
+        // piece per peer. Only the first announcement adds a table row.
+        let joined_the_swarm = conn.available_pieces.count() == 0;
+
+        // Counted once per peer per piece, so losing the peer can take
+        // exactly as much back off again.
+        pieces
+            .filter(|piece| conn.available_pieces.insert(*piece))
+            .for_each(|piece| self.piece_availability.increment_piece(piece as usize));
+
+        self.fill_request_slots();
+
+        if joined_the_swarm {
+            self.publish_peers();
+        }
     }
 
     // Every idle peer gets something to do, and each is given the rarest piece
@@ -504,8 +512,8 @@ impl ConnectionManager {
             return;
         };
 
-        for piece in &conn.available_pieces {
-            self.piece_availability.decrement_piece(*piece as usize);
+        for piece in conn.available_pieces.pieces() {
+            self.piece_availability.decrement_piece(piece as usize);
         }
 
         self.release_requests(address);
@@ -515,7 +523,7 @@ impl ConnectionManager {
         self.piece_owners.retain(|index, owners| {
             owners.remove(address);
             if owners.is_empty() {
-                self.requested_pieces.remove(index);
+                self.requested_pieces.remove(*index);
             }
             !owners.is_empty()
         });
@@ -525,7 +533,7 @@ impl ConnectionManager {
     // asked for it too, it goes back on the wanted list to be reassigned.
     fn abandon_request(&mut self, index: u32, address: &str) {
         let Some(owners) = self.piece_owners.get_mut(&index) else {
-            self.requested_pieces.remove(&index);
+            self.requested_pieces.remove(index);
             return;
         };
 
@@ -533,7 +541,7 @@ impl ConnectionManager {
 
         if owners.is_empty() {
             self.piece_owners.remove(&index);
-            self.requested_pieces.remove(&index);
+            self.requested_pieces.remove(index);
         }
     }
 
@@ -575,31 +583,23 @@ impl ConnectionManager {
             .insert(address.to_string());
     }
 
-    fn missing_pieces(&self) -> impl Iterator<Item = u32> {
-        (0..self.piece_hashes.len() as u32).filter(|index| !self.bitfield.check_piece(*index))
-    }
-
     // BEP 3 starts end game once every missing piece is spoken for. That alone
     // can never fire if the last pieces are held only by peers that have us
     // choked, so a small enough remainder starts it too and the tail of a
     // download cannot sit idle waiting for an assignment it will never get.
     fn should_enter_end_game(&self) -> bool {
-        let missing = self.missing_pieces().count();
+        let missing = self.piece_hashes.len() - self.bitfield.count();
+        let all_spoken_for =
+            self.bitfield.count_union(&self.requested_pieces) == self.piece_hashes.len();
 
-        let unassigned = self
-            .missing_pieces()
-            .filter(|index| !self.requested_pieces.contains(index))
-            .count();
-
-        missing > 0 && (unassigned == 0 || missing <= END_GAME_PIECE_THRESHOLD)
+        missing > 0 && (all_spoken_for || missing <= END_GAME_PIECE_THRESHOLD)
     }
 
     fn end_game_piece_for(&self, conn: &ConnectionHandle) -> Option<u32> {
         let cap = end_game_owner_cap(self.dialer.layout.piece_size(0));
 
         conn.available_pieces
-            .iter()
-            .copied()
+            .pieces()
             .filter(|index| !self.bitfield.check_piece(*index))
             .filter_map(|index| {
                 let owners = self.piece_owners.get(&index);
@@ -716,7 +716,7 @@ mod tests {
                     vec![vec!["http://127.0.0.1:1".into()]],
                 ),
             },
-            vec![sha1(b"x").1],
+            vec![sha1(b"x")],
             storage,
             progress_tx,
             Bitfield::new(1),
@@ -836,7 +836,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_shutdown_tx, shutdown) = watch::channel(false);
         let (mut manager, progress) = manager_with_blocked_checkpoint(dir.path(), shutdown);
-        manager.piece_hashes[0] = sha1(b"xy").1;
+        manager.piece_hashes[0] = sha1(b"xy");
         queue_piece(&mut manager, b"xy");
 
         let outcome = manager.download().await;
@@ -859,7 +859,7 @@ mod tests {
                 current_piece: None,
                 pending_bytes: Default::default(),
                 in_flight_bytes: 0,
-                available_pieces: HashSet::from([0]),
+                available_pieces: Bitfield::from(vec![0x80], manager.piece_hashes.len()),
                 tx,
             },
         );
@@ -869,8 +869,9 @@ mod tests {
     fn manager_with_pieces(dir: &Path, count: usize, piece_length: u64) -> ConnectionManager {
         let (_, shutdown) = watch::channel(false);
         let (mut manager, _) = manager_with_blocked_checkpoint(dir, shutdown);
-        manager.piece_hashes = vec![sha1(b"x").1; count];
+        manager.piece_hashes = vec![sha1(b"x"); count];
         manager.bitfield = Bitfield::new(count);
+        manager.requested_pieces = Bitfield::new(count);
         manager.piece_availability = PieceSelection::with_downloaded(count, 0);
         manager.dialer = Dialer::new(
             PieceLayout::new(piece_length, piece_length * count as u64),
@@ -879,6 +880,15 @@ mod tests {
         );
         manager.end_game = true;
         manager
+    }
+
+    fn holding(pieces: &[u32], piece_count: usize) -> Bitfield {
+        pieces
+            .iter()
+            .fold(Bitfield::new(piece_count), |mut field, &index| {
+                field.insert(index);
+                field
+            })
     }
 
     fn add_peer(
@@ -896,7 +906,7 @@ mod tests {
                 current_piece: None,
                 pending_bytes: Default::default(),
                 in_flight_bytes: 0,
-                available_pieces: pieces.iter().copied().collect(),
+                available_pieces: holding(pieces, manager.piece_hashes.len()),
                 tx,
             },
         );
@@ -989,7 +999,7 @@ mod tests {
             .connections
             .get_mut("loser")
             .unwrap()
-            .available_pieces = HashSet::from([0, 1]);
+            .available_pieces = holding(&[0, 1], manager.piece_hashes.len());
 
         manager.handle_message(ManagerMessage::PieceRecieved(
             "winner".into(),
@@ -1012,7 +1022,7 @@ mod tests {
             .connections
             .get_mut("loser")
             .unwrap()
-            .available_pieces = HashSet::from([0, 1, 2]);
+            .available_pieces = holding(&[0, 1, 2], manager.piece_hashes.len());
         let copy = |from: &str| ManagerMessage::PieceRecieved(from.into(), 0, b"x".to_vec());
         manager.handle_message(copy("winner"));
         assert_eq!(requested(&mut loser), vec![0, 1]);
@@ -1037,7 +1047,8 @@ mod tests {
             let mut stayer = add_peer(&mut manager, "b", &[0]);
             manager.fill_request_slots();
             assert_eq!(requested(&mut stayer), vec![0]);
-            manager.connections.get_mut("b").unwrap().available_pieces = HashSet::from([0, 1]);
+            manager.connections.get_mut("b").unwrap().available_pieces =
+                holding(&[0, 1], manager.piece_hashes.len());
 
             manager.handle_message(departure);
 
@@ -1045,6 +1056,108 @@ mod tests {
             manager.handle_message(ManagerMessage::PieceRecieved("b".into(), 0, b"x".to_vec()));
             assert_eq!(requested(&mut stayer), vec![1]);
         }
+    }
+
+    fn manager_before_end_game(dir: &Path, piece_count: usize) -> ConnectionManager {
+        let (_, shutdown) = watch::channel(false);
+        let (mut manager, _) = manager_with_blocked_checkpoint(dir, shutdown);
+        manager.piece_hashes = vec![[0; 20]; piece_count];
+        manager.bitfield = Bitfield::new(piece_count);
+        manager.requested_pieces = Bitfield::new(piece_count);
+        manager.piece_availability = PieceSelection::with_downloaded(piece_count, 0);
+        manager
+    }
+
+    fn add_silent_peer(manager: &mut ConnectionManager, address: &str) {
+        let (tx, _) = mpsc::channel(1);
+        manager.connections.insert(
+            address.to_string(),
+            ConnectionHandle {
+                address: address.to_string(),
+                choked: true,
+                is_downloading: false,
+                current_piece: None,
+                pending_bytes: Default::default(),
+                in_flight_bytes: 0,
+                available_pieces: Bitfield::new(manager.piece_hashes.len()),
+                tx,
+            },
+        );
+    }
+
+    fn availability(counts: &[u32]) -> PieceSelection {
+        let mut selection = PieceSelection::with_downloaded(counts.len(), 0);
+        counts.iter().enumerate().for_each(|(index, &count)| {
+            (0..count).for_each(|_| selection.increment_piece(index));
+        });
+        selection
+    }
+
+    #[tokio::test]
+    async fn each_peer_counts_once_per_piece_and_takes_it_back_when_it_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_before_end_game(dir.path(), 4);
+        add_silent_peer(&mut manager, "a");
+        add_silent_peer(&mut manager, "b");
+        let bitfield = |byte| Bitfield::from(vec![byte], 4);
+
+        [
+            ManagerMessage::BitfieldReceived("a".into(), bitfield(0b1100_1111)),
+            ManagerMessage::PieceAvailable("a".into(), 0),
+            ManagerMessage::PieceAvailable("a".into(), 2),
+            ManagerMessage::BitfieldReceived("a".into(), bitfield(0b1010_0000)),
+            ManagerMessage::PieceAvailable("b".into(), 0),
+        ]
+        .into_iter()
+        .for_each(|message| {
+            manager.handle_message(message);
+        });
+
+        assert_eq!(manager.piece_availability, availability(&[2, 1, 1, 0]));
+        assert_eq!(manager.connections["a"].available_pieces.count(), 3);
+
+        manager.handle_message(ManagerMessage::Disconnected("a".into()));
+
+        assert_eq!(manager.piece_availability, availability(&[1, 0, 0, 0]));
+    }
+
+    #[tokio::test]
+    async fn a_have_for_a_piece_the_torrent_lacks_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_before_end_game(dir.path(), 4);
+        add_silent_peer(&mut manager, "a");
+
+        manager.handle_message(ManagerMessage::PieceAvailable("a".into(), 4));
+        manager.handle_message(ManagerMessage::PieceAvailable("a".into(), u32::MAX));
+
+        assert_eq!(manager.connections["a"].available_pieces.count(), 0);
+        assert_eq!(manager.piece_availability, availability(&[0; 4]));
+    }
+
+    #[tokio::test]
+    async fn end_game_starts_when_all_is_spoken_for_or_little_remains() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_before_end_game(dir.path(), 20);
+        assert!(!manager.should_enter_end_game());
+
+        (0..10).for_each(|index| manager.bitfield.set_downloaded(index));
+        (10..19).for_each(|index| {
+            manager.requested_pieces.insert(index);
+        });
+        assert!(!manager.should_enter_end_game());
+
+        manager.requested_pieces.insert(19);
+        assert!(manager.should_enter_end_game());
+
+        manager.requested_pieces = Bitfield::new(20);
+        (10..14).for_each(|index| manager.bitfield.set_downloaded(index));
+        assert!(!manager.should_enter_end_game());
+
+        manager.bitfield.set_downloaded(14);
+        assert!(manager.should_enter_end_game());
+
+        (15..20).for_each(|index| manager.bitfield.set_downloaded(index));
+        assert!(!manager.should_enter_end_game());
     }
 
     fn queue_piece(manager: &mut ConnectionManager, piece: &[u8]) {
