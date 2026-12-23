@@ -112,7 +112,7 @@ Create `~/.config/tessera/config.json` on the machine where you run commands. If
 }
 ```
 
-With this setting, `download`, `open`, `status`, `attach` and `stop` default to the SSH alias `nas`. Use `--local` for this computer or `--host user@server` to select another machine for one command. Changing the default leaves existing jobs and data on their original machine.
+With this setting, `download`, `status`, `attach` and `stop` default to the SSH alias `nas`. Use `--local` for this computer or `--host user@server` to select another machine for one command. Changing the default leaves existing jobs and data on their original machine.
 
 Each machine uses its own `dest`. Set it to an absolute path or one beginning with `~/`. For example, put the following in the SSH user's config on the server.
 
@@ -122,7 +122,7 @@ Each machine uses its own `dest`. Set it to an absolute path or one beginning wi
 }
 ```
 
-For named folders, add a `destinations` map to `config.json` on the machine where you run Tessera. Each value is an absolute path on the selected download target. For this example, `nas` is the launcher's default SSH host.
+If you omit `targets`, use a top-level `destinations` map for named folders on the default target. Each value is an absolute path on that machine. For this example, `nas` is the launcher's default SSH host.
 
 ```json
 {
@@ -180,20 +180,54 @@ xdg-mime query default x-scheme-handler/magnet
 
 The installer writes `tessera.desktop`, plus `tessera-magnet.desktop` when requested, under `$XDG_DATA_HOME/applications` (default `~/.local/share/applications`). The entries set `Terminal=true` and invoke `tessera open` using the recorded executable path. Rerun the appropriate installer command if you move the binary. Open a saved `.torrent` in the file manager or click a magnet link in your browser and accept its prompt to open Tessera. Saving a `.torrent` leaves it idle until you open it.
 
+### Choose desktop targets and folders
+
+Add a `targets` list to `config.json` on the computer where you open torrents and magnet links. Each entry needs a display `name`. Omit `host` for this computer or set it to an SSH alias or `user@hostname`. List each machine once and give each folder within a target a distinct name. The menus follow the order in the file.
+
+```json
+{
+  "targets": [
+    {
+      "name": "This computer",
+      "destinations": [
+        { "name": "Downloads", "path": "/home/alex/Downloads" },
+        { "name": "Videos", "path": "/home/alex/Videos" }
+      ]
+    },
+    {
+      "name": "Home server",
+      "host": "tessera",
+      "destinations": [
+        { "name": "Movies", "path": "/srv/media/Movies" },
+        { "name": "Shows", "path": "/srv/media/Shows" },
+        { "name": "Anime", "path": "/srv/media/Anime" },
+        { "name": "Oldies", "path": "/srv/media/Oldies" }
+      ]
+    }
+  ]
+}
+```
+
+Replace `/home/alex` with your local home directory, for example `/Users/alex` on macOS. Use the actual absolute paths on your server and replace the SSH alias `tessera` if needed. You can omit a target's `destinations` to enter paths by hand. Interactive `download` commands for magnet links use the presets for the selected machine.
+
 ### Use the desktop launch command in a terminal
 
-`open` starts a background worker after any folder prompt. It prompts for magnets and for `.torrent` files when named folders are configured. A `.torrent` file without named folders uses the target's configured `dest`. Pass `open --dest` with an absolute path on the target to skip the prompt, including when running without a terminal.
+With `targets` configured, open a `.torrent` file or magnet link from your desktop or run `tessera open -- "$MAGNET"`. Enter the number for **This computer** or **Home server (tessera)**, then choose one of that machine's folders. Type an absolute path directly or select **Custom path** to enter one. Press **Enter** to accept a default when listed. Type `q` and press Enter or use Ctrl+D at any prompt to cancel before a worker starts.
 
-The launcher reports startup, duplicate launches and errors. When a desktop notification service is available, local workers also send completion or failure notifications. Use `status` or `attach` on the same target to monitor progress.
+Use `--local` or `--host` to skip the target prompt. Use `--dest` with an absolute path to skip the folder prompt. With `targets` configured, running `open` without a terminal requires both a target flag and `--dest`.
 
 ```sh
 tessera --local open --dest "$DEST" -- "$MAGNET"
-tessera --host nas open -- "$MAGNET"
-tessera --host nas status
-tessera --host nas attach
+tessera --host tessera open --dest /srv/media/Movies -- "$MAGNET"
+tessera --host tessera status
+tessera --host tessera attach
 ```
 
-A desktop reopen on the same target keeps the saved folder. A local desktop reopen with a saved destination skips the prompt. An SSH reopen can still prompt for a folder, and the remote worker uses the saved folder. Tessera checks existing files before resuming. If files are missing, replaced or resized, inspect them before resuming. Older state files without an output identity still load. To resume an incomplete download from an older version, verify the path and run `tessera download "$TORRENT" --dest "$DEST" --recheck` on the correct target. A fresh desktop open refuses an occupied output file or top-level directory. For a different location, choose an empty folder with `download --dest`. Manual downloads may resize existing files.
+If you omit `targets`, `open` uses the top-level `host` or runs locally when `host` is absent. It asks for a folder for magnets and for `.torrent` files when the selected machine has named folders. A `.torrent` file without named folders uses the target's configured `dest`. When running without a terminal, supply `--dest` for launches that would ask for a folder.
+
+`open` starts a background worker and reports startup, duplicate launches and errors. When a desktop notification service is available, local workers also send completion or failure notifications. Use `status` or `attach` on the same target to monitor progress.
+
+A desktop reopen on the same target keeps the saved folder. A local reopen skips the folder prompt when Tessera finds a saved destination. An SSH reopen can still prompt for a folder, and the remote worker uses the saved folder. Tessera checks existing files before resuming. If files are missing, replaced or resized, inspect them before resuming. Older state files without an output identity still load. To resume an incomplete download from an older version, verify the path and run `tessera download "$TORRENT" --dest "$DEST" --recheck` on the correct target. A fresh desktop open refuses an occupied output file or top-level directory. For a different location, choose an empty folder with `download --dest`. Manual downloads may resize existing files.
 
 ### Open torrents and magnet links on macOS
 
@@ -265,7 +299,7 @@ Arguments:
   <TORRENT>  Local path to a .torrent file or a BitTorrent v1 magnet URI
 
 Options:
-  -d, --dest <DIR>   Use an absolute output directory on the target and skip the terminal prompt
+  -d, --dest <DIR>   Use an absolute output directory on the target and skip the folder prompt
       --host <HOST>  Run on an SSH host instead of the configured target
       --local        Run on this machine, ignoring the configured host
   -h, --help         Print help
