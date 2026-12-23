@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::mpsc,
     time::Instant,
@@ -23,6 +24,7 @@ use super::{
 };
 
 const HANDSHAKE_LENGTH: usize = 68;
+const DEFAULT_MAX_PEER_FRAME: usize = 1024 * 1024;
 
 async fn timed_out<T>(
     limit: std::time::Duration,
@@ -58,22 +60,22 @@ impl Messages {
         Self::KeepAlive
     }
 
-    fn from_code(code: u8, payload: &[u8]) -> Self {
-        match code {
-            0 => Self::Choke,
-            1 => Self::Unchoke,
-            2 => Self::Interested,
-            3 => Self::NotInterested,
-            4 => Self::Have(u32::from_be_bytes(payload.try_into().unwrap())),
+    fn from_code(code: u8, payload: &[u8]) -> io::Result<Self> {
+        let message = match code {
+            0 if payload.is_empty() => Self::Choke,
+            1 if payload.is_empty() => Self::Unchoke,
+            2 if payload.is_empty() => Self::Interested,
+            3 if payload.is_empty() => Self::NotInterested,
+            4 if payload.len() == 4 => Self::Have(u32::from_be_bytes(payload.try_into().unwrap())),
             5 => Self::Bitfield(payload.to_vec()),
-            6 => {
+            6 if payload.len() == 12 => {
                 let index = u32::from_be_bytes(payload[0..4].try_into().unwrap());
                 let begin = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 let length = u32::from_be_bytes(payload[8..].try_into().unwrap());
 
                 Self::Request(index, begin, length)
             }
-            7 => {
+            7 if payload.len() >= 8 => {
                 let index = u32::from_be_bytes(payload[0..4].try_into().unwrap());
                 let begin = u32::from_be_bytes(payload[4..8].try_into().unwrap());
 
@@ -81,12 +83,18 @@ impl Messages {
 
                 Self::Piece(index, begin, piece)
             }
-            8 => {
+            8 if payload.len() == 12 => {
                 let index = u32::from_be_bytes(payload[0..4].try_into().unwrap());
                 let begin = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 let length = u32::from_be_bytes(payload[8..].try_into().unwrap());
 
                 Self::Cancel(index, begin, length)
+            }
+            0..=8 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid payload length for peer message {code}"),
+                ));
             }
             // Extension ids we never negotiated, ignored rather than trusted --
             // logged because silence here once hid a peer sending us nothing we
@@ -99,7 +107,8 @@ impl Messages {
                 );
                 Self::KeepAlive
             }
-        }
+        };
+        Ok(message)
     }
 
     // Every message is its length as a big-endian u32 followed by that many
@@ -142,6 +151,57 @@ impl Messages {
         }
 
         None
+    }
+}
+
+#[derive(Default)]
+struct PeerFrameReader {
+    prefix: [u8; 4],
+    prefix_read: usize,
+    body: Vec<u8>,
+    body_read: usize,
+}
+
+impl PeerFrameReader {
+    async fn read(
+        &mut self,
+        stream: &mut (impl AsyncRead + Unpin),
+        max_frame_len: usize,
+    ) -> io::Result<Messages> {
+        Self::read_remaining(stream, &mut self.prefix, &mut self.prefix_read).await?;
+
+        let frame_len = u32::from_be_bytes(self.prefix) as usize;
+        if frame_len > max_frame_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "peer message exceeds frame limit",
+            ));
+        }
+
+        self.body.resize(frame_len, 0);
+        Self::read_remaining(stream, &mut self.body, &mut self.body_read).await?;
+
+        self.prefix_read = 0;
+        self.body_read = 0;
+        match self.body.split_first() {
+            Some((&code, payload)) => Messages::from_code(code, payload),
+            None => Ok(Messages::keepalive()),
+        }
+    }
+
+    async fn read_remaining(
+        stream: &mut (impl AsyncRead + Unpin),
+        buffer: &mut [u8],
+        bytes_read: &mut usize,
+    ) -> io::Result<()> {
+        while *bytes_read < buffer.len() {
+            let count = stream.read(&mut buffer[*bytes_read..]).await?;
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            *bytes_read += count;
+        }
+        Ok(())
     }
 }
 
@@ -302,6 +362,9 @@ impl Connection {
     pub async fn serve(&mut self) {
         let mut last_write = Instant::now();
         let mut last_progress = last_write;
+        let mut frame_reader = PeerFrameReader::default();
+        let bitfield_frame_len = self.layout.piece_count().div_ceil(8) + 1;
+        let max_frame_len = DEFAULT_MAX_PEER_FRAME.max(bitfield_frame_len);
 
         loop {
             tokio::select! {
@@ -313,7 +376,7 @@ impl Connection {
                 _ = tokio::time::sleep_until(last_write + KEEPALIVE_INTERVAL) => {
                     Self::write_message(&mut self.stream, &Messages::keepalive(), &mut last_write).await;
                 }
-                result = Self::read_message(&mut self.stream) => {
+                result = frame_reader.read(&mut self.stream, max_frame_len) => {
                     match result {
                         Err(error) => {
                             tracing::info!("Peer {} disconnected: {}", self.peer.address(), error);
@@ -483,25 +546,6 @@ impl Connection {
         }
     }
 
-    async fn read_message(stream: &mut TcpStream) -> std::io::Result<Messages> {
-        let mut length_data = vec![0u8; 4];
-        stream.read_exact(&mut length_data).await?;
-
-        let mut message: Vec<u8> =
-            vec![0; u32::from_be_bytes(length_data.try_into().unwrap()) as usize];
-
-        stream.read_exact(&mut message).await?;
-
-        if message.is_empty() {
-            return Ok(Messages::keepalive());
-        }
-
-        Ok(Messages::from_code(
-            *message.first().unwrap(),
-            &message[1..message.len()],
-        ))
-    }
-
     // BEP 3 unchokes the peers that are interested, so interest has to be
     // declared as soon as the peer announces something worth having. Sending it
     // only alongside the first request leaves the peer with no reason to have
@@ -562,6 +606,8 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
+    use std::{future::poll_fn, pin::pin, task::Poll, time::Duration};
+
     use tokio::net::TcpListener;
 
     use super::*;
@@ -707,6 +753,69 @@ mod tests {
         let requests = requests_in(&bytes);
         assert_eq!(requests.len(), 32);
         assert_eq!(requests[31], (0, 507904, 16384));
+    }
+
+    #[tokio::test]
+    async fn a_piece_request_can_interleave_with_a_fragmented_peer_frame() {
+        let have = Messages::Have(0).to_bytes();
+        for split in [2, 6] {
+            let (mut connection, mut peer, mut manager) = idle_connection().await;
+            let instructions = connection.conn_tx.clone();
+            peer.write_all(&have[..split]).await.unwrap();
+            connection.stream.readable().await.unwrap();
+
+            let mut serving = pin!(connection.serve());
+            poll_fn(|context| {
+                assert!(serving.as_mut().poll(context).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+
+            let exchange = async {
+                instructions
+                    .send(ConnectionMessage::PieceRequest(0))
+                    .await
+                    .unwrap();
+                let mut received = [0; 22];
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(requests_in(&received), [(0, 0, REQUEST_BLOCK_SIZE as u32)]);
+                peer.write_all(&have[split..]).await.unwrap();
+                peer.shutdown().await.unwrap();
+            };
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(serving, exchange);
+            })
+            .await
+            .unwrap();
+
+            assert!(
+                matches!(manager.recv().await, Some(ManagerMessage::PiecesAvailable(_, pieces)) if pieces == [0]),
+                "lost the peer frame split at byte {split}"
+            );
+            assert!(matches!(
+                manager.recv().await,
+                Some(ManagerMessage::Disconnected(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frame_with_an_invalid_length_is_rejected() {
+        let too_large = (DEFAULT_MAX_PEER_FRAME as u32 + 1).to_be_bytes();
+        for (mut frame, kind) in [
+            (too_large.as_slice(), io::ErrorKind::InvalidData),
+            (&[0, 0, 0, 1, 4], io::ErrorKind::InvalidData),
+            (&[0, 0, 0, 1, 7], io::ErrorKind::InvalidData),
+            (&[0, 0], io::ErrorKind::UnexpectedEof),
+            (&[0, 0, 0, 5, 4], io::ErrorKind::UnexpectedEof),
+        ] {
+            let error = PeerFrameReader::default()
+                .read(&mut frame, DEFAULT_MAX_PEER_FRAME)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), kind);
+        }
     }
 
     #[tokio::test(start_paused = true)]
