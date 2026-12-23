@@ -16,7 +16,8 @@ use super::{
     connection_manager::ManagerMessage,
     constants::{
         BLOCK_IDLE_TIMEOUT, CONNECT_TIMEOUT, HANDSHAKE_MESSAGE, HANDSHAKE_TIMEOUT,
-        KEEPALIVE_INTERVAL, MAX_OUTBOUND_REQUESTS, REQUEST_BLOCK_SIZE,
+        INSTRUCTION_CAPACITY, KEEPALIVE_INTERVAL, MAX_OUTBOUND_REQUESTS, MAX_QUEUED_PIECES,
+        QUEUE_LOW_BLOCKS, QUEUE_TARGET_BYTES, REQUEST_BLOCK_SIZE,
     },
     piece_layout::PieceLayout,
     tracker::Peer,
@@ -159,6 +160,10 @@ impl Messages {
         [&(payload.len() as u32).to_be_bytes()[..], &payload].concat()
     }
 
+    fn encode_all(messages: &[Self]) -> Vec<u8> {
+        messages.iter().flat_map(Self::to_bytes).collect()
+    }
+
     fn get_request_fields(&self) -> Option<(u32, u32, u32)> {
         if let Messages::Request(index, begin, length) = self {
             return Some((*index, *begin, *length));
@@ -188,6 +193,12 @@ impl FrameReader {
             frame_limit,
             piece_count,
         }
+    }
+
+    fn has_complete_frame(&self) -> bool {
+        self.buffer[self.consumed..]
+            .split_first_chunk::<LENGTH_PREFIX>()
+            .is_some_and(|(prefix, rest)| rest.len() >= u32::from_be_bytes(*prefix) as usize)
     }
 
     async fn next_message(
@@ -238,14 +249,35 @@ pub enum ConnectionMessage {
     Cancel(u32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueuedPiece {
+    pub index: u32,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReceivingPiece(Arc<AtomicU64>);
+
+impl ReceivingPiece {
+    pub fn record(&self, index: u32, bytes: u32) {
+        self.0
+            .store(u64::from(index) << 32 | u64::from(bytes), Ordering::Relaxed);
+    }
+
+    fn load(&self) -> (u32, u64) {
+        let packed = self.0.load(Ordering::Relaxed);
+
+        ((packed >> 32) as u32, packed & u64::from(u32::MAX))
+    }
+}
+
 #[derive(Debug)]
 pub struct ConnectionHandle {
     pub address: String,
     pub choked: bool,
-    pub is_downloading: bool,
-    pub current_piece: Option<u32>,
+    pub queue: VecDeque<QueuedPiece>,
     pub pending_bytes: Arc<AtomicU64>,
-    pub in_flight_bytes: u64,
+    pub receiving: ReceivingPiece,
     pub available_pieces: Bitfield,
 
     pub tx: mpsc::Sender<ConnectionMessage>,
@@ -257,7 +289,43 @@ impl ConnectionHandle {
     }
 
     pub fn is_available(&self) -> bool {
-        self.is_alive() && !self.is_downloading && !self.choked
+        self.is_alive()
+            && !self.choked
+            && self.queue.len() < MAX_QUEUED_PIECES
+            && self.unreceived_bytes() < QUEUE_TARGET_BYTES
+    }
+
+    pub fn position(&self, index: u32) -> Option<usize> {
+        self.queue.iter().position(|piece| piece.index == index)
+    }
+
+    pub fn in_flight(&self) -> Option<(u32, u64)> {
+        let (index, bytes) = self.receiving.load();
+
+        if self.position(index).is_some() {
+            Some((index, bytes))
+        } else {
+            self.queue.front().map(|piece| (piece.index, 0))
+        }
+    }
+
+    pub fn unreceived_bytes(&self) -> u64 {
+        let queued: u64 = self.queue.iter().map(|piece| piece.size).sum();
+        let received = self.in_flight().map_or(0, |(_, bytes)| bytes);
+
+        queued.saturating_sub(received)
+    }
+
+    pub fn enqueue(&mut self, piece: QueuedPiece) {
+        if self.receiving.load().0 == piece.index {
+            self.receiving.record(piece.index, 0);
+        }
+
+        self.queue.push_back(piece);
+    }
+
+    pub fn unqueue(&mut self, index: u32) {
+        self.queue.retain(|piece| piece.index != index);
     }
 }
 
@@ -266,6 +334,7 @@ struct PieceProgress {
     size: usize,
     piece: Vec<u8>,
     progress: Vec<bool>,
+    received: usize,
 }
 
 impl PieceProgress {
@@ -274,6 +343,7 @@ impl PieceProgress {
             size,
             piece: Vec::new(),
             progress: vec![false; block_count],
+            received: 0,
         }
     }
 
@@ -287,6 +357,7 @@ impl PieceProgress {
             }
             self.piece[begin_indx..begin_indx + block.len()].copy_from_slice(&block);
             self.progress[progress_indx] = true;
+            self.received += block.len();
 
             return true;
         }
@@ -318,6 +389,9 @@ pub struct Connection {
 
     in_progress: HashMap<u32, PieceProgress>,
     pending_bytes: Arc<AtomicU64>,
+    receiving: ReceivingPiece,
+    refused: bool,
+    stocked: bool,
 }
 
 impl Connection {
@@ -360,7 +434,7 @@ impl Connection {
 
         tracing::info!("Peer: {} -> Success", peer.address());
 
-        let (conn_tx, rx) = mpsc::channel::<ConnectionMessage>(100);
+        let (conn_tx, rx) = mpsc::channel::<ConnectionMessage>(INSTRUCTION_CAPACITY);
 
         Ok(Connection {
             frames: FrameReader::new(layout.piece_count()),
@@ -376,6 +450,9 @@ impl Connection {
             in_flight_requests: vec![],
             in_progress: HashMap::new(),
             pending_bytes: Arc::default(),
+            receiving: ReceivingPiece::default(),
+            refused: false,
+            stocked: false,
         })
     }
 
@@ -383,10 +460,9 @@ impl Connection {
         ConnectionHandle {
             address: self.peer.address(),
             choked: self.choked,
-            is_downloading: false,
-            current_piece: None,
+            queue: VecDeque::new(),
             pending_bytes: self.pending_bytes.clone(),
-            in_flight_bytes: 0,
+            receiving: self.receiving.clone(),
             available_pieces: Bitfield::new(self.layout.piece_count()),
 
             tx: self.conn_tx.clone(),
@@ -398,6 +474,17 @@ impl Connection {
         let mut last_progress = last_write;
 
         loop {
+            if !self.frames.has_complete_frame() {
+                self.fill_pipeline(&mut last_write).await;
+
+                if self.ran_low() {
+                    let low = ManagerMessage::QueueRunningLow;
+                    if self.tx.send(low).await.is_err() {
+                        return;
+                    }
+                }
+            }
+
             tokio::select! {
                 _ = tokio::time::sleep_until(last_progress + BLOCK_IDLE_TIMEOUT), if !self.in_flight_requests.is_empty() => {
                     tracing::info!("Peer {} stopped delivering requested blocks", self.peer.address());
@@ -438,6 +525,9 @@ impl Connection {
                                 self.download_pipeline.clear();
                                 self.in_flight_requests.clear();
                                 self.in_progress.clear();
+                                self.refused = true;
+                                self.stocked = false;
+                                while self.rx.try_recv().is_ok() {}
 
                                 let _ = self.tx.send(ManagerMessage::ChokeState(
                                     self.peer.address(),
@@ -446,6 +536,7 @@ impl Connection {
                             }
                             Messages::Unchoke => {
                                 self.choked = false;
+                                self.refused = false;
 
                                 tracing::info!("Peer {} unchoked us", self.peer.address());
 
@@ -488,13 +579,8 @@ impl Connection {
                                     continue;
                                 }
                                 self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                self.receiving.record(index, progress.received as u32);
                                 last_progress = Instant::now();
-                                Self::fill_pipeline(
-                                    &mut self.stream,
-                                    &mut self.download_pipeline,
-                                    &mut self.in_flight_requests,
-                                    &mut last_write,
-                                ).await;
 
                                 if progress.is_finished() {
                                     let finished = self.in_progress.remove(&index).unwrap();
@@ -513,6 +599,9 @@ impl Connection {
                     tracing::info!("Sending -> {:?}", instruction);
 
                     match instruction {
+                        ConnectionMessage::PieceRequest(_) if self.refused => {}
+                        ConnectionMessage::PieceRequest(index)
+                            if self.in_progress.contains_key(&index) => {}
                         ConnectionMessage::PieceRequest(index) => {
                             if self.in_flight_requests.is_empty() {
                                 last_progress = Instant::now();
@@ -532,42 +621,24 @@ impl Connection {
                                 self.download_pipeline
                                     .push_back(Messages::Request(index, begin, length));
                             }
-
-                            Self::fill_pipeline(
-                                &mut self.stream,
-                                &mut self.download_pipeline,
-                                &mut self.in_flight_requests,
-                                &mut last_write,
-                            )
-                            .await;
                         }
                         ConnectionMessage::Cancel(index) => {
                             self.download_pipeline
                                 .retain(|msg| msg.get_request_fields().unwrap().0 != index);
 
-                            let cancelled: Vec<Messages> = self
+                            let cancels: Vec<Messages> = self
                                 .in_flight_requests
                                 .iter()
-                                .filter(|msg| msg.get_request_fields().unwrap().0 == index)
-                                .cloned()
+                                .filter_map(Messages::get_request_fields)
+                                .filter(|(requested, _, _)| *requested == index)
+                                .map(|(index, begin, length)| Messages::Cancel(index, begin, length))
                                 .collect();
 
-                            for request in cancelled {
-                                let (idx, begin, length) = request.get_request_fields().unwrap();
-                                Self::write_message(&mut self.stream, &Messages::Cancel(idx, begin, length), &mut last_write).await;
-                            }
+                            Self::write_batch(&mut self.stream, &cancels, &mut last_write).await;
 
                             self.in_flight_requests
                                 .retain(|msg| msg.get_request_fields().unwrap().0 != index);
                             self.in_progress.remove(&index);
-
-                            Self::fill_pipeline(
-                                &mut self.stream,
-                                &mut self.download_pipeline,
-                                &mut self.in_flight_requests,
-                                &mut last_write,
-                            )
-                            .await;
                         }
                     }
 
@@ -597,20 +668,33 @@ impl Connection {
     // Keeps `MAX_OUTBOUND_REQUESTS` blocks on the wire so the peer always has
     // work queued; the pipeline is drained in order, which keeps every block of
     // one piece ahead of the next piece's (BEP 3 strict priority).
-    async fn fill_pipeline(
-        stream: &mut TcpStream,
-        pipeline: &mut VecDeque<Messages>,
-        in_flight: &mut Vec<Messages>,
-        last_write: &mut Instant,
-    ) {
-        while in_flight.len() < MAX_OUTBOUND_REQUESTS {
-            let Some(request) = pipeline.pop_front() else {
-                return;
-            };
+    async fn fill_pipeline(&mut self, last_write: &mut Instant) {
+        let room = MAX_OUTBOUND_REQUESTS.saturating_sub(self.in_flight_requests.len());
+        let batch: Vec<Messages> = self
+            .download_pipeline
+            .drain(..room.min(self.download_pipeline.len()))
+            .collect();
 
-            Self::write_message(stream, &request, last_write).await;
-            in_flight.push(request);
+        Self::write_batch(&mut self.stream, &batch, last_write).await;
+        self.in_flight_requests.extend(batch);
+    }
+
+    fn ran_low(&mut self) -> bool {
+        let was_stocked = self.stocked;
+        self.stocked =
+            self.download_pipeline.len() + self.in_flight_requests.len() >= QUEUE_LOW_BLOCKS;
+
+        was_stocked && !self.stocked
+    }
+
+    async fn write_batch(stream: &mut TcpStream, messages: &[Messages], last_write: &mut Instant) {
+        if messages.is_empty() {
+            return;
         }
+
+        let _ = stream.write_all(&Messages::encode_all(messages)).await;
+
+        *last_write = Instant::now();
     }
 
     async fn write_message(stream: &mut TcpStream, message: &Messages, last_write: &mut Instant) {
@@ -678,6 +762,9 @@ mod tests {
             in_flight_requests: vec![],
             in_progress: HashMap::new(),
             pending_bytes: Arc::default(),
+            receiving: ReceivingPiece::default(),
+            refused: false,
+            stocked: false,
         };
 
         (connection, peer_side, manager_rx)
@@ -1220,5 +1307,104 @@ mod tests {
             next_event(&mut manager).await,
             Some(ManagerMessage::BitfieldReceived(_, offered)) if offered.get_available_pieces() == [0, 1]
         ));
+    }
+
+    #[test]
+    fn a_batch_of_requests_is_framed_message_by_message() {
+        let requests = [
+            Messages::Request(1, 0, 16384),
+            Messages::Request(1, 16384, 16384),
+        ];
+        let batch = Messages::encode_all(&requests);
+
+        assert_eq!(batch.len(), 2 * 17);
+        assert_eq!(requests_in(&batch), vec![(1, 0, 16384), (1, 16384, 16384)]);
+    }
+
+    #[tokio::test]
+    async fn the_manager_is_told_once_that_the_queue_is_running_low() {
+        let blocks = QUEUE_LOW_BLOCKS + 4;
+        let length = (blocks * REQUEST_BLOCK_SIZE) as u64;
+        let (mut peer, instructions, mut manager) = serving(PieceLayout::new(length, length)).await;
+        instructions
+            .send(ConnectionMessage::PieceRequest(0))
+            .await
+            .unwrap();
+        peer.read_exact(&mut vec![0; 5 + MAX_OUTBOUND_REQUESTS * 17])
+            .await
+            .unwrap();
+
+        for block in 0..6 {
+            let begin = (block * REQUEST_BLOCK_SIZE) as u32;
+            let message = Messages::Piece(0, begin, vec![1; REQUEST_BLOCK_SIZE]);
+            peer.write_all(&message.to_bytes()).await.unwrap();
+        }
+        peer.write_all(&Messages::Unchoke.to_bytes()).await.unwrap();
+
+        let events = [
+            next_event(&mut manager).await,
+            next_event(&mut manager).await,
+        ];
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Some(ManagerMessage::QueueRunningLow)))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Some(ManagerMessage::ChokeState(_, false))))
+        );
+        assert!(manager.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_piece_already_being_fetched_is_not_requested_twice() {
+        let (mut peer, instructions, _manager) = serving(two_pieces_of_two_blocks()).await;
+        for piece in [0, 0, 1] {
+            instructions
+                .send(ConnectionMessage::PieceRequest(piece))
+                .await
+                .unwrap();
+        }
+
+        let mut bytes = [0; 5 + 4 * 17];
+        peer.read_exact(&mut bytes).await.unwrap();
+
+        assert_eq!(
+            requests_in(&bytes),
+            vec![
+                (0, 0, 16384),
+                (0, 16384, 16384),
+                (1, 0, 16384),
+                (1, 16384, 16384)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_piece_assigned_before_the_manager_learns_of_a_choke_is_not_requested() {
+        let (mut peer, instructions, mut manager) = serving(two_pieces_of_two_blocks()).await;
+        peer.write_all(&Messages::Choke.to_bytes()).await.unwrap();
+        assert!(matches!(
+            next_event(&mut manager).await,
+            Some(ManagerMessage::ChokeState(_, true))
+        ));
+        instructions
+            .send(ConnectionMessage::PieceRequest(0))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        peer.write_all(&Messages::Unchoke.to_bytes()).await.unwrap();
+        next_event(&mut manager).await;
+        instructions
+            .send(ConnectionMessage::PieceRequest(1))
+            .await
+            .unwrap();
+
+        let mut bytes = [0; 5 + 2 * 17];
+        peer.read_exact(&mut bytes).await.unwrap();
+
+        assert_eq!(requests_in(&bytes), vec![(1, 0, 16384), (1, 16384, 16384)]);
     }
 }
