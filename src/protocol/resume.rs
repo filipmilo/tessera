@@ -54,7 +54,7 @@ fn recheck_instead(reason: &str) -> ResumePlan {
     ResumePlan::Recheck
 }
 
-pub fn recheck(storage: &mut Storage, piece_hashes: &[String]) -> Bitfield {
+pub fn recheck(storage: &mut Storage, piece_hashes: &[[u8; 20]]) -> Bitfield {
     let mut have = Bitfield::new(piece_hashes.len());
     piece_hashes
         .iter()
@@ -62,7 +62,7 @@ pub fn recheck(storage: &mut Storage, piece_hashes: &[String]) -> Bitfield {
         .for_each(|(index, expected)| {
             if storage
                 .read_piece(index as u32)
-                .is_ok_and(|piece| sha1(&piece).1 == *expected)
+                .is_ok_and(|piece| sha1(&piece) == *expected)
             {
                 have.set_downloaded(index);
             }
@@ -179,7 +179,7 @@ mod tests {
     #[test]
     fn recheck_keeps_only_pieces_whose_hash_matches() {
         let dir = tempfile::tempdir().unwrap();
-        let hashes = [b"abcd", b"zzzz"].map(|piece| sha1(piece).1);
+        let hashes = [b"abcd", b"zzzz"].map(|piece| sha1(piece));
         let info = Info {
             name: "payload".into(),
             piece_length: 4,
