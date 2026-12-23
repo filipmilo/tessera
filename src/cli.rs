@@ -36,7 +36,7 @@ pub enum Command {
             short,
             long,
             value_name = "DIR",
-            help = "Use an absolute output directory on the target and skip the terminal prompt"
+            help = "Use an absolute output directory on the target and skip the folder prompt"
         )]
         dest: Option<PathBuf>,
         #[arg(

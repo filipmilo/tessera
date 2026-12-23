@@ -51,25 +51,30 @@ async fn run(cli: Cli) -> ExitCode {
 }
 
 async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
-    let command = match cli.command {
+    let Cli {
+        host,
+        local,
+        command,
+    } = cli;
+    let command = match command {
         Command::Receive { terminal } => return remote::receive(terminal).await,
-        Command::InstallDesktop { .. } if cli.host.is_some() => {
+        Command::InstallDesktop { .. } if host.is_some() => {
             return Err("install-desktop only installs on this machine. Omit --host".into());
         }
         Command::InstallDesktop { magnet } => return desktop::install(magnet),
-        command => command,
-    };
-    let host = config::target(cli.host, cli.local)?;
-    match (host.as_deref(), command) {
-        (host, Command::Open { torrent, dest }) => {
-            let Some(args) = desktop::request(torrent, dest, host)? else {
+        Command::Open { torrent, dest } => {
+            let Some((args, host)) = desktop::request(torrent, dest, host, local)? else {
                 return Ok(ExitCode::SUCCESS);
             };
-            match host {
+            return match host.as_deref() {
                 Some(host) => remote::open(host, args),
                 None => download(args, None).await,
-            }
+            };
         }
+        command => command,
+    };
+    let host = config::target(host, local)?;
+    match (host.as_deref(), command) {
         (host, Command::Download(args)) => {
             let Some(args) = desktop::request_cli(args, host)? else {
                 return Ok(ExitCode::SUCCESS);
@@ -83,7 +88,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         (None, Command::Status(args)) => show_status(args),
         (None, Command::Stop(args)) => attach::stop(args).await,
         (None, Command::Attach(args)) => attach::run(args).await,
-        (None, Command::Receive { .. } | Command::InstallDesktop { .. }) => unreachable!(),
+        (None, Command::Open { .. } | Command::Receive { .. } | Command::InstallDesktop { .. }) => {
+            unreachable!()
+        }
     }
 }
 
