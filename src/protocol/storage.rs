@@ -136,7 +136,7 @@ impl Storage {
         Ok(super::utils::hex(&digest.finalize()))
     }
 
-    pub fn write_piece(&mut self, index: u32, piece: &[u8]) -> io::Result<()> {
+    pub fn write_piece(&self, index: u32, piece: &[u8]) -> io::Result<()> {
         self.require_piece_index(index)?;
         self.require_piece_size(index, piece.len())?;
 
@@ -583,7 +583,7 @@ mod tests {
         )
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let mut storage = Storage::create(dir.path(), &info).unwrap();
+        let storage = Storage::create(dir.path(), &info).unwrap();
         storage.write_piece(0, b"abcd").unwrap();
         storage.write_piece(1, b"efgh").unwrap();
 
@@ -596,7 +596,7 @@ mod tests {
     #[test]
     fn writing_a_piece_of_the_wrong_size_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let mut storage = Storage::create(dir.path(), &multi_info()).unwrap();
+        let storage = Storage::create(dir.path(), &multi_info()).unwrap();
 
         let error = storage.write_piece(0, b"abc").unwrap_err();
 

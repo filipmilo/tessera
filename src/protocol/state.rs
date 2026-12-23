@@ -41,7 +41,7 @@ pub struct TorrentState {
     pub output_id: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StatePaths {
     pub json: PathBuf,
     pub tmp: PathBuf,
@@ -123,6 +123,20 @@ pub struct Live {
 }
 
 #[derive(Debug)]
+pub struct Checkpoint {
+    state: TorrentState,
+    paths: StatePaths,
+}
+
+impl Checkpoint {
+    pub fn save(self) {
+        if let Err(error) = save_atomic(&self.state, &self.paths) {
+            tracing::warn!(%error, path = %self.paths.json.display(), "Cannot save torrent progress");
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct StateRecorder {
     state: TorrentState,
     paths: StatePaths,
@@ -156,25 +170,32 @@ impl StateRecorder {
         live: Live,
         now: Instant,
     ) -> Result<(), String> {
-        if status == Status::Downloading
-            && self
-                .last_write
-                .is_some_and(|last| now.duration_since(last) < self.interval)
-        {
+        if status == Status::Downloading {
+            if let Some(checkpoint) = self.checkpoint(have, live, now) {
+                checkpoint.save();
+            }
             return Ok(());
         }
 
-        match self.write(have, status, live, now) {
-            Ok(()) => Ok(()),
-            Err(error) if status == Status::Downloading => {
-                tracing::warn!(%error, path = %self.paths.json.display(), "Cannot save torrent progress");
-                Ok(())
-            }
-            Err(error) => Err(format!(
+        self.write(have, status, live, now).map_err(|error| {
+            format!(
                 "cannot save terminal state {}: {error}",
                 self.paths.json.display()
-            )),
-        }
+            )
+        })
+    }
+
+    pub fn checkpoint(&mut self, have: &Bitfield, live: Live, now: Instant) -> Option<Checkpoint> {
+        let due = self
+            .last_write
+            .is_none_or(|last| now.duration_since(last) >= self.interval);
+        due.then(|| {
+            self.snapshot(have, Status::Downloading, live, now);
+            Checkpoint {
+                state: self.state.clone(),
+                paths: self.paths.clone(),
+            }
+        })
     }
 
     pub fn record_startup(&mut self, have: &Bitfield, status: Status) -> Result<(), String> {
@@ -194,6 +215,11 @@ impl StateRecorder {
         live: Live,
         now: Instant,
     ) -> io::Result<()> {
+        self.snapshot(have, status, live, now);
+        save_atomic(&self.state, &self.paths)
+    }
+
+    fn snapshot(&mut self, have: &Bitfield, status: Status, live: Live, now: Instant) {
         self.last_write = Some(now);
         self.state.have = have.to_hex();
         self.state.status = status;
@@ -201,7 +227,6 @@ impl StateRecorder {
         self.state.download_rate = live.download_rate;
         self.state.peers_live = Some(live.peers_live);
         self.state.pid = Some(std::process::id());
-        save_atomic(&self.state, &self.paths)
     }
 }
 
@@ -288,6 +313,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(load(&json).unwrap().unwrap().status, Status::Downloading);
+    }
+
+    #[test]
+    fn a_checkpoint_snapshots_progress_and_throttles_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path(), "ab01");
+        let json = paths.json.clone();
+        let mut recorder = StateRecorder::new(sample(), paths, STATE_WRITE_INTERVAL);
+        let mut have = Bitfield::new(12);
+        let start = Instant::now();
+
+        let checkpoint = recorder.checkpoint(&have, Live::default(), start).unwrap();
+        have.set_downloaded(1);
+        assert!(!json.exists());
+        assert!(
+            recorder
+                .checkpoint(&have, Live::default(), start + Duration::from_secs(1))
+                .is_none()
+        );
+
+        checkpoint.save();
+        assert_eq!(load(&json).unwrap().unwrap().have, "0000");
     }
 
     fn sample() -> TorrentState {

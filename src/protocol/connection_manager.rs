@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use tokio::{
     sync::{mpsc, watch},
+    task::{JoinError, JoinSet},
     time,
 };
 
@@ -93,6 +96,22 @@ pub enum ManagerMessage {
     ChokeState(String, bool),
 }
 
+type PieceWriter = Arc<dyn Fn(u32, &[u8]) -> io::Result<()> + Send + Sync>;
+const MAX_PENDING_PIECES: usize = 8;
+const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
+
+struct FinishedTask {
+    index: u32,
+    verdict: Verdict,
+}
+
+enum Verdict {
+    Verified(Vec<u8>),
+    Mismatch([u8; 20]),
+    Stored(u64),
+    Unwritable(io::Error),
+}
+
 pub(super) struct Swarm<'a> {
     pub dialer: Dialer,
     pub peers: &'a [Peer],
@@ -100,7 +119,6 @@ pub(super) struct Swarm<'a> {
     pub trackers: TrackerTiers,
 }
 
-#[derive(Debug)]
 pub struct ConnectionManager {
     piece_hashes: Vec<[u8; 20]>,
     bitfield: Bitfield,
@@ -118,7 +136,10 @@ pub struct ConnectionManager {
     rx: mpsc::Receiver<ManagerMessage>,
     tx: mpsc::Sender<ManagerMessage>,
 
-    storage: Storage,
+    write_piece: PieceWriter,
+    piece_tasks: JoinSet<FinishedTask>,
+    pending_pieces: HashSet<u32>,
+    checkpoints: JoinSet<()>,
 
     progress_tx: mpsc::UnboundedSender<ProgressEvent>,
 
@@ -170,7 +191,10 @@ impl ConnectionManager {
             throughput: Throughput::new(STATE_WRITE_INTERVAL, Instant::now()),
             verified_bytes: 0,
             piece_hashes,
-            storage,
+            write_piece: Arc::new(move |index, piece: &[u8]| storage.write_piece(index, piece)),
+            piece_tasks: JoinSet::new(),
+            pending_pieces: HashSet::new(),
+            checkpoints: JoinSet::new(),
             progress_tx,
             bitfield: have,
             state,
@@ -258,10 +282,16 @@ impl ConnectionManager {
                         self.publish_peers();
                     }
                 }
-                _ = time::sleep_until(self.state.next_write().into()) => {
-                    let _ = self.record_state(Status::Downloading);
+                _ = time::sleep_until(self.state.next_write().into()), if self.checkpoints.is_empty() => {
+                    self.begin_checkpoint();
                 }
-                message = self.rx.recv() => {
+                Some(_) = self.checkpoints.join_next(), if !self.checkpoints.is_empty() => {}
+                Some(finished) = self.piece_tasks.join_next(), if !self.piece_tasks.is_empty() => {
+                    if let Some(outcome) = self.advance(finished) {
+                        break outcome;
+                    }
+                }
+                message = self.rx.recv(), if self.accepts_pieces() => {
                     let Some(message) = message else { break Outcome::Stopped };
                     if let Some(outcome) = self.handle_message(message) {
                         break outcome;
@@ -272,6 +302,8 @@ impl ConnectionManager {
         };
 
         self.sample_transfer();
+        let outcome = self.drain_piece_tasks(outcome).await;
+        while self.checkpoints.join_next().await.is_some() {}
         let tx = self.progress_tx.clone();
         let outcome = outcome.finish(&tx, |status| self.record_state(status));
         self.replenisher.abort();
@@ -301,13 +333,139 @@ impl ConnectionManager {
         true
     }
 
-    fn record_state(&mut self, status: Status) -> Result<(), String> {
-        let now = Instant::now();
-        let live = Live {
+    fn live(&mut self, now: Instant) -> Live {
+        Live {
             download_rate: self.throughput.bytes_per_sec(now).map(|rate| rate as u64),
             peers_live: self.live_peers(),
-        };
+        }
+    }
+
+    fn record_state(&mut self, status: Status) -> Result<(), String> {
+        let now = Instant::now();
+        let live = self.live(now);
         self.state.record(&self.bitfield, status, live, now)
+    }
+
+    fn begin_checkpoint(&mut self) {
+        let now = Instant::now();
+        let live = self.live(now);
+        if let Some(checkpoint) = self.state.checkpoint(&self.bitfield, live, now) {
+            self.checkpoints.spawn_blocking(move || checkpoint.save());
+        }
+    }
+
+    fn accepts_pieces(&self) -> bool {
+        let pending_bytes: usize = self
+            .pending_pieces
+            .iter()
+            .map(|&index| self.dialer.layout.piece_size(index))
+            .sum();
+
+        self.pending_pieces.len() < MAX_PENDING_PIECES && pending_bytes < MAX_PENDING_BYTES
+    }
+
+    fn begin_verification(&mut self, index: u32, piece: Vec<u8>) {
+        if self.bitfield.check_piece(index) || !self.pending_pieces.insert(index) {
+            return;
+        }
+
+        let expected_hash = self.piece_hashes[index as usize];
+        self.piece_tasks.spawn_blocking(move || {
+            let digest = sha1(&piece);
+            let verdict = if digest == expected_hash {
+                Verdict::Verified(piece)
+            } else {
+                Verdict::Mismatch(digest)
+            };
+
+            FinishedTask { index, verdict }
+        });
+    }
+
+    fn begin_write(&mut self, index: u32, piece: Vec<u8>) {
+        let write_piece = self.write_piece.clone();
+        self.piece_tasks.spawn_blocking(move || {
+            let verdict = write_piece(index, &piece).map_or_else(Verdict::Unwritable, |()| {
+                Verdict::Stored(piece.len() as u64)
+            });
+
+            FinishedTask { index, verdict }
+        });
+    }
+
+    fn advance(&mut self, finished: Result<FinishedTask, JoinError>) -> Option<Outcome> {
+        let outcome = self.settle(finished);
+
+        if outcome.is_none() {
+            self.fill_request_slots();
+            self.publish_peers();
+        }
+
+        outcome
+    }
+
+    fn settle(&mut self, finished: Result<FinishedTask, JoinError>) -> Option<Outcome> {
+        let FinishedTask { index, verdict } = match finished {
+            Ok(finished) => finished,
+            Err(error) => return Some(Outcome::Failed(format!("cannot write piece: {error}"))),
+        };
+
+        match verdict {
+            Verdict::Verified(piece) => {
+                self.finalize_piece(index);
+                self.begin_write(index, piece);
+
+                None
+            }
+            Verdict::Stored(length) => {
+                self.pending_pieces.remove(&index);
+                self.verified_bytes += length;
+                self.bitfield.set_downloaded(index as usize);
+                self.requested_pieces.remove(index);
+                self.piece_availability.increment_download_count();
+                let _ = self.progress_tx.send(ProgressEvent::PieceDownloaded);
+
+                self.bitfield.is_completed().then_some(Outcome::Completed)
+            }
+            Verdict::Mismatch(digest) => {
+                self.pending_pieces.remove(&index);
+                tracing::info!(
+                    "Piece Hash Validation Failed -> {}: {} != {}, discarding and re-requesting",
+                    index,
+                    hex(&self.piece_hashes[index as usize]),
+                    hex(&digest)
+                );
+
+                let _ = self.progress_tx.send(ProgressEvent::HashMismatch { index });
+
+                self.release_if_unowned(index);
+
+                None
+            }
+            Verdict::Unwritable(error) => {
+                self.pending_pieces.remove(&index);
+
+                Some(Outcome::Failed(format!(
+                    "cannot write piece {index}: {error}"
+                )))
+            }
+        }
+    }
+
+    async fn drain_piece_tasks(&mut self, mut outcome: Outcome) -> Outcome {
+        while let Some(finished) = self.piece_tasks.join_next().await {
+            if let Some(failure @ Outcome::Failed(_)) = self.settle(finished)
+                && !matches!(outcome, Outcome::Failed(_))
+            {
+                outcome = failure;
+            }
+        }
+
+        if outcome == Outcome::Stopped && self.bitfield.is_completed() {
+            Outcome::Completed
+        } else {
+            outcome
+        }
     }
 
     fn handle_message(&mut self, message: ManagerMessage) -> Option<Outcome> {
@@ -392,48 +550,8 @@ impl ConnectionManager {
                     conn.current_piece = None;
                 }
 
-                if self.bitfield.check_piece(index) {
-                    self.publish_peers();
-
-                    return None;
-                }
-
-                let digest = sha1(&piece);
-
-                if self.piece_hashes[index as usize] != digest {
-                    tracing::info!(
-                        "Piece Hash Validation Failed -> {}: {} != {}, discarding and re-requesting",
-                        index,
-                        hex(&self.piece_hashes[index as usize]),
-                        hex(&digest)
-                    );
-
-                    let _ = self.progress_tx.send(ProgressEvent::HashMismatch { index });
-
-                    self.abandon_request(index, &from);
-                    self.fill_request_slots();
-                    self.publish_peers();
-
-                    return None;
-                }
-
-                if let Err(error) = self.storage.write_piece(index, &piece) {
-                    return Some(Outcome::Failed(format!(
-                        "cannot write piece {index}: {error}"
-                    )));
-                }
-
-                self.verified_bytes += piece.len() as u64;
-                self.bitfield.set_downloaded(index as usize);
-                self.requested_pieces.remove(index);
-                self.piece_availability.increment_download_count();
-                self.finalize_piece(index, &from);
-                let _ = self.progress_tx.send(ProgressEvent::PieceDownloaded);
-
-                if self.bitfield.is_completed() {
-                    return Some(Outcome::Completed);
-                }
-
+                self.disown(index, &from);
+                self.begin_verification(index, piece);
                 self.fill_request_slots();
                 self.publish_peers();
 
@@ -522,18 +640,15 @@ impl ConnectionManager {
     fn release_requests(&mut self, address: &str) {
         self.piece_owners.retain(|index, owners| {
             owners.remove(address);
-            if owners.is_empty() {
+            if owners.is_empty() && !self.pending_pieces.contains(index) {
                 self.requested_pieces.remove(*index);
             }
             !owners.is_empty()
         });
     }
 
-    // Whatever this peer was fetching is not coming. Unless someone else was
-    // asked for it too, it goes back on the wanted list to be reassigned.
-    fn abandon_request(&mut self, index: u32, address: &str) {
+    fn disown(&mut self, index: u32, address: &str) {
         let Some(owners) = self.piece_owners.get_mut(&index) else {
-            self.requested_pieces.remove(index);
             return;
         };
 
@@ -541,6 +656,11 @@ impl ConnectionManager {
 
         if owners.is_empty() {
             self.piece_owners.remove(&index);
+        }
+    }
+
+    fn release_if_unowned(&mut self, index: u32) {
+        if !self.piece_owners.contains_key(&index) {
             self.requested_pieces.remove(index);
         }
     }
@@ -588,7 +708,7 @@ impl ConnectionManager {
     // choked, so a small enough remainder starts it too and the tail of a
     // download cannot sit idle waiting for an assignment it will never get.
     fn should_enter_end_game(&self) -> bool {
-        let missing = self.piece_hashes.len() - self.bitfield.count();
+        let missing = self.piece_hashes.len() - self.bitfield.count() - self.pending_pieces.len();
         let all_spoken_for =
             self.bitfield.count_union(&self.requested_pieces) == self.piece_hashes.len();
 
@@ -600,7 +720,9 @@ impl ConnectionManager {
 
         conn.available_pieces
             .pieces()
-            .filter(|index| !self.bitfield.check_piece(*index))
+            .filter(|index| {
+                !self.bitfield.check_piece(*index) && !self.pending_pieces.contains(index)
+            })
             .filter_map(|index| {
                 let owners = self.piece_owners.get(&index);
                 let count = owners.map_or(0, HashSet::len);
@@ -614,13 +736,9 @@ impl ConnectionManager {
 
     // Cancels the piece with every peer that was also asked for it during
     // end game, now that one copy has already been received and verified.
-    fn finalize_piece(&mut self, index: u32, downloaded_from: &str) {
+    fn finalize_piece(&mut self, index: u32) {
         if let Some(owners) = self.piece_owners.remove(&index) {
             for address in owners {
-                if address == downloaded_from {
-                    continue;
-                }
-
                 if let Some(conn) = self.connections.get_mut(&address) {
                     let _ = conn.tx.try_send(ConnectionMessage::Cancel(index));
                     if conn.current_piece == Some(index) {
@@ -676,24 +794,34 @@ mod tests {
         dir: &Path,
         shutdown: watch::Receiver<bool>,
     ) -> (ConnectionManager, mpsc::UnboundedReceiver<ProgressEvent>) {
+        fs::create_dir(StatePaths::new(dir, "ab01").tmp).unwrap();
+        manager_of(dir, 1, shutdown)
+    }
+
+    fn manager_of(
+        dir: &Path,
+        piece_count: usize,
+        shutdown: watch::Receiver<bool>,
+    ) -> (ConnectionManager, mpsc::UnboundedReceiver<ProgressEvent>) {
         let info = Info {
             name: "payload".into(),
             piece_length: 1,
             pieces: Vec::new(),
-            layout: Layout::Single { length: 1 },
+            layout: Layout::Single {
+                length: piece_count as u64,
+            },
         };
         let storage = Storage::create(dir, &info).unwrap();
         let paths = StatePaths::new(dir, "ab01");
-        fs::create_dir(&paths.tmp).unwrap();
         let state = StateRecorder::new(
             TorrentState {
                 version: state::STATE_VERSION,
                 info_hash: "ab01".into(),
                 name: info.name,
                 destination: dir.into(),
-                total_length: 1,
+                total_length: piece_count as u64,
                 piece_length: 1,
-                piece_count: 1,
+                piece_count,
                 have: "00".into(),
                 status: Status::Downloading,
                 updated_at: state::now_rfc3339(),
@@ -708,7 +836,11 @@ mod tests {
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
         let manager = ConnectionManager::new(
             Swarm {
-                dialer: Dialer::new(PieceLayout::new(1, 1), [0; 20], "peer".into()),
+                dialer: Dialer::new(
+                    PieceLayout::new(1, piece_count as u64),
+                    [0; 20],
+                    "peer".into(),
+                ),
                 peers: &[],
                 tracker_interval: 3_600,
                 trackers: TrackerTiers::new(
@@ -716,10 +848,10 @@ mod tests {
                     vec![vec!["http://127.0.0.1:1".into()]],
                 ),
             },
-            vec![sha1(b"x")],
+            vec![sha1(b"x"); piece_count],
             storage,
             progress_tx,
-            Bitfield::new(1),
+            Bitfield::new(piece_count),
             state,
             shutdown,
         );
@@ -1006,6 +1138,7 @@ mod tests {
             0,
             b"x".to_vec(),
         ));
+        settle_next(&mut manager).await;
 
         assert!(matches!(loser.try_recv(), Ok(ConnectionMessage::Cancel(0))));
         assert_eq!(requested(&mut loser), vec![1]);
@@ -1025,6 +1158,7 @@ mod tests {
             .available_pieces = holding(&[0, 1, 2], manager.piece_hashes.len());
         let copy = |from: &str| ManagerMessage::PieceRecieved(from.into(), 0, b"x".to_vec());
         manager.handle_message(copy("winner"));
+        settle_next(&mut manager).await;
         assert_eq!(requested(&mut loser), vec![0, 1]);
 
         manager.handle_message(copy("loser"));
@@ -1158,6 +1292,385 @@ mod tests {
 
         (15..20).for_each(|index| manager.bitfield.set_downloaded(index));
         assert!(!manager.should_enter_end_game());
+    }
+
+    struct BlockedWrites {
+        entered: mpsc::UnboundedReceiver<u32>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    impl BlockedWrites {
+        fn release(self) {
+            drop(self.release);
+        }
+    }
+
+    fn block_writes(manager: &mut ConnectionManager) -> BlockedWrites {
+        let (entered_tx, entered) = mpsc::unbounded_channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let write = manager.write_piece.clone();
+        manager.write_piece = Arc::new(move |index, piece: &[u8]| {
+            let _ = entered_tx.send(index);
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            write(index, piece)
+        });
+        BlockedWrites { entered, release }
+    }
+
+    fn piece_from(address: &str, index: u32, piece: &[u8]) -> ManagerMessage {
+        ManagerMessage::PieceRecieved(address.into(), index, piece.to_vec())
+    }
+
+    fn downloaded_events(progress: &mut mpsc::UnboundedReceiver<ProgressEvent>) -> usize {
+        std::iter::from_fn(|| progress.try_recv().ok())
+            .filter(|event| matches!(event, ProgressEvent::PieceDownloaded))
+            .count()
+    }
+
+    fn saved_state(dir: &Path) -> TorrentState {
+        state::load(&StatePaths::new(dir, "ab01").json)
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn checkpointed(dir: &Path) {
+        let path = StatePaths::new(dir, "ab01").json;
+        time::timeout(Duration::from_secs(10), async {
+            while !path.exists() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn settled() {
+        time::sleep(Duration::from_millis(200)).await;
+    }
+
+    fn run(mut manager: ConnectionManager) -> tokio::task::JoinHandle<Outcome> {
+        tokio::spawn(async move { manager.download().await })
+    }
+
+    #[tokio::test]
+    async fn a_blocked_write_leaves_the_delivering_peer_downloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, mut events) = manager_of(dir.path(), 20, shutdown);
+        let mut requests = add_peer(&mut manager, "a", &every_piece(20));
+        manager.fill_request_slots();
+        let first = requested(&mut requests)[0];
+        let writes = block_writes(&mut manager);
+        let messages = manager.tx.clone();
+        let download = run(manager);
+
+        messages.send(piece_from("a", first, b"x")).await.unwrap();
+        let next = time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            next,
+            Some(ConnectionMessage::PieceRequest(index)) if index != first
+        ));
+        checkpointed(dir.path()).await;
+        assert_eq!(downloaded_events(&mut events), 0);
+        assert_eq!(saved_state(dir.path()).have, "000000");
+        writes.release();
+        shutdown_tx.send(true).unwrap();
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_a_pending_piece_and_records_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, mut events) = manager_of(dir.path(), 8, shutdown);
+        let _requests = add_peer(&mut manager, "a", &every_piece(8));
+        let mut writes = block_writes(&mut manager);
+        let messages = manager.tx.clone();
+        let download = run(manager);
+
+        messages.send(piece_from("a", 0, b"x")).await.unwrap();
+        writes.entered.recv().await.unwrap();
+        shutdown_tx.send(true).unwrap();
+        settled().await;
+        assert!(!download.is_finished());
+        writes.release();
+
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+        let saved = saved_state(dir.path());
+        assert_eq!((saved.status, saved.have.as_str()), (Status::Stopped, "80"));
+        assert_eq!(downloaded_events(&mut events), 1);
+        let checkpoint = fs::metadata(StatePaths::new(dir.path(), "ab01").json)
+            .and_then(|metadata| metadata.modified())
+            .unwrap();
+        let info = Info {
+            name: "payload".into(),
+            piece_length: 1,
+            pieces: Vec::new(),
+            layout: Layout::Single { length: 8 },
+        };
+        assert!(Storage::matches_checkpoint(
+            dir.path(),
+            &info,
+            Some(checkpoint)
+        ));
+    }
+
+    #[tokio::test]
+    async fn stopping_during_the_final_write_completes_the_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 1, shutdown);
+        let _requests = add_peer(&mut manager, "a", &[0]);
+        let mut writes = block_writes(&mut manager);
+        let messages = manager.tx.clone();
+        let download = run(manager);
+
+        messages.send(piece_from("a", 0, b"x")).await.unwrap();
+        writes.entered.recv().await.unwrap();
+        shutdown_tx.send(true).unwrap();
+        writes.release();
+
+        assert_eq!(download.await.unwrap(), Outcome::Completed);
+        let saved = saved_state(dir.path());
+        assert_eq!(
+            (saved.status, saved.have.as_str()),
+            (Status::Completed, "80")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_of_a_pending_piece_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, mut events) = manager_of(dir.path(), 8, shutdown);
+        let _first = add_peer(&mut manager, "a", &every_piece(8));
+        let _second = add_peer(&mut manager, "b", &every_piece(8));
+        let mut writes = block_writes(&mut manager);
+        let messages = manager.tx.clone();
+        let download = run(manager);
+
+        messages.send(piece_from("a", 0, b"x")).await.unwrap();
+        messages.send(piece_from("b", 0, b"x")).await.unwrap();
+        writes.entered.recv().await.unwrap();
+        settled().await;
+        shutdown_tx.send(true).unwrap();
+        writes.release.send(()).unwrap();
+        writes.release.send(()).unwrap();
+
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+        assert!(writes.entered.try_recv().is_err());
+        assert_eq!(downloaded_events(&mut events), 1);
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_piece_is_asked_for_again_even_after_a_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, mut events) = manager_of(dir.path(), 8, shutdown);
+        let mut first = add_peer(&mut manager, "a", &[0]);
+        let _second = add_peer(&mut manager, "b", &[0]);
+        manager.end_game = true;
+        manager.fill_request_slots();
+        assert_eq!(requested(&mut first), [0]);
+        let messages = manager.tx.clone();
+        let download = run(manager);
+
+        messages.send(piece_from("a", 0, b"y")).await.unwrap();
+        messages.send(piece_from("b", 0, b"y")).await.unwrap();
+        settled().await;
+
+        assert!(requested(&mut first).contains(&0));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, ProgressEvent::HashMismatch { index: 0 }))
+        );
+        shutdown_tx.send(true).unwrap();
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+    }
+
+    #[tokio::test]
+    async fn a_write_failing_while_stopping_fails_the_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 8, shutdown);
+        let _requests = add_peer(&mut manager, "a", &every_piece(8));
+        manager.write_piece = Arc::new(|_, _| Err(io::Error::other("disk gone")));
+        let mut writes = block_writes(&mut manager);
+        let messages = manager.tx.clone();
+        let download = run(manager);
+
+        messages.send(piece_from("a", 3, b"x")).await.unwrap();
+        writes.entered.recv().await.unwrap();
+        shutdown_tx.send(true).unwrap();
+        writes.release();
+
+        assert!(matches!(
+            download.await.unwrap(),
+            Outcome::Failed(reason) if reason.contains("cannot write piece 3: disk gone")
+        ));
+        let saved = saved_state(dir.path());
+        assert_eq!((saved.status, saved.have.as_str()), (Status::Failed, "00"));
+    }
+
+    #[tokio::test]
+    async fn pending_writes_are_bounded_while_shutdown_stays_responsive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let piece_count = MAX_PENDING_PIECES + 4;
+        let (mut manager, mut events) = manager_of(dir.path(), piece_count, shutdown);
+        let _requests = add_peer(&mut manager, "a", &every_piece(piece_count as u32));
+        let mut writes = block_writes(&mut manager);
+        let messages = manager.tx.clone();
+        let download = run(manager);
+
+        for index in 0..piece_count as u32 {
+            messages.send(piece_from("a", index, b"x")).await.unwrap();
+        }
+        settled().await;
+        shutdown_tx.send(true).unwrap();
+        drop(writes.release);
+
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+        assert_eq!(downloaded_events(&mut events), MAX_PENDING_PIECES);
+        assert!(writes.entered.try_recv().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_terminal_state_waits_for_the_checkpoint_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 8, shutdown);
+        let paths = StatePaths::new(dir.path(), "ab01");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&paths.tmp)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let reader_path = dir.path().join("fifo");
+        fs::hard_link(&paths.tmp, &reader_path).unwrap();
+        let _requests = add_peer(&mut manager, "a", &every_piece(8));
+        let messages = manager.tx.clone();
+        let download = run(manager);
+        settled().await;
+
+        messages.send(piece_from("a", 0, b"x")).await.unwrap();
+        settled().await;
+        shutdown_tx.send(true).unwrap();
+        settled().await;
+        assert!(!download.is_finished());
+        assert!(!paths.json.exists());
+        fs::remove_file(&paths.tmp).unwrap();
+        let stale = tokio::task::spawn_blocking(move || fs::read(reader_path));
+
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+        stale.await.unwrap().unwrap();
+        let saved = saved_state(dir.path());
+        assert_eq!((saved.status, saved.have.as_str()), (Status::Stopped, "80"));
+    }
+
+    fn every_piece(piece_count: u32) -> Vec<u32> {
+        (0..piece_count).collect()
+    }
+
+    async fn settle_next(manager: &mut ConnectionManager) {
+        let finished = manager.piece_tasks.join_next().await.unwrap();
+        assert_eq!(manager.advance(finished), None);
+    }
+
+    #[tokio::test]
+    async fn losers_are_cancelled_once_verified_and_their_late_copies_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, mut events) = manager_of(dir.path(), 8, shutdown);
+        let _winner = add_peer(&mut manager, "winner", &[0]);
+        let mut loser = add_peer(&mut manager, "loser", &[0]);
+        manager.end_game = true;
+        manager.fill_request_slots();
+        assert_eq!(requested(&mut loser), [0]);
+        manager
+            .connections
+            .get_mut("loser")
+            .unwrap()
+            .available_pieces = holding(&[0, 1, 2], 8);
+        let writes = block_writes(&mut manager);
+
+        manager.handle_message(piece_from("winner", 0, b"x"));
+        settle_next(&mut manager).await;
+        assert!(matches!(loser.try_recv(), Ok(ConnectionMessage::Cancel(0))));
+        assert_eq!(requested(&mut loser), [1]);
+        assert_eq!(manager.bitfield.count(), 0);
+        manager.handle_message(piece_from("loser", 0, b"x"));
+
+        assert_eq!(manager.connections["loser"].current_piece, Some(1));
+        assert!(requested(&mut loser).is_empty());
+        writes.release();
+        settle_next(&mut manager).await;
+        assert!(manager.piece_tasks.is_empty());
+        assert_eq!(manager.bitfield.count(), 1);
+        assert_eq!(downloaded_events(&mut events), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pending_piece_is_not_requested_again_in_end_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 8, shutdown);
+        manager.end_game = true;
+        let mut deliverer = add_peer(&mut manager, "a", &[0]);
+        manager.fill_request_slots();
+        assert_eq!(requested(&mut deliverer), [0]);
+        manager.handle_message(piece_from("a", 0, b"x"));
+        let mut other = add_peer(&mut manager, "b", &[0]);
+
+        manager.fill_request_slots();
+
+        assert!(requested(&mut deliverer).is_empty());
+        assert!(requested(&mut other).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bad_copy_leaves_a_slower_owner_fetching_and_asks_the_sender_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 8, shutdown);
+        let mut bad = add_peer(&mut manager, "bad", &[0]);
+        let mut slow = add_peer(&mut manager, "slow", &[0]);
+        manager.end_game = true;
+        manager.fill_request_slots();
+        assert_eq!(requested(&mut bad), [0]);
+        assert_eq!(requested(&mut slow), [0]);
+
+        manager.handle_message(piece_from("bad", 0, b"y"));
+        settle_next(&mut manager).await;
+
+        assert_eq!(requested(&mut bad), [0]);
+        assert!(requested(&mut slow).is_empty());
+        assert_eq!(manager.connections["slow"].current_piece, Some(0));
+        assert!(manager.requested_pieces.check_piece(0));
+        assert_eq!(owner_count(&manager, 0), 2);
+    }
+
+    #[tokio::test]
+    async fn pending_pieces_are_bounded_by_bytes_but_one_is_always_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_with_pieces(dir.path(), 8, 16 << 20);
+        manager.pending_pieces.extend(0..3);
+        assert!(manager.accepts_pieces());
+        manager.pending_pieces.insert(3);
+        assert!(!manager.accepts_pieces());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_with_pieces(dir.path(), 8, 128 << 20);
+        assert!(manager.accepts_pieces());
+        manager.pending_pieces.insert(0);
+        assert!(!manager.accepts_pieces());
     }
 
     fn queue_piece(manager: &mut ConnectionManager, piece: &[u8]) {
