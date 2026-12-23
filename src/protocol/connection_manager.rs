@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
@@ -17,10 +18,10 @@ use crate::{
 
 use super::bitfield::Bitfield;
 use super::{
-    connection::{Connection, ConnectionHandle, ConnectionMessage},
+    connection::{Connection, ConnectionHandle, ConnectionMessage, QueuedPiece},
     constants::{
         END_GAME_BYTE_BUDGET, END_GAME_MAX_OWNERS, END_GAME_MIN_OWNERS, END_GAME_PIECE_THRESHOLD,
-        MIN_ANNOUNCE_GAP, PEER_FLOOR, ROSTER_CAP, TARGET_LIVE_PEERS,
+        MIN_ANNOUNCE_GAP, PEER_FLOOR, REQUEST_WINDOW_BYTES, ROSTER_CAP, TARGET_LIVE_PEERS,
     },
     download_task::Outcome,
     peer_roster::{Lifecycle, Roster},
@@ -94,6 +95,7 @@ pub enum ManagerMessage {
     PieceAvailable(String, u32),
     BitfieldReceived(String, Bitfield),
     ChokeState(String, bool),
+    QueueRunningLow,
 }
 
 type PieceWriter = Arc<dyn Fn(u32, &[u8]) -> io::Result<()> + Send + Sync>;
@@ -318,12 +320,8 @@ impl ConnectionManager {
     fn sample_transfer(&mut self) -> bool {
         let bytes = self
             .connections
-            .values_mut()
-            .map(|peer| {
-                let bytes = peer.pending_bytes.swap(0, Ordering::Relaxed);
-                peer.in_flight_bytes += bytes;
-                bytes
-            })
+            .values()
+            .map(|peer| peer.pending_bytes.swap(0, Ordering::Relaxed))
             .sum::<u64>();
         if bytes == 0 {
             return false;
@@ -521,8 +519,7 @@ impl ConnectionManager {
                 conn.choked = choked;
 
                 if choked {
-                    conn.current_piece = None;
-                    conn.is_downloading = false;
+                    conn.queue.clear();
                     self.release_requests(&peer_ip);
                 }
 
@@ -541,14 +538,17 @@ impl ConnectionManager {
 
                 None
             }
+            ManagerMessage::QueueRunningLow => {
+                self.sample_transfer();
+                self.fill_request_slots();
+
+                None
+            }
             ManagerMessage::PieceRecieved(from, index, piece) => {
                 self.sample_transfer();
                 let conn = self.connections.get_mut(&from)?;
 
-                if conn.current_piece == Some(index) {
-                    conn.is_downloading = false;
-                    conn.current_piece = None;
-                }
+                conn.unqueue(index);
 
                 self.disown(index, &from);
                 self.begin_verification(index, piece);
@@ -588,7 +588,7 @@ impl ConnectionManager {
         }
     }
 
-    // Every idle peer gets something to do, and each is given the rarest piece
+    // Every hungry peer gets something to do, and each is given the rarest piece
     // *it* holds rather than one piece being sought globally: a single global
     // choice leaves peers idle whenever they happen not to hold it.
     fn fill_request_slots(&mut self) {
@@ -605,18 +605,24 @@ impl ConnectionManager {
     }
 
     fn assign_available_peers(&mut self) {
-        let idle = self
+        while self.assign_one_piece_each() {}
+    }
+
+    fn assign_one_piece_each(&mut self) -> bool {
+        let hungry = self
             .connections
             .values()
             .filter(|conn| conn.is_available())
             .map(|conn| conn.address.clone())
             .collect::<Vec<String>>();
 
-        for address in idle {
-            if let Some(index) = self.next_piece_for(&address) {
-                self.assign(&address, index);
-            }
-        }
+        hungry.into_iter().fold(false, |assigned, address| {
+            let taken = self
+                .next_piece_for(&address)
+                .is_some_and(|index| self.assign(&address, index));
+
+            assigned || taken
+        })
     }
 
     // A peer that leaves takes its announcements with it. Without giving the
@@ -679,9 +685,10 @@ impl ConnectionManager {
         )
     }
 
-    fn assign(&mut self, address: &str, index: u32) {
+    fn assign(&mut self, address: &str, index: u32) -> bool {
+        let size = self.dialer.layout.piece_size(index) as u64;
         let Some(conn) = self.connections.get_mut(address) else {
-            return;
+            return false;
         };
 
         if conn
@@ -689,18 +696,18 @@ impl ConnectionManager {
             .try_send(ConnectionMessage::PieceRequest(index))
             .is_err()
         {
-            return;
+            return false;
         }
 
-        conn.is_downloading = true;
-        conn.current_piece = Some(index);
-        conn.in_flight_bytes = 0;
+        conn.enqueue(QueuedPiece { index, size });
 
         self.requested_pieces.insert(index);
         self.piece_owners
             .entry(index)
             .or_default()
             .insert(address.to_string());
+
+        true
     }
 
     // BEP 3 starts end game once every missing piece is spoken for. That alone
@@ -717,6 +724,7 @@ impl ConnectionManager {
 
     fn end_game_piece_for(&self, conn: &ConnectionHandle) -> Option<u32> {
         let cap = end_game_owner_cap(self.dialer.layout.piece_size(0));
+        let may_duplicate = conn.unreceived_bytes() < REQUEST_WINDOW_BYTES;
 
         conn.available_pieces
             .pieces()
@@ -726,12 +734,25 @@ impl ConnectionManager {
             .filter_map(|index| {
                 let owners = self.piece_owners.get(&index);
                 let count = owners.map_or(0, HashSet::len);
-                let open = count < cap && !owners.is_some_and(|set| set.contains(&conn.address));
+                let open = count == 0
+                    || (may_duplicate
+                        && count < cap
+                        && !owners.is_some_and(|set| set.contains(&conn.address)));
 
-                open.then_some((count, index))
+                open.then(|| (count, Reverse(self.soonest_delivery(index)), index))
             })
             .min()
-            .map(|(_, index)| index)
+            .map(|(_, _, index)| index)
+    }
+
+    fn soonest_delivery(&self, index: u32) -> usize {
+        self.piece_owners
+            .get(&index)
+            .into_iter()
+            .flatten()
+            .filter_map(|address| self.connections.get(address)?.position(index))
+            .min()
+            .unwrap_or_default()
     }
 
     // Cancels the piece with every peer that was also asked for it during
@@ -741,10 +762,7 @@ impl ConnectionManager {
             for address in owners {
                 if let Some(conn) = self.connections.get_mut(&address) {
                     let _ = conn.tx.try_send(ConnectionMessage::Cancel(index));
-                    if conn.current_piece == Some(index) {
-                        conn.current_piece = None;
-                        conn.is_downloading = false;
-                    }
+                    conn.unqueue(index);
                 }
             }
         }
@@ -755,6 +773,7 @@ impl ConnectionManager {
 mod tests {
     use super::*;
     use crate::protocol::{
+        constants::{INSTRUCTION_CAPACITY, MAX_QUEUED_PIECES},
         state::{self, StatePaths, TorrentState},
         torrent_file::{Info, Layout},
         tracker::TrackerRequest,
@@ -987,10 +1006,9 @@ mod tests {
             ConnectionHandle {
                 address: address.clone(),
                 choked: false,
-                is_downloading: false,
-                current_piece: None,
+                queue: Default::default(),
                 pending_bytes: Default::default(),
-                in_flight_bytes: 0,
+                receiving: Default::default(),
                 available_pieces: Bitfield::from(vec![0x80], manager.piece_hashes.len()),
                 tx,
             },
@@ -1028,16 +1046,15 @@ mod tests {
         address: &str,
         pieces: &[u32],
     ) -> mpsc::Receiver<ConnectionMessage> {
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, rx) = mpsc::channel(32);
         manager.connections.insert(
             address.to_string(),
             ConnectionHandle {
                 address: address.to_string(),
                 choked: false,
-                is_downloading: false,
-                current_piece: None,
+                queue: Default::default(),
                 pending_bytes: Default::default(),
-                in_flight_bytes: 0,
+                receiving: Default::default(),
                 available_pieces: holding(pieces, manager.piece_hashes.len()),
                 tx,
             },
@@ -1051,6 +1068,14 @@ mod tests {
                 ConnectionMessage::PieceRequest(index) => Some(index),
                 ConnectionMessage::Cancel(_) => None,
             })
+            .collect()
+    }
+
+    fn queued(manager: &ConnectionManager, address: &str) -> Vec<u32> {
+        manager.connections[address]
+            .queue
+            .iter()
+            .map(|piece| piece.index)
             .collect()
     }
 
@@ -1077,9 +1102,7 @@ mod tests {
         manager.fill_request_slots();
 
         assert_eq!(requested(&mut peer), vec![0]);
-        let conn = &manager.connections["a"];
-        assert!(conn.is_downloading);
-        assert_eq!(conn.current_piece, Some(0));
+        assert_eq!(queued(&manager, "a"), vec![0]);
     }
 
     #[tokio::test]
@@ -1163,7 +1186,7 @@ mod tests {
 
         manager.handle_message(copy("loser"));
 
-        assert_eq!(manager.connections["loser"].current_piece, Some(1));
+        assert_eq!(queued(&manager, "loser"), vec![1]);
         assert!(requested(&mut loser).is_empty());
     }
 
@@ -1192,6 +1215,196 @@ mod tests {
         }
     }
 
+    fn pipelining_manager(dir: &Path, count: usize, piece_length: u64) -> ConnectionManager {
+        let mut manager = manager_with_pieces(dir, count, piece_length);
+        manager.end_game = false;
+        manager
+    }
+
+    #[tokio::test]
+    async fn small_pieces_are_queued_until_they_cover_twice_the_request_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = pipelining_manager(dir.path(), 100, 256 << 10);
+        let mut peer = add_peer(&mut manager, "a", &(0..100).collect::<Vec<_>>());
+
+        manager.fill_request_slots();
+        manager.fill_request_slots();
+
+        assert_eq!(requested(&mut peer).len(), 8);
+    }
+
+    #[tokio::test]
+    async fn a_huge_piece_is_queued_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = pipelining_manager(dir.path(), 100, 16 << 20);
+        let mut peer = add_peer(&mut manager, "a", &(0..100).collect::<Vec<_>>());
+
+        manager.fill_request_slots();
+
+        assert_eq!(requested(&mut peer).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_queued_piece_is_released_when_a_peer_chokes_or_leaves() {
+        for departure in [
+            ManagerMessage::ChokeState("a".into(), true),
+            ManagerMessage::Disconnected("a".into()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut manager = pipelining_manager(dir.path(), 100, 256 << 10);
+            let mut peer = add_peer(&mut manager, "a", &(0..100).collect::<Vec<_>>());
+            manager.fill_request_slots();
+            assert_eq!(requested(&mut peer).len(), 8);
+
+            manager.handle_message(departure);
+
+            assert!(manager.piece_owners.is_empty());
+            assert_eq!(manager.requested_pieces.count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_piece_is_released_and_the_rest_of_that_peers_queue_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = pipelining_manager(dir.path(), 100, 256 << 10);
+        let mut peer = add_peer(&mut manager, "a", &every_piece(100));
+        manager.fill_request_slots();
+        let first = requested(&mut peer);
+
+        manager.handle_message(piece_from("a", first[0], b"bad"));
+        settle_next(&mut manager).await;
+
+        let replacements: Vec<u32> = std::iter::from_fn(|| peer.try_recv().ok())
+            .map(|message| match message {
+                ConnectionMessage::PieceRequest(index) => index,
+                ConnectionMessage::Cancel(index) => panic!("cancelled {index}"),
+            })
+            .collect();
+        assert_eq!(replacements.len(), 1);
+        assert_eq!(queued(&manager, "a"), [&first[1..], &replacements].concat());
+        assert_eq!(owner_count(&manager, first[0]), 0);
+        assert!(!manager.requested_pieces.check_piece(first[0]));
+        assert!(
+            first[1..]
+                .iter()
+                .all(|&index| owner_count(&manager, index) == 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_copy_leaves_the_rest_of_the_senders_queue_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 100, shutdown);
+        with_piece_length(&mut manager, 256 << 10);
+        let mut winner = add_peer(&mut manager, "winner", &every_piece(100));
+        manager.fill_request_slots();
+        let shared = requested(&mut winner)[0];
+        let _loser = add_peer(&mut manager, "loser", &every_piece(100));
+        manager.fill_request_slots();
+        manager.assign("loser", shared);
+        let writes = block_writes(&mut manager);
+        manager.handle_message(piece_from("winner", shared, b"x"));
+        let kept: Vec<u32> = queued(&manager, "loser")
+            .into_iter()
+            .filter(|&index| index != shared)
+            .collect();
+
+        manager.handle_message(piece_from("loser", shared, b"x"));
+        assert_eq!(queued(&manager, "loser"), kept);
+        settle_next(&mut manager).await;
+        manager.handle_message(piece_from("loser", shared, b"x"));
+
+        assert_eq!(queued(&manager, "loser"), kept);
+        writes.release();
+    }
+
+    #[tokio::test]
+    async fn tiny_pieces_leave_room_to_cancel_on_the_instruction_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = pipelining_manager(dir.path(), 500, 16 << 10);
+        let (tx, mut peer) = mpsc::channel(INSTRUCTION_CAPACITY);
+        add_silent_peer(&mut manager, "a");
+        let conn = manager.connections.get_mut("a").unwrap();
+        conn.choked = false;
+        conn.tx = tx;
+        conn.available_pieces = holding(&every_piece(500), 500);
+
+        manager.fill_request_slots();
+
+        let taken = queued(&manager, "a");
+        assert_eq!(taken.len(), MAX_QUEUED_PIECES);
+        assert!(taken.len() * (16 << 10) >= REQUEST_WINDOW_BYTES as usize);
+        manager.finalize_piece(taken[0]);
+        assert_eq!(requested(&mut peer), taken);
+        assert!(queued(&manager, "a") == taken[1..]);
+    }
+
+    #[tokio::test]
+    async fn an_idle_peer_duplicates_the_pieces_furthest_back_in_a_slow_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = pipelining_manager(dir.path(), 8, 256 << 10);
+        let mut slow = add_peer(&mut manager, "slow", &(0..8).collect::<Vec<_>>());
+        manager.fill_request_slots();
+        let queued = requested(&mut slow);
+        assert_eq!(queued.len(), 8);
+        let mut fast = add_peer(&mut manager, "fast", &(0..8).collect::<Vec<_>>());
+
+        manager.fill_request_slots();
+
+        let stolen = requested(&mut fast);
+        assert_eq!(
+            stolen,
+            queued.iter().rev().take(4).copied().collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_huge_piece_is_followed_only_once_it_is_nearly_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = pipelining_manager(dir.path(), 100, 16 << 20);
+        let mut peer = add_peer(&mut manager, "a", &(0..100).collect::<Vec<_>>());
+        manager.fill_request_slots();
+        let first = requested(&mut peer)[0];
+        let receiving = manager.connections["a"].receiving.clone();
+
+        receiving.record(first, 14 << 20);
+        manager.handle_message(ManagerMessage::QueueRunningLow);
+        assert!(requested(&mut peer).is_empty());
+
+        receiving.record(first, (14 << 20) + 16384);
+        manager.handle_message(ManagerMessage::QueueRunningLow);
+        assert_eq!(requested(&mut peer).len(), 1);
+        assert_eq!(
+            manager.connections["a"].in_flight(),
+            Some((first, (14 << 20) + 16384))
+        );
+    }
+
+    #[tokio::test]
+    async fn end_game_drains_a_slow_peers_queue_through_a_fast_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 8, shutdown);
+        with_piece_length(&mut manager, 256 << 10);
+        let mut slow = add_peer(&mut manager, "slow", &(0..8).collect::<Vec<_>>());
+        manager.fill_request_slots();
+        requested(&mut slow);
+        let mut fast = add_peer(&mut manager, "fast", &(0..8).collect::<Vec<_>>());
+        manager.fill_request_slots();
+        let mut pending = requested(&mut fast);
+
+        while let Some(index) = pending.pop() {
+            manager.handle_message(piece_from("fast", index, b"x"));
+            while let Some(finished) = manager.piece_tasks.join_next().await {
+                manager.advance(finished);
+            }
+            pending.extend(requested(&mut fast));
+        }
+
+        assert_eq!(manager.bitfield.count(), 8);
+    }
+
     fn manager_before_end_game(dir: &Path, piece_count: usize) -> ConnectionManager {
         let (_, shutdown) = watch::channel(false);
         let (mut manager, _) = manager_with_blocked_checkpoint(dir, shutdown);
@@ -1209,10 +1422,9 @@ mod tests {
             ConnectionHandle {
                 address: address.to_string(),
                 choked: true,
-                is_downloading: false,
-                current_piece: None,
+                queue: Default::default(),
                 pending_bytes: Default::default(),
-                in_flight_bytes: 0,
+                receiving: Default::default(),
                 available_pieces: Bitfield::new(manager.piece_hashes.len()),
                 tx,
             },
@@ -1358,6 +1570,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (shutdown_tx, shutdown) = watch::channel(false);
         let (mut manager, mut events) = manager_of(dir.path(), 20, shutdown);
+        with_piece_length(&mut manager, 16 << 20);
         let mut requests = add_peer(&mut manager, "a", &every_piece(20));
         manager.fill_request_slots();
         let first = requested(&mut requests)[0];
@@ -1575,6 +1788,15 @@ mod tests {
         assert_eq!((saved.status, saved.have.as_str()), (Status::Stopped, "80"));
     }
 
+    fn with_piece_length(manager: &mut ConnectionManager, piece_length: u64) {
+        let total_length = piece_length * manager.piece_hashes.len() as u64;
+        manager.dialer = Dialer::new(
+            PieceLayout::new(piece_length, total_length),
+            [0; 20],
+            "peer".into(),
+        );
+    }
+
     fn every_piece(piece_count: u32) -> Vec<u32> {
         (0..piece_count).collect()
     }
@@ -1589,6 +1811,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_shutdown_tx, shutdown) = watch::channel(false);
         let (mut manager, mut events) = manager_of(dir.path(), 8, shutdown);
+        with_piece_length(&mut manager, 16 << 20);
         let _winner = add_peer(&mut manager, "winner", &[0]);
         let mut loser = add_peer(&mut manager, "loser", &[0]);
         manager.end_game = true;
@@ -1608,7 +1831,7 @@ mod tests {
         assert_eq!(manager.bitfield.count(), 0);
         manager.handle_message(piece_from("loser", 0, b"x"));
 
-        assert_eq!(manager.connections["loser"].current_piece, Some(1));
+        assert_eq!(queued(&manager, "loser"), [1]);
         assert!(requested(&mut loser).is_empty());
         writes.release();
         settle_next(&mut manager).await;
@@ -1652,7 +1875,7 @@ mod tests {
 
         assert_eq!(requested(&mut bad), [0]);
         assert!(requested(&mut slow).is_empty());
-        assert_eq!(manager.connections["slow"].current_piece, Some(0));
+        assert_eq!(queued(&manager, "slow"), [0]);
         assert!(manager.requested_pieces.check_piece(0));
         assert_eq!(owner_count(&manager, 0), 2);
     }
