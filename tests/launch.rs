@@ -1,8 +1,13 @@
+mod support;
+
 use std::{
     fs,
     path::Path,
     process::{Command, Output},
+    thread,
+    time::{Duration, Instant},
 };
+
 fn tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
         .prefix("ts")
@@ -309,6 +314,15 @@ fn desktop_remote_reopens_on_server_and_reports_here() {
     );
     assert!(!h.join("server/notices").exists());
     assert!(!h.join("server/new").exists());
+    let lock_path = h.join(format!("server/.local/state/tessera/{HASH}.lock"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !support::worker_has_exited(&lock_path) {
+        assert!(
+            Instant::now() < deadline,
+            "worker did not exit: {lock_path:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     fs::rename(h.join("server/server's files"), h.join("moved")).unwrap();
     assert!(failure(open(h)).contains("server's files"));
     assert!(!h.join("server/new").exists());

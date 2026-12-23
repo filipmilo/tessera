@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     collections::HashSet,
     fs,
@@ -230,12 +232,14 @@ async fn wait_for_state(home: &Path, expected: &str) -> Value {
 }
 
 async fn wait_for_worker(home: &Path, torrent: &Torrent) {
-    within(async {
-        while torrent.state_file(home, "sock").exists() {
+    let lock_path = torrent.state_file(home, "lock");
+    timeout(LIMIT, async {
+        while !support::worker_has_exited(&lock_path) {
             sleep(Duration::from_millis(20)).await;
         }
     })
-    .await;
+    .await
+    .unwrap_or_else(|_| panic!("worker did not exit: {}", lock_path.display()));
 }
 
 fn executable(path: &Path, script: &str) {
