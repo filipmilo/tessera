@@ -600,6 +600,8 @@ impl Connection {
 
                     match instruction {
                         ConnectionMessage::PieceRequest(_) if self.refused => {}
+                        ConnectionMessage::PieceRequest(index)
+                            if self.in_progress.contains_key(&index) => {}
                         ConnectionMessage::PieceRequest(index) => {
                             if self.in_flight_requests.is_empty() {
                                 last_progress = Instant::now();
@@ -1354,6 +1356,30 @@ mod tests {
                 .any(|event| matches!(event, Some(ManagerMessage::ChokeState(_, false))))
         );
         assert!(manager.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_piece_already_being_fetched_is_not_requested_twice() {
+        let (mut peer, instructions, _manager) = serving(two_pieces_of_two_blocks()).await;
+        for piece in [0, 0, 1] {
+            instructions
+                .send(ConnectionMessage::PieceRequest(piece))
+                .await
+                .unwrap();
+        }
+
+        let mut bytes = [0; 5 + 4 * 17];
+        peer.read_exact(&mut bytes).await.unwrap();
+
+        assert_eq!(
+            requests_in(&bytes),
+            vec![
+                (0, 0, 16384),
+                (0, 16384, 16384),
+                (1, 0, 16384),
+                (1, 16384, 16384)
+            ]
+        );
     }
 
     #[tokio::test]
