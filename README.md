@@ -2,7 +2,7 @@
 
 ## What it is
 
-A Rust BitTorrent v1 client that downloads single- and multi-file torrents from `.torrent` files and magnet links, resumes saved downloads, and shows progress in a live terminal dashboard. Downloads can also run in the foreground without a dashboard or as detached background processes. Start them on this machine or on a server over SSH, including from the Linux desktop.
+A Rust BitTorrent v1 client that downloads single- and multi-file torrents from `.torrent` files and magnet links, resumes saved downloads, and shows progress in a live terminal dashboard. Downloads can also run in the foreground without a dashboard or as detached background processes. Start them on this machine or on a server over SSH, including from desktop file and link handlers.
 
 Watch Tessera download and verify a 1.6 GiB Proxmox VE ISO from local peers in this 42-second time-lapse.
 
@@ -60,7 +60,7 @@ In the attached TUI, press **S** to stop the download and save progress or **Esc
 
 `status` lists saved downloads. Add `--json` for the raw state records. `status` and `attach` accept a case-insensitive name substring or info-hash prefix as their optional query. `stop` requires a query. Both `attach` and `stop` require exactly one matching active download. If several are listed, retry with a specific hash prefix.
 
-The CLI uses `--dest`, then the configured destination, then the current directory. Use the same destination and state directory when resuming. The state directory is chosen from `--state-dir`, `TESSERA_STATE_DIR`, `$XDG_STATE_HOME/tessera`, then `~/.local/state/tessera`. It stores a JSON progress record, a copy of the torrent, a lock and a live Unix socket keyed by info hash. A saved download that has gone more than 15 seconds without an update appears as `interrupted` in the status table.
+Without a destination prompt, `download` uses `--dest`, then the configured destination, then the current directory. Use the same destination and state directory when resuming. The state directory is chosen from `--state-dir`, `TESSERA_STATE_DIR`, `$XDG_STATE_HOME/tessera`, then `~/.local/state/tessera`. It stores a JSON progress record, a copy of the torrent, a lock and a live Unix socket keyed by info hash. A saved download that has gone more than 15 seconds without an update appears as `interrupted` in the status table.
 
 The dashboard shows the piece number under `IN FLIGHT` and the bytes received for that piece under `RECEIVED`. Transfer speed includes incoming blocks. The piece count and saved progress advance after verification and writing to disk. A peer with outstanding requests gets 90 seconds to deliver the next valid block before Tessera disconnects and releases its requests.
 
@@ -76,13 +76,24 @@ To resume, rerun `download` with the same torrent, destination and state directo
 
 Copy the full magnet link, including its `tr` tracker parameters, and quote it in the shell. For a public test download, choose the aarch64 **ROOTFS - glibc - 20250202** magnet for `void-aarch64-ROOTFS-20250202.tar.xz`. Its v1 info hash is `fb731a527a349cc61c6381c37dae97173d1c069d`. [Void Linux magnets on FOSS Torrents](https://fosstorrents.com/distributions/void-linux/)
 
+Set `MAGNET` to the copied link. In a terminal, run the first command to choose a folder and open the foreground dashboard, or use the second command to choose a folder and start a background download.
+
+```sh
+tessera --local download --state-dir "$STATE" -- "$MAGNET"
+tessera --local download --state-dir "$STATE" --detach -- "$MAGNET"
+```
+
+Type an absolute folder path or the number of a configured folder. When the prompt shows a saved or configured local folder next to **Enter**, press **Enter** to select it. Type `q` and press Enter or send EOF with Ctrl+D to cancel before a worker starts.
+
+Pass `--dest` to skip the prompt. `download --headless` also skips the prompt, as does running `download` with any standard stream outside a terminal. For unattended downloads, pass the destination explicitly.
+
 ```sh
 tessera --local download --dest "$DEST" --state-dir "$STATE" --detach -- "$MAGNET"
 tessera --local status --state-dir "$STATE"
 tessera --local attach --state-dir "$STATE"
 ```
 
-Set `MAGNET` to the copied link before running the example. A v1 link has an `xt=urn:btih:…` info hash. For a new magnet, Tessera needs a supported tracker in the link and a peer that serves metadata. It supports HTTP, HTTPS and IPv4 UDP trackers with an explicit port for UDP. DHT and peer exchange are unavailable. Use a corresponding `.torrent` file or a magnet with a supported tracker if a trackerless magnet fails.
+A v1 link has an `xt=urn:btih:…` info hash. For a new magnet, Tessera needs a supported tracker in the link and a peer that serves metadata. It supports HTTP, HTTPS and IPv4 UDP trackers with an explicit port for UDP. DHT and peer exchange are unavailable. Use a corresponding `.torrent` file or a magnet with a supported tracker if a trackerless magnet fails.
 
 `status` shows `resolving metadata` while the worker looks up peers and verifies metainfo. At this stage the displayed name comes from the link, or defaults to the info hash. Attach or stop by hash prefix if the name is ambiguous or changes after resolution. Once metadata is verified, the status changes to `downloading`, and later to `completed`, `stopped` or `failed`. The status table marks a stale active job `interrupted`. View the saved status with `--json` and check the worker log for failure details.
 
@@ -111,6 +122,20 @@ Each machine uses its own `dest`. Set it to an absolute path or one beginning wi
 }
 ```
 
+For named folders, add a `destinations` map to `config.json` on the machine where you run Tessera. Each value is an absolute path on the selected download target. For this example, `nas` is the launcher's default SSH host.
+
+```json
+{
+  "host": "nas",
+  "destinations": {
+    "Linux images": "/media/downloads/linux",
+    "Archives": "/media/downloads/archives"
+  }
+}
+```
+
+The download account needs write access to the chosen folder or its parent, and to the state directory.
+
 ### Run over SSH
 
 Install the same Tessera build on both machines. Both builds must support magnet requests for SSH magnet downloads. The client uses the system SSH configuration with batch mode enabled. Verify that a noninteractive command can find the remote executable and finish without a prompt. Substitute your SSH alias for `nas`.
@@ -118,14 +143,14 @@ Install the same Tessera build on both machines. Both builds must support magnet
 ```sh
 ssh -o BatchMode=yes nas tessera --version
 tessera --host nas download "$TORRENT" --detach
-tessera --host nas download --detach -- "$MAGNET"
+tessera --host nas download --dest /media/downloads --detach -- "$MAGNET"
 tessera --host nas status --json
 tessera --host nas attach debian
 tessera --host nas stop debian
 tessera --local status
 ```
 
-Tessera sends the `.torrent` metainfo (up to 64 MiB) or the magnet URI (up to 64 KiB) over SSH. The remote worker resolves magnet metadata, contacts trackers and peers, and stores the files, progress and logs. `--dest`, `--state-dir` and `--log-file` apply on the selected machine. Use absolute paths on the server to avoid local shell expansion and ambiguity over the remote working directory. An explicit `--dest .` chooses that working directory.
+Tessera sends the `.torrent` metainfo (up to 64 MiB) or the magnet URI (up to 64 KiB) over SSH. The remote worker resolves magnet metadata, contacts trackers and peers, and stores the files, progress and logs. `--dest`, `--state-dir` and `--log-file` apply on the selected machine. Use absolute paths on the server to avoid local shell expansion and ambiguity over the remote working directory. An explicit `download --dest .` chooses that working directory. An interactive magnet command without `--dest` prompts on your machine for a folder on the server.
 
 | Launch | What happens |
 | --- | --- |
@@ -138,7 +163,7 @@ Tessera never falls back to another machine on failure. If startup is unconfirme
 
 ### Open torrents and magnet links on the Linux desktop
 
-Install Tessera at a stable location on your `PATH`. Install Zenity for the folder picker. `notify-send` is optional and supplies desktop notifications when a notification service is running. The installer uses `update-desktop-database`, when available, to refresh the MIME cache. Run the installer in your desktop account, even when downloads run on a server.
+Install Tessera at a stable location on your `PATH`. `notify-send` is optional and supplies desktop notifications when a notification service is running. The installer uses `update-desktop-database`, when available, to refresh the MIME cache. Run the installer in your desktop account, even when downloads run on a server.
 
 ```sh
 tessera install-desktop
@@ -153,23 +178,13 @@ xdg-mime default tessera-magnet.desktop x-scheme-handler/magnet
 xdg-mime query default x-scheme-handler/magnet
 ```
 
-The installer writes `tessera.desktop`, plus `tessera-magnet.desktop` when requested, under `$XDG_DATA_HOME/applications` (default `~/.local/share/applications`). The entries record the current executable path. Rerun the appropriate installer command if you move the binary. Open a saved `.torrent` in the file manager or click a magnet link in your browser and accept its prompt to open Tessera. Saving a `.torrent` leaves it idle until you open it.
+The installer writes `tessera.desktop`, plus `tessera-magnet.desktop` when requested, under `$XDG_DATA_HOME/applications` (default `~/.local/share/applications`). The entries set `Terminal=true` and invoke `tessera open` using the recorded executable path. Rerun the appropriate installer command if you move the binary. Open a saved `.torrent` in the file manager or click a magnet link in your browser and accept its prompt to open Tessera. Saving a `.torrent` leaves it idle until you open it.
 
-For named folders, add a `destinations` map to `config.json` on the desktop. Each value is an absolute path on the selected download target. For this example, `nas` is the desktop's default SSH host.
+### Use the desktop launch command in a terminal
 
-```json
-{
-  "host": "nas",
-  "destinations": {
-    "Linux images": "/media/downloads/linux",
-    "Archives": "/media/downloads/archives"
-  }
-}
-```
+`open` starts a background worker after any folder prompt. It prompts for magnets and for `.torrent` files when named folders are configured. A `.torrent` file without named folders uses the target's configured `dest`. Pass `open --dest` with an absolute path on the target to skip the prompt, including when running without a terminal.
 
-Use paths on your desktop for local downloads and paths on the server for remote downloads. The download account needs write access to the chosen folder, or its parent if Tessera must create it, and to its state directory. The picker offers the presets and **Custom folder…**. For a local custom destination, Zenity opens a folder chooser. For SSH it asks for an absolute path on the server. Cancel to leave without starting a download. With no presets, a magnet opens the custom picker directly, and a `.torrent` open uses the target's configured `dest`.
-
-Use `open --dest` with an absolute path on the target to skip the picker. `open` always starts a background worker. The launcher reports startup, duplicate launches and errors. Local workers also notify on completion or failure. Use `status` or `attach` on the same target to monitor progress.
+The launcher reports startup, duplicate launches and errors. When a desktop notification service is available, local workers also send completion or failure notifications. Use `status` or `attach` on the same target to monitor progress.
 
 ```sh
 tessera --local open --dest "$DEST" -- "$MAGNET"
@@ -178,7 +193,25 @@ tessera --host nas status
 tessera --host nas attach
 ```
 
-A desktop reopen on the same target keeps the saved folder. A local reopen with a saved destination skips the picker. An SSH reopen can still show the picker on your desktop, and the remote worker uses the saved folder. Tessera checks existing files before resuming. If files are missing, replaced or resized, inspect them before resuming. Older state files without an output identity still load. To resume an incomplete download from an older version, verify the path and run `tessera download "$TORRENT" --dest "$DEST" --recheck` on the correct target. A fresh desktop open refuses an occupied output file or top-level directory. For a different location, choose an empty folder with `download --dest`. Manual downloads may resize existing files.
+A desktop reopen on the same target keeps the saved folder. A local desktop reopen with a saved destination skips the prompt. An SSH reopen can still prompt for a folder, and the remote worker uses the saved folder. Tessera checks existing files before resuming. If files are missing, replaced or resized, inspect them before resuming. Older state files without an output identity still load. To resume an incomplete download from an older version, verify the path and run `tessera download "$TORRENT" --dest "$DEST" --recheck` on the correct target. A fresh desktop open refuses an occupied output file or top-level directory. For a different location, choose an empty folder with `download --dest`. Manual downloads may resize existing files.
+
+### Open torrents and magnet links on macOS
+
+To add a desktop handler on macOS, run the optional installer from the source checkout with the absolute path to the Tessera binary.
+
+```sh
+./packaging/macos/install-handler "/absolute/path/to/tessera"
+```
+
+The installer creates `~/Applications/Tessera Terminal.app`, which launches `tessera open` in Terminal. Select **Tessera Terminal** in Finder's **Open With** menu for `.torrent` files. To send a magnet link directly to the app, use macOS's `open` command.
+
+```sh
+open -a "$HOME/Applications/Tessera Terminal.app" "$MAGNET"
+```
+
+To make Tessera Terminal the default magnet handler with duti installed, run `duti -s io.github.filipmilo.tessera.terminal magnet`. [duti manual](https://github.com/moretension/duti/blob/master/duti.1)
+
+If you move the Tessera binary, move the existing app aside and rerun the installer with the new path.
 
 ### Command help
 
@@ -212,7 +245,7 @@ Arguments:
   <TORRENT>  Local path to a .torrent file or a BitTorrent v1 magnet URI
 
 Options:
-  -d, --dest <DIR>       Output directory on the target [default: configured dest or .]
+  -d, --dest <DIR>       Output directory on the target [default: terminal prompt for interactive magnets, otherwise configured dest or .]
       --host <HOST>      Run on an SSH host instead of the configured target
       --local            Run on this machine, ignoring the configured host
       --state-dir <DIR>  Directory for state and logs [default: $TESSERA_STATE_DIR, else $XDG_STATE_HOME/tessera, else ~/.local/state/tessera]
@@ -232,7 +265,7 @@ Arguments:
   <TORRENT>  Local path to a .torrent file or a BitTorrent v1 magnet URI
 
 Options:
-  -d, --dest <DIR>   Use an absolute output directory on the target and skip the desktop picker
+  -d, --dest <DIR>   Use an absolute output directory on the target and skip the terminal prompt
       --host <HOST>  Run on an SSH host instead of the configured target
       --local        Run on this machine, ignoring the configured host
   -h, --help         Print help
