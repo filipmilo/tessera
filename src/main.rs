@@ -20,6 +20,7 @@ mod cli;
 mod config;
 mod desktop;
 mod detach;
+mod display;
 mod headless;
 mod protocol;
 mod remote;
@@ -38,31 +39,66 @@ async fn run(cli: Cli) -> ExitCode {
     let open = matches!(cli.command, Command::Open { .. });
     let result = dispatch(cli).await;
     if open && let Err(error) = &result {
-        desktop::notify(error)
+        desktop::notify(error);
     }
-    report(result)
+    let exit_code = report(result);
+    if open
+        && exit_code != ExitCode::SUCCESS
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+    {
+        eprintln!("Press Enter to close.");
+        let _ = io::stdin().read_line(&mut String::new());
+    }
+    exit_code
 }
 
 async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
-    if let Command::Receive { terminal } = cli.command {
-        return remote::receive(terminal).await;
-    }
-    if matches!(cli.command, Command::InstallDesktop) {
-        if cli.host.is_some() {
+    let Cli {
+        host,
+        local,
+        command,
+    } = cli;
+    let command = match command {
+        Command::Receive { terminal } => return remote::receive(terminal).await,
+        Command::InstallDesktop { .. } if host.is_some() => {
             return Err("install-desktop only installs on this machine. Omit --host".into());
         }
-        return desktop::install();
-    }
-    if let Some(host) = config::target(cli.host, cli.local)? {
-        return remote::run(&host, cli.command);
-    }
-    match cli.command {
-        Command::Receive { .. } | Command::InstallDesktop => unreachable!(),
-        Command::Open { torrent } => download(desktop::request(torrent, false), None).await,
-        Command::Download(args) => download(args, None).await,
-        Command::Status(args) => show_status(args),
-        Command::Stop(args) => attach::stop(args).await,
-        Command::Attach(args) => attach::run(args).await,
+        Command::InstallDesktop { magnet } => return desktop::install(magnet),
+        Command::Download(mut args) if local && args.headless => {
+            detach::receive_magnet(&mut args)?;
+            Command::Download(args)
+        }
+        Command::Open { torrent, dest } => {
+            let Some((args, host)) = desktop::request(torrent, dest, host, local)? else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            return match host.as_deref() {
+                Some(host) => remote::open(host, args),
+                None => download(args, None).await,
+            };
+        }
+        command => command,
+    };
+    let host = config::target(host, local)?;
+    match (host.as_deref(), command) {
+        (host, Command::Download(args)) => {
+            let Some(args) = desktop::request_cli(args, host)? else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            match host {
+                Some(host) => remote::run(host, Command::Download(args)),
+                None => download(args, None).await,
+            }
+        }
+        (Some(host), command) => remote::run(host, command),
+        (None, Command::Status(args)) => show_status(args),
+        (None, Command::Stop(args)) => attach::stop(args).await,
+        (None, Command::Attach(args)) => attach::run(args).await,
+        (None, Command::Open { .. } | Command::Receive { .. } | Command::InstallDesktop { .. }) => {
+            unreachable!()
+        }
     }
 }
 
@@ -118,7 +154,7 @@ async fn claim(args: &DownloadArgs, state_dir: &Path) -> Result<Claim, String> {
             }
             Err(_) => {}
         }
-        if let Some(started) = active_download(&args.torrent, state_dir)? {
+        if let Some(started) = active_download(&args.torrent, state_dir, deadline).await? {
             return Ok(Claim::Active(started));
         }
         if Instant::now() >= deadline {
@@ -128,25 +164,38 @@ async fn claim(args: &DownloadArgs, state_dir: &Path) -> Result<Claim, String> {
     }
 }
 
-fn active_download(torrent: &Path, state_dir: &Path) -> Result<Option<detach::Started>, String> {
-    let (name, info_hash) = DownloadTask::describe(torrent)?;
+async fn active_download(
+    torrent: &Path,
+    state_dir: &Path,
+    deadline: Instant,
+) -> Result<Option<detach::Started>, String> {
+    let (_, info_hash) = DownloadTask::describe(torrent)?;
     let paths = protocol::state::StatePaths::new(state_dir, &info_hash);
-
-    Ok(protocol::state::load(&paths.json)?
-        .filter(|state| {
-            state.info_hash == info_hash
-                && state.name == name
-                && status::shown(state, SystemTime::now()) == status::Shown::Downloading
-        })
-        .and_then(|state| {
-            Some(detach::Started {
-                outcome: detach::Startup::Active,
-                pid: state.pid?,
-                destination: state.destination,
-                name,
-                info_hash,
-            })
-        }))
+    let Some(state) = status::load_latest(&paths)?.filter(|state| {
+        state.info_hash == info_hash && status::shown(state, SystemTime::now()).is_active()
+    }) else {
+        return Ok(None);
+    };
+    let Some(pid) = state.pid else {
+        return Ok(None);
+    };
+    if !tokio::time::timeout_at(deadline.into(), protocol::control::connect(&paths.sock))
+        .await
+        .is_ok_and(|result| result.is_ok())
+    {
+        return Ok(None);
+    }
+    Ok(Some(detach::Started {
+        outcome: if state.status == protocol::state::Status::Resolving {
+            detach::Startup::ResolvingActive
+        } else {
+            detach::Startup::Active
+        },
+        pid,
+        destination: state.destination,
+        name: state.name,
+        info_hash,
+    }))
 }
 
 async fn download(
@@ -183,25 +232,19 @@ async fn download(
     };
     drop(staged);
     let _log_guard = init_logging(log_path.as_deref())?;
-    let prepared = locked.prepare(&args).inspect_err(|message| {
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let hub = Arc::new(Hub::spawn(event_rx));
+    let progress = hub.forward();
+    let notify = args.origin == cli::Origin::Desktop;
+    let prepared = locked.serve(args, hub).await.inspect_err(|message| {
         if log_path.is_some() {
             tracing::error!("{message}");
         }
     })?;
 
-    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
-    let hub = Arc::new(Hub::spawn(event_rx));
-    let progress = hub.forward();
-    let prepared = prepared.serve(hub).await?;
     if mode == RunMode::Headless {
         return Ok(headless::exit_code(
-            &headless::run_headless(
-                prepared,
-                event_tx,
-                progress,
-                args.origin == cli::Origin::Desktop,
-            )
-            .await?,
+            &headless::run_headless(prepared, event_tx, progress, notify).await?,
         ));
     }
 
@@ -211,8 +254,7 @@ async fn download(
 fn start_detached(args: &DownloadArgs, state_dir: &Path) -> Result<detach::Started, String> {
     let cwd = std::env::current_dir()
         .map_err(|error| format!("cannot read current directory: {error}"))?;
-    let argv = detach::detached_argv(args, state_dir, &cwd);
-    detach::spawn_detached(argv).map_err(|error| format!("cannot start detached download: {error}"))
+    detach::spawn_detached(args, state_dir, &cwd)
 }
 
 async fn run_tui(

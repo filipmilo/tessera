@@ -721,6 +721,8 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
+    use std::{future::poll_fn, pin::pin, task::Poll};
+
     use tokio::net::TcpListener;
 
     use super::*;
@@ -1218,6 +1220,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_piece_request_can_interleave_with_a_fragmented_have() {
+        let have = Messages::Have(0).to_bytes();
+        for split in [2, 6] {
+            let (mut connection, mut peer, mut manager) = idle_connection().await;
+            let instructions = connection.conn_tx.clone();
+            peer.write_all(&have[..split]).await.unwrap();
+            connection.stream.readable().await.unwrap();
+
+            let mut serving = pin!(connection.serve());
+            poll_fn(|context| {
+                assert!(serving.as_mut().poll(context).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+
+            let exchange = async {
+                instructions
+                    .send(ConnectionMessage::PieceRequest(0))
+                    .await
+                    .unwrap();
+                let mut received = [0; 22];
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(requests_in(&received), [(0, 0, REQUEST_BLOCK_SIZE as u32)]);
+                peer.write_all(&have[split..]).await.unwrap();
+                peer.shutdown().await.unwrap();
+            };
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(serving, exchange);
+            })
+            .await
+            .unwrap();
+
+            let announcement = loop {
+                let event = next_event(&mut manager).await;
+                if !matches!(event, Some(ManagerMessage::QueueRunningLow)) {
+                    break event;
+                }
+            };
+            assert!(
+                matches!(announcement, Some(ManagerMessage::PieceAvailable(_, 0))),
+                "lost the peer frame split at byte {split}"
+            );
+            assert!(matches!(
+                next_event(&mut manager).await,
+                Some(ManagerMessage::Disconnected(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn a_length_beyond_any_legitimate_frame_disconnects() {
         assert_disconnects_on((32 * 1024 + 1u32).to_be_bytes().to_vec()).await;
     }
@@ -1233,6 +1286,17 @@ mod tests {
             vec![8; 14],
         ] {
             assert_disconnects_on(frame(&body)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_frame_at_eof_is_rejected() {
+        for mut wire in [&[0, 0][..], &[0, 0, 0, 5, 4]] {
+            let error = FrameReader::new(1)
+                .next_message(&mut wire)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
         }
     }
 

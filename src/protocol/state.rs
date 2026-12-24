@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,6 +13,7 @@ pub const STATE_VERSION: u32 = 1;
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
+    Resolving,
     Downloading,
     Stopped,
     Completed,
@@ -25,9 +26,13 @@ pub struct TorrentState {
     pub info_hash: String,
     pub name: String,
     pub destination: PathBuf,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub total_length: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub piece_length: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub piece_count: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub have: String,
     pub status: Status,
     pub updated_at: String,
@@ -39,6 +44,12 @@ pub struct TorrentState {
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +59,8 @@ pub struct StatePaths {
     pub torrent: PathBuf,
     pub lock: PathBuf,
     pub sock: PathBuf,
+    pub resolution: PathBuf,
+    resolution_tmp: PathBuf,
 }
 
 impl StatePaths {
@@ -59,22 +72,72 @@ impl StatePaths {
             torrent: named("torrent"),
             lock: named("lock"),
             sock: named("sock"),
+            resolution: named("resolve"),
+            resolution_tmp: named("resolve.tmp"),
+        }
+    }
+
+    pub fn record_resolution(&self, state: &TorrentState) -> Result<(), String> {
+        write_atomic(state, &self.resolution, &self.resolution_tmp).map_err(|error| {
+            format!(
+                "cannot save metadata status {}: {error}",
+                self.resolution.display()
+            )
+        })
+    }
+
+    pub fn clear_resolution(&self) -> Result<(), String> {
+        match fs::remove_file(&self.resolution) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "cannot remove metadata status {}: {error}",
+                self.resolution.display()
+            )),
         }
     }
 }
 
 pub fn save_atomic(state: &TorrentState, paths: &StatePaths) -> io::Result<()> {
+    write_atomic(state, &paths.json, &paths.tmp)
+}
+
+fn write_atomic(state: &TorrentState, path: &Path, tmp: &Path) -> io::Result<()> {
     let serialised = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
-    let mut file = File::create(&paths.tmp)?;
+    let mut file = File::create(tmp)?;
     file.write_all(&serialised)?;
     file.sync_all()?;
-    fs::rename(&paths.tmp, &paths.json)
+    fs::rename(tmp, path)
 }
 
 pub fn load(path: &Path) -> Result<Option<TorrentState>, String> {
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
+    load_file(path, |state, _| state)
+}
+
+pub fn load_with_modified(
+    path: &Path,
+) -> Result<Option<(TorrentState, Option<SystemTime>)>, String> {
+    load_file(path, |state, file| {
+        let modified = file
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        (state, modified)
+    })
+}
+
+fn load_file<T>(
+    path: &Path,
+    loaded: impl FnOnce(TorrentState, File) -> T,
+) -> Result<Option<T>, String> {
+    let opened = File::open(path).and_then(|mut file| {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((file, bytes))
+    });
+    match opened {
+        Ok((file, bytes)) => serde_json::from_slice(&bytes)
+            .map(|state| Some(loaded(state, file)))
             .map_err(|error| format!("invalid state file {}: {error}", path.display())),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!(
@@ -113,7 +176,7 @@ pub fn acquire_lock(path: &Path) -> io::Result<File> {
 }
 
 pub fn now_rfc3339() -> String {
-    humantime::format_rfc3339_seconds(SystemTime::now()).to_string()
+    humantime::format_rfc3339_nanos(SystemTime::now()).to_string()
 }
 
 #[derive(Default)]
@@ -353,6 +416,7 @@ mod tests {
             peers_live: None,
             pid: None,
             output_id: None,
+            error: None,
         }
     }
 

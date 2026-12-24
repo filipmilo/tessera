@@ -1,0 +1,73 @@
+#!/bin/sh
+set -eu
+
+if [ "$(uname -s)" != Darwin ]; then
+    printf '%s\n' 'The Tessera Terminal handler requires macOS.' >&2
+    exit 1
+fi
+
+case "${1-}" in
+    /*) tessera=$1 ;;
+    *) printf 'Usage: %s /absolute/path/to/tessera\n' "$0" >&2; exit 1 ;;
+esac
+if [ "$#" -ne 1 ] || [ ! -f "$tessera" ] || [ ! -x "$tessera" ]; then
+    printf 'Supply one absolute path to an executable Tessera binary.\n' >&2
+    exit 1
+fi
+
+source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+applications_dir=$HOME/Applications
+app_name='Tessera Terminal.app'
+app_path=$applications_dir/$app_name
+if [ -e "$app_path" ] || [ -L "$app_path" ]; then
+    printf 'Move the existing app before reinstalling: %s\n' "$app_path" >&2
+    exit 1
+fi
+
+/bin/mkdir -p "$applications_dir"
+staging_dir=$(/usr/bin/mktemp -d "$applications_dir/.tessera-install.XXXXXXXX")
+trap '/bin/rm -rf "$staging_dir"' EXIT
+trap 'exit 1' HUP INT TERM
+
+staged_app=$staging_dir/$app_name
+/usr/bin/osacompile -o "$staged_app" "$source_dir/handler.applescript"
+resources=$staged_app/Contents/Resources
+/usr/bin/install -m 700 "$source_dir/run.command" "$resources/run.command"
+printf '%s' "$tessera" > "$resources/tessera-path"
+
+plist=$staged_app/Contents/Info.plist
+/usr/bin/plutil -remove CFBundleIdentifier "$plist" >/dev/null 2>&1 || :
+/usr/bin/plutil -insert CFBundleIdentifier -string io.github.filipmilo.tessera.terminal "$plist"
+/usr/bin/plutil -insert CFBundleURLTypes -json '[{
+    "CFBundleURLName": "BitTorrent Magnet URL",
+    "CFBundleTypeRole": "Viewer",
+    "CFBundleURLSchemes": ["magnet"]
+}]' "$plist"
+/usr/bin/plutil -remove CFBundleDocumentTypes "$plist" >/dev/null 2>&1 || :
+/usr/bin/plutil -insert CFBundleDocumentTypes -json '[{
+    "CFBundleTypeName": "BitTorrent Document",
+    "CFBundleTypeRole": "Viewer",
+    "LSHandlerRank": "Alternate",
+    "LSItemContentTypes": ["org.bittorrent.torrent", "com.bittorrent.torrent"]
+}]' "$plist"
+/usr/bin/plutil -insert UTImportedTypeDeclarations -json '[{
+    "UTTypeIdentifier": "org.bittorrent.torrent",
+    "UTTypeDescription": "BitTorrent Document",
+    "UTTypeConformsTo": ["public.data"],
+    "UTTypeTagSpecification": {
+        "public.filename-extension": ["torrent"],
+        "public.mime-type": ["application/x-bittorrent"]
+    }
+}]' "$plist"
+/usr/bin/plutil -insert LSUIElement -bool YES "$plist"
+/usr/bin/plutil -lint "$plist"
+/usr/bin/codesign --force --sign - "$staged_app"
+/usr/bin/codesign --verify "$staged_app"
+
+/bin/mv -n "$staged_app" "$applications_dir/"
+if [ -e "$staged_app" ]; then
+    printf 'An app already exists at %s\n' "$app_path" >&2
+    exit 1
+fi
+
+printf 'Installed %s\n' "$app_path"

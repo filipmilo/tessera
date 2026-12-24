@@ -4,7 +4,6 @@ use super::{
     bitfield::Bitfield,
     state::{STATE_VERSION, TorrentState},
     storage::Storage,
-    utils::sha1,
 };
 
 #[derive(Debug, PartialEq)]
@@ -54,20 +53,23 @@ fn recheck_instead(reason: &str) -> ResumePlan {
     ResumePlan::Recheck
 }
 
-pub fn recheck(storage: &mut Storage, piece_hashes: &[[u8; 20]]) -> Bitfield {
-    let mut have = Bitfield::new(piece_hashes.len());
-    piece_hashes
-        .iter()
-        .enumerate()
-        .for_each(|(index, expected)| {
-            if storage
-                .read_piece(index as u32)
-                .is_ok_and(|piece| sha1(&piece) == *expected)
-            {
-                have.set_downloaded(index);
+pub fn recheck(
+    storage: &Storage,
+    piece_hashes: &[[u8; 20]],
+    should_stop: &impl Fn() -> bool,
+) -> Option<Bitfield> {
+    let mut buffer = vec![0; 256 * 1024];
+    piece_hashes.iter().enumerate().try_fold(
+        Bitfield::new(piece_hashes.len()),
+        |mut have, (index, expected)| {
+            match storage.hash_piece(index as u32, &mut buffer, should_stop) {
+                Ok(Some(actual)) if actual == *expected => have.set_downloaded(index),
+                Ok(None) => return None,
+                _ => {}
             }
-        });
-    have
+            Some(have)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -76,6 +78,7 @@ mod tests {
     use crate::protocol::{
         state::Status,
         torrent_file::{FileEntry, Info, Layout},
+        utils::sha1,
     };
 
     fn expected() -> Expected<'static> {
@@ -103,6 +106,7 @@ mod tests {
             peers_live: None,
             pid: None,
             output_id: None,
+            error: None,
         }
     }
 
@@ -177,9 +181,37 @@ mod tests {
     }
 
     #[test]
+    fn recheck_can_stop_before_finishing_a_large_piece() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let length = 1024 * 1024;
+        let info = Info {
+            name: "payload".into(),
+            piece_length: length,
+            pieces: Vec::new(),
+            layout: Layout::Single { length },
+        };
+        let storage = Storage::create(dir.path(), &info).unwrap();
+        let hashes = [sha1(&vec![0; length as usize])];
+        let checks = Cell::new(0);
+        let stopped = recheck(&storage, &hashes, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        });
+        assert!(stopped.is_none());
+        assert_eq!(checks.get(), 2);
+        assert!(
+            recheck(&storage, &hashes, &|| false)
+                .unwrap()
+                .is_completed()
+        );
+    }
+
+    #[test]
     fn recheck_keeps_only_pieces_whose_hash_matches() {
         let dir = tempfile::tempdir().unwrap();
-        let hashes = [b"abcd", b"zzzz"].map(|piece| sha1(piece));
+        let hashes = [sha1(b"abcd"), sha1(b"zzzz"), sha1(b"x")];
         let info = Info {
             name: "payload".into(),
             piece_length: 4,
@@ -191,18 +223,21 @@ mod tests {
                         path: vec!["a".into()],
                     },
                     FileEntry {
-                        length: 6,
+                        length: 7,
                         path: vec!["b".into()],
                     },
                 ],
             },
         };
-        let mut storage = Storage::create(dir.path(), &info).unwrap();
+        let storage = Storage::create(dir.path(), &info).unwrap();
         storage.write_piece(0, b"abcd").unwrap();
         storage.write_piece(1, b"efgh").unwrap();
+        storage.write_piece(2, b"x").unwrap();
         assert_eq!(
-            recheck(&mut storage, &hashes).get_available_pieces(),
-            vec![0]
+            recheck(&storage, &hashes, &|| false)
+                .unwrap()
+                .get_available_pieces(),
+            vec![0, 2]
         );
     }
 }

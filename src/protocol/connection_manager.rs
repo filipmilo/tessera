@@ -848,6 +848,7 @@ mod tests {
                 peers_live: None,
                 pid: None,
                 output_id: None,
+                error: None,
             },
             paths,
             STATE_WRITE_INTERVAL,

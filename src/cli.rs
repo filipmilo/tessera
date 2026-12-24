@@ -28,14 +28,29 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    #[command(about = "Open a torrent as a background download with desktop notifications")]
+    #[command(
+        about = "Open a torrent file or magnet URI as a background download with desktop notifications"
+    )]
     Open {
-        #[arg(value_name = "TORRENT", help = "Local path to a .torrent file")]
+        #[arg(
+            short,
+            long,
+            value_name = "DIR",
+            help = "Use an absolute output directory on the target and skip the folder prompt"
+        )]
+        dest: Option<PathBuf>,
+        #[arg(
+            value_name = "TORRENT",
+            help = "Local path to a .torrent file or a BitTorrent v1 magnet URI"
+        )]
         torrent: PathBuf,
     },
-    #[command(about = "Install the torrent file handler for the current desktop user")]
-    InstallDesktop,
-    #[command(about = "Download a torrent")]
+    #[command(about = "Install desktop handlers for the current user")]
+    InstallDesktop {
+        #[arg(long, help = "Also install the magnet URI handler")]
+        magnet: bool,
+    },
+    #[command(about = "Download from a torrent file or magnet URI")]
     Download(DownloadArgs),
     #[command(about = "Show saved download status")]
     Status(StatusArgs),
@@ -56,8 +71,12 @@ pub enum Origin {
 }
 
 #[derive(Args, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DownloadArgs {
-    #[arg(value_name = "TORRENT", help = "Local path to a .torrent file")]
+    #[arg(
+        value_name = "TORRENT",
+        help = "Local path to a .torrent file or a BitTorrent v1 magnet URI"
+    )]
     #[serde(skip)]
     pub torrent: PathBuf,
 
@@ -65,7 +84,7 @@ pub struct DownloadArgs {
         short,
         long,
         value_name = "DIR",
-        help = "Output directory on the target [default: configured dest or .]"
+        help = "Output directory on the target [default: terminal prompt for interactive magnets, otherwise configured dest or .]"
     )]
     pub dest: Option<PathBuf>,
 
@@ -177,13 +196,17 @@ pub fn resolve_state_dir(
         })
 }
 
-pub fn state_dir_from_env(flag: Option<PathBuf>) -> Result<PathBuf, String> {
-    let state_dir = resolve_state_dir(
+pub fn configured_state_dir(flag: Option<PathBuf>) -> Result<PathBuf, String> {
+    resolve_state_dir(
         flag,
         std::env::var_os(state_dir_env_var()),
         std::env::var_os("XDG_STATE_HOME"),
         std::env::var_os("HOME"),
-    )?;
+    )
+}
+
+pub fn state_dir_from_env(flag: Option<PathBuf>) -> Result<PathBuf, String> {
+    let state_dir = configured_state_dir(flag)?;
     std::fs::create_dir_all(&state_dir).map_err(|error| {
         format!(
             "cannot create state directory {}: {error}",
@@ -238,6 +261,20 @@ mod tests {
     #[test]
     fn download_requires_a_torrent() {
         assert!(Cli::try_parse_from([APP_NAME, "download"]).is_err());
+    }
+
+    #[test]
+    fn download_and_open_preserve_the_magnet_argument() {
+        let magnet = "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213&tr=https://tracker.example/a//b";
+        for command in ["download", "open"] {
+            let cli = Cli::try_parse_from([APP_NAME, command, "--", magnet]).unwrap();
+            let torrent = match cli.command {
+                Command::Download(args) => args.torrent,
+                Command::Open { torrent, .. } => torrent,
+                _ => panic!("expected a torrent command"),
+            };
+            assert_eq!(torrent.as_os_str(), magnet);
+        }
     }
 
     #[test]
@@ -325,6 +362,7 @@ mod tests {
         assert!(help.contains("--dest"));
         assert!(help.contains("--state-dir"));
         assert!(help.contains("--log-file"));
+        assert!(help.contains("BitTorrent v1 magnet URI"));
         assert!(help.contains(&state_dir_env_var()));
     }
 

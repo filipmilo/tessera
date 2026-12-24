@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::time::{Instant, SystemTime};
 
 use crate::cli::StopArgs;
+use crate::display::visible_text;
 use crate::protocol::control::STOP_REQUEST;
 use crate::tui::ProgressEvent;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -16,7 +17,7 @@ use crate::protocol::{
     control::{connect, decode_line},
     state::{StatePaths, TorrentState},
 };
-use crate::status::{Shown, load_all, matches, shown};
+use crate::status::{load_all, matches, shown};
 use crate::tui::app::App;
 use crate::{run_dashboard, show_summary};
 
@@ -46,8 +47,7 @@ async fn select_socket(
     let candidates: Vec<_> = states
         .iter()
         .filter(|state| {
-            shown(state, now) == Shown::Downloading
-                && query.is_none_or(|query| matches(state, query))
+            shown(state, now).is_active() && query.is_none_or(|query| matches(state, query))
         })
         .collect();
 
@@ -69,9 +69,9 @@ async fn select_socket(
             let listing = connected
                 .iter()
                 .map(|(state, _)| {
-                    let name = state.name.escape_debug();
+                    let name = visible_text(&state.name);
                     let prefix: String = state.info_hash.chars().take(8).collect();
-                    format!("{name} ({})", prefix.escape_debug())
+                    format!("{name} ({})", visible_text(&prefix))
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -145,9 +145,9 @@ pub async fn run_with_completion(args: AttachArgs, follow: bool) -> Result<ExitC
         Err(message) => {
             if follow
                 && let Some(hash) = &args.query
-                && let Some(state) = load_all(&dir).into_iter().find(|s| {
-                    s.info_hash == *hash && s.status != crate::protocol::state::Status::Downloading
-                })
+                && let Some(state) = load_all(&dir)
+                    .into_iter()
+                    .find(|s| s.info_hash == *hash && !shown(s, SystemTime::now()).is_active())
             {
                 print!(
                     "{}",
@@ -225,6 +225,7 @@ mod tests {
             peers_live: None,
             pid: None,
             output_id: None,
+            error: None,
         }
     }
 
@@ -271,7 +272,7 @@ mod tests {
     async fn ambiguity_lists_only_reachable_downloads() {
         let dir = tempfile::tempdir().unwrap();
         let states = [
-            running("first", &"a".repeat(40)),
+            running("Bob's \"file\".bin", &"a".repeat(40)),
             running("crashed", &"b".repeat(40)),
             running("second", &"c".repeat(40)),
         ];
@@ -283,7 +284,7 @@ mod tests {
             select_socket(dir.path(), &states, None, now())
                 .await
                 .unwrap_err(),
-            "multiple running downloads match:\nfirst (aaaaaaaa)\nsecond (cccccccc)"
+            "multiple running downloads match:\nBob's \"file\".bin (aaaaaaaa)\nsecond (cccccccc)"
         );
     }
 
