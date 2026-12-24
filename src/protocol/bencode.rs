@@ -5,7 +5,7 @@ pub enum BencodeState {
     String(Vec<u8>),
     Dictionary(BencodedDictionary, Range<usize>),
     List(Vec<BencodeState>),
-    Int(u64),
+    Int(i128),
 }
 
 pub type BencodedDictionary = HashMap<String, BencodeState>;
@@ -28,7 +28,9 @@ impl BencodeState {
 
     pub fn try_into_int(&self) -> Result<u64, String> {
         match self {
-            BencodeState::Int(value) => Ok(*value),
+            BencodeState::Int(value) => {
+                u64::try_from(*value).map_err(|_| String::from("Integer is out of range for u64"))
+            }
             _ => Err(String::from("Error parsing integer!")),
         }
     }
@@ -88,24 +90,35 @@ impl Bencode {
         Ok((value_end, value.to_vec()))
     }
 
-    fn parse_int(slice: &[u8], offset: usize) -> Parsed<u64> {
-        let digits_start = offset + 1;
+    fn parse_int(slice: &[u8], offset: usize) -> Parsed<i128> {
+        let value_start = offset + 1;
 
         let tail = slice
-            .get(digits_start..)
+            .get(value_start..)
             .ok_or_else(|| String::from("invalid bencode: integer starts past the end of input"))?;
 
-        let digits_length = tail
+        let value_length = tail
             .iter()
             .position(|&byte| byte == b'e')
             .ok_or_else(|| String::from("invalid bencode: integer is not terminated"))?;
 
-        let digits = &tail[..digits_length];
-        let value = String::from_utf8_lossy(digits)
-            .parse::<u64>()
-            .map_err(|_| String::from("invalid bencode: integer is not a valid number"))?;
+        let (negative, digits) = match &tail[..value_length] {
+            [b'-', digits @ ..] => (true, digits),
+            digits => (false, digits),
+        };
+        let invalid_integer = || String::from("invalid bencode: integer is not a valid number");
+        match (negative, digits) {
+            (false, b"0") | (_, [b'1'..=b'9', ..]) => {}
+            _ => return Err(invalid_integer()),
+        }
+        let magnitude = str::from_utf8(digits)
+            .ok()
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .map(i128::from)
+            .ok_or_else(invalid_integer)?;
+        let value = if negative { -magnitude } else { magnitude };
 
-        Ok((digits_start + digits_length + 1, value))
+        Ok((value_start + value_length + 1, value))
     }
 
     fn parse_value(slice: &[u8], offset: usize, depth: usize) -> Parsed<BencodeState> {
@@ -232,6 +245,34 @@ mod tests {
     #[test]
     fn non_numeric_integer_is_an_error() {
         assert!(Bencode::decode_dict(b"d1:ai1x2ee".to_vec()).is_err());
+    }
+
+    #[test]
+    fn signed_integers_preserve_the_unsigned_range() {
+        let (dictionary, _) = Bencode::decode_dict_prefix(
+            b"d8:negativei-1e8:positivei18446744073709551615e4:zeroi0ee",
+        )
+        .unwrap();
+        assert!(matches!(dictionary["negative"], BencodeState::Int(-1)));
+        assert!(dictionary["negative"].try_into_int().is_err());
+        assert_eq!(dictionary["positive"].try_into_int(), Ok(u64::MAX));
+        assert_eq!(dictionary["zero"].try_into_int(), Ok(0));
+    }
+
+    #[test]
+    fn malformed_or_out_of_range_integers_are_an_error() {
+        for input in [
+            b"d1:aiee".as_slice(),
+            b"d1:ai-ee",
+            b"d1:ai+1ee",
+            b"d1:ai01ee",
+            b"d1:ai-0ee",
+            b"d1:ai-01ee",
+            b"d1:ai18446744073709551616ee",
+            b"d1:ai-18446744073709551616ee",
+        ] {
+            assert!(Bencode::decode_dict_prefix(input).is_err(), "{input:?}");
+        }
     }
 
     #[test]

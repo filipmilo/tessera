@@ -297,6 +297,20 @@ mod tests {
     }
 
     #[test]
+    fn handshake_accepts_a_negative_complete_ago() {
+        assert_eq!(
+            parse_extended_handshake(
+                b"d12:complete_agoi-1e1:md11:ut_metadatai2ee13:metadata_sizei31235ee"
+            )
+            .unwrap(),
+            ExtendedHandshake {
+                metadata_id: Some(2),
+                metadata_size: Some(31235)
+            }
+        );
+    }
+
+    #[test]
     fn handshake_rejects_invalid_ids_shapes_and_trailing_bytes() {
         for malformed in [
             b"d1:md11:ut_metadatai256eee".as_slice(),
@@ -304,6 +318,7 @@ mod tests {
             b"d1:md11:ut_metadata1:1ee",
             b"d1:md11:ut_metadatai5e6:ut_pexi5eee",
             b"d1:mi5ee",
+            b"d13:metadata_sizei-1ee",
             b"d13:metadata_size1:xe",
             b"deextra",
         ] {
