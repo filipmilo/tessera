@@ -3,6 +3,7 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
@@ -11,14 +12,14 @@ use reqwest::Url;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
     task::JoinSet,
     time::{self, Instant},
 };
 
 use super::{
     bencode::{Bencode, BencodedDictionary},
-    constants::{REQUEST_BLOCK_SIZE, TRACKER_TIMEOUT},
+    constants::{CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, REQUEST_BLOCK_SIZE, TRACKER_TIMEOUT},
     discovery,
     extensions::{
         EXTENDED_HANDSHAKE_ID, LOCAL_METADATA_ID, exchange_handshake, parse_extended_handshake,
@@ -32,7 +33,8 @@ use super::{
 const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(120);
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-const PEER_CONCURRENCY: usize = 4;
+const PEER_CONCURRENCY: usize = 16;
+const METADATA_BUFFER_BUDGET: usize = 64 * 1024 * 1024;
 const TRACKER_CONCURRENCY: usize = 4;
 const REQUEST_WINDOW: usize = 4;
 const UNKNOWN_BYTES_LEFT: u64 = 1;
@@ -54,15 +56,25 @@ pub(super) async fn fetch(
     magnet: &Magnet,
     progress: impl Fn(usize, usize),
 ) -> Result<Vec<u8>, String> {
-    time::timeout(RESOLUTION_TIMEOUT, discover_and_fetch(magnet, progress))
-        .await
-        .map_err(|_| "magnet metadata resolution timed out after 120 seconds")?
+    time::timeout(
+        RESOLUTION_TIMEOUT,
+        discover_and_fetch(magnet, progress, announce, connect_peer),
+    )
+    .await
+    .map_err(|_| "magnet metadata resolution timed out after 120 seconds")?
 }
 
-async fn discover_and_fetch(
+async fn discover_and_fetch<Announcement, Connection, Stream>(
     magnet: &Magnet,
     progress: impl Fn(usize, usize),
-) -> Result<Vec<u8>, String> {
+    announce: impl Fn(TrackerRequest, Url) -> Announcement,
+    connect: impl Fn(SocketAddr) -> Connection,
+) -> Result<Vec<u8>, String>
+where
+    Announcement: Future<Output = Result<Vec<SocketAddr>, TrackerError>> + Send + 'static,
+    Connection: Future<Output = io::Result<Stream>> + Send + 'static,
+    Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut tracker_queue: VecDeque<_> = magnet
         .trackers
         .iter()
@@ -89,6 +101,8 @@ async fn discover_and_fetch(
     let mut trackers = JoinSet::new();
     let mut peers = JoinSet::new();
     let mut peer_queue: VecDeque<PeerAttempt> = VecDeque::new();
+    let mut peer_retries: VecDeque<PeerAttempt> = VecDeque::new();
+    let buffer_budget = Arc::new(Semaphore::new(METADATA_BUFFER_BUDGET / REQUEST_BLOCK_SIZE));
     let mut seen_peers = HashSet::new();
     let mut tracker_replied = false;
     let (progress_tx, mut progress_rx) = mpsc::channel(PEER_CONCURRENCY * REQUEST_WINDOW);
@@ -100,24 +114,31 @@ async fn discover_and_fetch(
             let Some((url, retry)) = tracker_queue.pop_front() else {
                 break;
             };
-            let request = request.clone();
+            let announcement = announce(request.clone(), url.clone());
             trackers.spawn(async move {
-                let result = announce(&request, &url).await;
+                let result = announcement.await;
                 (url, retry, result)
             });
         }
         while peers.len() < PEER_CONCURRENCY {
-            let Some(attempt) = peer_queue.pop_front() else {
+            let Some(attempt) = peer_queue.pop_front().or_else(|| peer_retries.pop_front()) else {
                 break;
             };
             let progress_tx = progress_tx.clone();
             attempt_progress.insert(attempt, None);
+            let connection = connect(attempt.address);
+            let buffer_budget = Arc::clone(&buffer_budget);
             peers.spawn(async move {
-                let result =
-                    fetch_peer(attempt.address, &info_hash, &peer_id, |received, total| {
+                let result = fetch_peer(
+                    connection,
+                    &info_hash,
+                    &peer_id,
+                    &buffer_budget,
+                    |received, total| {
                         let _ = progress_tx.try_send((attempt, Progress { received, total }));
-                    })
-                    .await;
+                    },
+                )
+                .await;
                 (attempt, result)
             });
         }
@@ -157,7 +178,7 @@ async fn discover_and_fetch(
                             return Ok(bytes);
                         }
                         Err(error) if !attempt.retry && retryable_peer_error(&error) => {
-                            peer_queue.push_back(PeerAttempt { retry: true, ..attempt });
+                            peer_retries.push_back(PeerAttempt { retry: true, ..attempt });
                         }
                         Err(_) => {}
                     }
@@ -184,8 +205,8 @@ async fn discover_and_fetch(
     }
 }
 
-async fn announce(request: &TrackerRequest, url: &Url) -> Result<Vec<SocketAddr>, TrackerError> {
-    let response = time::timeout(TRACKER_TIMEOUT, discovery::fetch_peer_info(request, url))
+async fn announce(request: TrackerRequest, url: Url) -> Result<Vec<SocketAddr>, TrackerError> {
+    let response = time::timeout(TRACKER_TIMEOUT, discovery::fetch_peer_info(&request, &url))
         .await
         .map_err(|_| TrackerError::Unreachable("timed out".into()))??;
     Ok(response
@@ -211,30 +232,45 @@ fn retryable_peer_error(error: &io::Error) -> bool {
     )
 }
 
-async fn fetch_peer(
-    address: SocketAddr,
+async fn connect_peer(address: SocketAddr) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect(address).await?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+async fn fetch_peer<Stream: AsyncRead + AsyncWrite + Unpin>(
+    connection: impl Future<Output = io::Result<Stream>>,
     info_hash: &[u8; 20],
     peer_id: &[u8; 20],
+    buffer_budget: &Semaphore,
     progress: impl Fn(usize, usize),
 ) -> io::Result<Vec<u8>> {
-    let mut stream = until(idle_deadline(), TcpStream::connect(address)).await?;
-    stream.set_nodelay(true)?;
+    let mut stream = until(Instant::now() + CONNECT_TIMEOUT, connection).await?;
+    let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     until(
-        idle_deadline(),
+        handshake_deadline,
         exchange_handshake(&mut stream, info_hash, peer_id),
     )
     .await?;
-    receive_metadata(&mut stream, info_hash, progress).await
+    receive_metadata(
+        &mut stream,
+        info_hash,
+        handshake_deadline,
+        buffer_budget,
+        progress,
+    )
+    .await
 }
 
 async fn receive_metadata(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     info_hash: &[u8; 20],
+    handshake_deadline: Instant,
+    buffer_budget: &Semaphore,
     progress: impl Fn(usize, usize),
 ) -> io::Result<Vec<u8>> {
-    let mut deadline = idle_deadline();
     let handshake = loop {
-        let (id, payload) = until(deadline, read_extended(stream)).await?;
+        let (id, payload) = until(handshake_deadline, read_extended(stream)).await?;
         if id == EXTENDED_HANDSHAKE_ID {
             break parse_extended_handshake(&payload)?;
         }
@@ -250,13 +286,17 @@ async fn receive_metadata(
         return Err(invalid_data("invalid advertised metadata size"));
     }
 
-    let mut bytes = vec![0; total];
     let piece_count = total.div_ceil(REQUEST_BLOCK_SIZE);
+    let _buffer_permit = buffer_budget
+        .acquire_many(piece_count as u32)
+        .await
+        .map_err(io::Error::other)?;
+    let mut bytes = vec![0; total];
     let mut received_pieces = vec![false; piece_count];
     let mut received_bytes = 0;
     let mut next_piece = REQUEST_WINDOW.min(piece_count);
     progress(0, total);
-    deadline = idle_deadline();
+    let mut deadline = idle_deadline();
 
     for piece in 0..next_piece {
         until(
@@ -403,11 +443,26 @@ fn unsupported(message: &'static str) -> io::Error {
 mod tests {
     use std::cell::RefCell;
 
-    use tokio::io::DuplexStream;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     use super::*;
 
     const PEER_METADATA_ID: u8 = 42;
+
+    async fn receive_metadata(
+        stream: &mut DuplexStream,
+        info_hash: &[u8; 20],
+        progress: impl Fn(usize, usize),
+    ) -> io::Result<Vec<u8>> {
+        super::receive_metadata(
+            stream,
+            info_hash,
+            Instant::now() + HANDSHAKE_TIMEOUT,
+            &Semaphore::new(METADATA_BUFFER_BUDGET / REQUEST_BLOCK_SIZE),
+            progress,
+        )
+        .await
+    }
 
     async fn advertise(peer: &mut DuplexStream, size: usize) {
         let payload = format!("d1:md11:ut_metadatai{PEER_METADATA_ID}ee13:metadata_sizei{size}ee");
@@ -429,6 +484,154 @@ mod tests {
         let header = format!("d8:msg_typei1e5:piecei{piece}e10:total_sizei{total}ee");
         let payload = [header.as_bytes(), block].concat();
         write_extended(peer, id, &payload).await.unwrap();
+    }
+
+    async fn answer_handshake(peer: &mut DuplexStream) {
+        let mut handshake = [0; 68];
+        peer.read_exact(&mut handshake).await.unwrap();
+        peer.write_all(&handshake).await.unwrap();
+        let (id, _) = read_extended(peer).await.unwrap();
+        assert_eq!(id, EXTENDED_HANDSHAKE_ID);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovers_a_working_peer_after_99_stalled_candidates_before_retrying() {
+        let raw = b"metadata from the last peer";
+        let hash = sha1(raw);
+        let magnet = Magnet {
+            info_hash: hash,
+            display_name: None,
+            trackers: vec![
+                "http://first.example/announce".into(),
+                "http://second.example/announce".into(),
+            ],
+            has_tracker_parameters: true,
+            uri: String::new(),
+        };
+        let dialled = RefCell::new(Vec::new());
+        let started = Instant::now();
+
+        let result = time::timeout(
+            RESOLUTION_TIMEOUT,
+            discover_and_fetch(
+                &magnet,
+                |_, _| {},
+                |_, url| async move {
+                    let ports = if url.host_str() == Some("first.example") {
+                        1..49
+                    } else {
+                        time::sleep(CONNECT_TIMEOUT + Duration::from_secs(1)).await;
+                        49..101
+                    };
+                    Ok(ports
+                        .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+                        .collect())
+                },
+                |address| {
+                    let port = address.port();
+                    dialled.borrow_mut().push(port);
+                    async move {
+                        if port % 3 == 0 {
+                            return std::future::pending().await;
+                        }
+                        let (client, mut peer) = tokio::io::duplex(128);
+                        if port == 100 {
+                            tokio::spawn(async move {
+                                answer_handshake(&mut peer).await;
+                                advertise(&mut peer, raw.len()).await;
+                                expect_request(&mut peer, 0).await;
+                                send_block(&mut peer, LOCAL_METADATA_ID, 0, raw.len(), raw).await;
+                            });
+                        } else {
+                            tokio::spawn(async move {
+                                if port % 3 == 2 {
+                                    answer_handshake(&mut peer).await;
+                                }
+                                peer.read_to_end(&mut Vec::new()).await.unwrap();
+                            });
+                        }
+                        Ok(client)
+                    }
+                },
+            ),
+        )
+        .await;
+
+        assert_eq!(result.unwrap().unwrap(), raw);
+        assert!(started.elapsed() < RESOLUTION_TIMEOUT / 2);
+        assert_eq!(dialled.into_inner()[..100], (1..=100).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connecting_and_handshaking_have_separate_short_deadlines() {
+        let budget = Semaphore::new(1);
+        let mut started = Instant::now();
+        let result = fetch_peer(
+            std::future::pending::<io::Result<DuplexStream>>(),
+            &[0; 20],
+            &[1; 20],
+            &budget,
+            |_, _| {},
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed(), CONNECT_TIMEOUT);
+
+        for answers_standard_handshake in [false, true] {
+            started = Instant::now();
+            let (client, mut peer) = tokio::io::duplex(128);
+            let (result, ()) = tokio::join!(
+                fetch_peer(
+                    async {
+                        time::sleep(CONNECT_TIMEOUT / 2).await;
+                        Ok(client)
+                    },
+                    &[0; 20],
+                    &[1; 20],
+                    &budget,
+                    |_, _| {},
+                ),
+                async {
+                    if answers_standard_handshake {
+                        time::sleep(CONNECT_TIMEOUT / 2 + HANDSHAKE_TIMEOUT / 2).await;
+                        answer_handshake(&mut peer).await;
+                    }
+                    peer.read_to_end(&mut Vec::new()).await.unwrap();
+                },
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(started.elapsed(), CONNECT_TIMEOUT / 2 + HANDSHAKE_TIMEOUT);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_metadata_buffer_budget_before_requesting_blocks() {
+        let budget = Semaphore::new(1);
+        let other_transfer = budget.acquire().await.unwrap();
+        let (mut client, mut peer) = tokio::io::duplex(128);
+        let hash = sha1(b"abc");
+        let (result, ()) = tokio::join!(
+            super::receive_metadata(
+                &mut client,
+                &hash,
+                Instant::now() + HANDSHAKE_TIMEOUT,
+                &budget,
+                |_, _| {},
+            ),
+            async {
+                advertise(&mut peer, 3).await;
+                assert!(
+                    time::timeout(Duration::from_secs(1), expect_request(&mut peer, 0))
+                        .await
+                        .is_err()
+                );
+                drop(other_transfer);
+                expect_request(&mut peer, 0).await;
+                send_block(&mut peer, LOCAL_METADATA_ID, 0, 3, b"abc").await;
+            }
+        );
+        assert_eq!(result.unwrap(), b"abc");
+        assert_eq!(budget.available_permits(), 1);
     }
 
     #[tokio::test]
