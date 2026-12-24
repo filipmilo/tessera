@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.4.0](https://github.com/filipmilo/tessera/compare/v0.3.0...v0.4.0) (2026-12-24)
+
+
+### Features
+
+* download magnets and choose a desktop target and folder ([#20](https://github.com/filipmilo/tessera/issues/20)) ([960b9bf](https://github.com/filipmilo/tessera/commit/960b9bf29dba65f96c36d8ddf96da17119c3dd30))
+
+
+### Bug Fixes
+
+* ignore a request for a piece that is already being fetched ([7d3418e](https://github.com/filipmilo/tessera/commit/7d3418ee7105c05f2567deadd4b40ce318f5b765))
+* keep peer streams in sync and survive malformed messages ([2dddb87](https://github.com/filipmilo/tessera/commit/2dddb87e7c7132924b3f42eeb26e605c3c161fa7))
+* keep peer streams in sync and survive malformed messages ([3f1427f](https://github.com/filipmilo/tessera/commit/3f1427f790b21573890e094ee9758875c594734e))
+* report a download as completed when stop arrives during its final write ([c5bff17](https://github.com/filipmilo/tessera/commit/c5bff174c8d7cf0440de7c4f1fa01ab04953bae4))
+* wait for a finishing download before reopening it ([d0fbcfa](https://github.com/filipmilo/tessera/commit/d0fbcfa7725f04b5d77ecc06750f27cb037e38cc))
+* wait for a finishing download before reopening it ([3762816](https://github.com/filipmilo/tessera/commit/376281690ab085898c312445edb2bbf7cc9a77fa))
+
+
+### Performance Improvements
+
+* bound end-game memory ([dfbc46f](https://github.com/filipmilo/tessera/commit/dfbc46fab5ce09b80dd664a037d21bf01dd70e5c))
+* bound end-game memory ([aaca244](https://github.com/filipmilo/tessera/commit/aaca244f03c6e50d98f5e155d9240a3b682c60e1))
+* keep disk work off the download loop ([ccaa927](https://github.com/filipmilo/tessera/commit/ccaa9276cf05e93423c1445960ce008bca25f210))
+* keep every peer's request queue full ([3c8317b](https://github.com/filipmilo/tessera/commit/3c8317b572bbe5f13b4085c567d259704feb549e))
+* keep every peer's request queue full ([5a58c09](https://github.com/filipmilo/tessera/commit/5a58c094889d7764dc3854663e89227e1c8a72e0))
+* keep peer and piece bookkeeping in bitfields ([c3ef845](https://github.com/filipmilo/tessera/commit/c3ef84558ba10e73a95506d638c1dd90bf7124c6))
+* keep peer and piece bookkeeping in bitfields ([184b6d6](https://github.com/filipmilo/tessera/commit/184b6d60005322d9a016540996fad2d967f72efa))
+* keep piece writes and checkpoints off the download loop ([82a0cad](https://github.com/filipmilo/tessera/commit/82a0cad83c123652a98651ed9caa8240f514c167))
+
 ## [0.3.0](https://github.com/filipmilo/tessera/compare/v0.2.0...v0.3.0) (2026-12-18)
 
 
