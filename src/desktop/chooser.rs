@@ -3,8 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::visible_text;
 use crate::config::{DesktopTarget, valid_desktop_destination};
+use crate::display::visible_text;
 
 const REOPEN_NOTE: &str = "Reopened downloads keep their saved folder.";
 

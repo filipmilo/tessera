@@ -20,6 +20,7 @@ mod cli;
 mod config;
 mod desktop;
 mod detach;
+mod display;
 mod headless;
 mod protocol;
 mod remote;

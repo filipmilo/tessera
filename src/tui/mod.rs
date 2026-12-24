@@ -1,3 +1,4 @@
+use crate::display::visible_text;
 use serde::{Deserialize, Serialize};
 
 pub mod app;
@@ -96,7 +97,7 @@ impl ProgressEvent {
     pub fn log_line(&self) -> Option<String> {
         match self {
             Self::Resolving { name } => {
-                Some(format!("Resolving metadata for {}", name.escape_debug()))
+                Some(format!("Resolving metadata for {}", visible_text(name)))
             }
             Self::TrackerQuery => Some("Contacting tracker".to_string()),
             Self::TrackerPeers { count } => Some(format!("Tracker returned {count} peers")),
@@ -113,6 +114,17 @@ impl ProgressEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolving_log_preserves_punctuation_and_neutralizes_controls() {
+        let event = ProgressEvent::Resolving {
+            name: "Bob's \"file\"\\.bin\n\x1b\u{202e}".into(),
+        };
+        assert_eq!(
+            event.log_line().as_deref(),
+            Some("Resolving metadata for Bob's \"file\"\\.bin ")
+        );
+    }
 
     #[test]
     fn log_lines_match_the_event_log_wording() {

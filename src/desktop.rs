@@ -1,6 +1,7 @@
 use crate::{
     cli::{DownloadArgs, Origin, configured_state_dir},
     config,
+    display::visible_text,
     protocol::{
         download_task::DownloadTask,
         magnet::TorrentSource,
@@ -221,20 +222,6 @@ fn absolute_destination(dest: PathBuf) -> Result<PathBuf, String> {
     } else {
         Err("choose an absolute output directory on the download target".into())
     }
-}
-
-fn visible_text(text: &str) -> String {
-    text.chars()
-        .filter_map(|character| match character {
-            space if space.is_whitespace() => Some(' '),
-            control if control.is_control() => None,
-            '\u{061c}'
-            | '\u{200e}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => None,
-            printable => Some(printable),
-        })
-        .collect()
 }
 
 fn escape_markup(text: &str) -> String {

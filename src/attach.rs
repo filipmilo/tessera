@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::time::{Instant, SystemTime};
 
 use crate::cli::StopArgs;
+use crate::display::visible_text;
 use crate::protocol::control::STOP_REQUEST;
 use crate::tui::ProgressEvent;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -68,9 +69,9 @@ async fn select_socket(
             let listing = connected
                 .iter()
                 .map(|(state, _)| {
-                    let name = state.name.escape_debug();
+                    let name = visible_text(&state.name);
                     let prefix: String = state.info_hash.chars().take(8).collect();
-                    format!("{name} ({})", prefix.escape_debug())
+                    format!("{name} ({})", visible_text(&prefix))
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -271,7 +272,7 @@ mod tests {
     async fn ambiguity_lists_only_reachable_downloads() {
         let dir = tempfile::tempdir().unwrap();
         let states = [
-            running("first", &"a".repeat(40)),
+            running("Bob's \"file\".bin", &"a".repeat(40)),
             running("crashed", &"b".repeat(40)),
             running("second", &"c".repeat(40)),
         ];
@@ -283,7 +284,7 @@ mod tests {
             select_socket(dir.path(), &states, None, now())
                 .await
                 .unwrap_err(),
-            "multiple running downloads match:\nfirst (aaaaaaaa)\nsecond (cccccccc)"
+            "multiple running downloads match:\nBob's \"file\".bin (aaaaaaaa)\nsecond (cccccccc)"
         );
     }
 

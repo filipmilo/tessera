@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::cli::{APP_NAME, DownloadArgs, Origin};
+use crate::display::visible_text;
 use crate::protocol::magnet::{MAX_URI_BYTES, Magnet, TorrentSource};
 
 const STARTUP_ACK_ENV: &str = "BT_DETACH_STARTUP_ACK";
@@ -42,7 +43,7 @@ impl Started {
         };
         format!(
             "{action} {} on {} → {}",
-            self.name.escape_debug(),
+            visible_text(&self.name),
             host.unwrap_or("this computer"),
             self.destination.display()
         )
@@ -215,6 +216,21 @@ mod tests {
     };
 
     const TEST_DOWNLOAD_DIR: &str = "TEST_DETACHED_DOWNLOAD_DIR";
+
+    #[test]
+    fn startup_message_preserves_punctuation_and_neutralizes_controls() {
+        let started = super::Started {
+            outcome: super::Startup::Resolving,
+            pid: 1,
+            info_hash: "a".repeat(40),
+            name: "Bob's \"file\"\\.bin\n\u{202e}\x1b".into(),
+            destination: "/downloads".into(),
+        };
+        assert_eq!(
+            started.message(None),
+            "Resolving metadata for Bob's \"file\"\\.bin  on this computer → /downloads"
+        );
+    }
 
     #[tokio::test]
     async fn detached_child() {

@@ -5,6 +5,7 @@ use std::iter;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::display::visible_text;
 use crate::protocol::bitfield::Bitfield;
 use crate::protocol::state::{self, STATE_VERSION, StatePaths, Status, TorrentState};
 use crate::tui::stats::format_rate;
@@ -264,7 +265,7 @@ fn row_cells(state: &TorrentState, now: SystemTime) -> [String; 5] {
     let shown = shown(state, now);
     let is_live = shown == Shown::Downloading;
     [
-        state.name.escape_debug().to_string(),
+        visible_text(&state.name),
         progress_cell(state),
         live_cell(is_live, || {
             format_rate(state.download_rate.map(|rate| rate as f64))
@@ -276,7 +277,7 @@ fn row_cells(state: &TorrentState, now: SystemTime) -> [String; 5] {
         }),
         state.error.as_ref().map_or_else(
             || shown.label().to_string(),
-            |error| format!("{} — {}", shown.label(), error.escape_debug()),
+            |error| format!("{} — {}", shown.label(), visible_text(error)),
         ),
     ]
 }
@@ -730,6 +731,48 @@ mod tests {
         let table = render_table(&[state_with_pieces(1920, 3136)], now());
         assert!(table.contains("61.2%"));
         assert!(table.contains("1920/3136"));
+    }
+
+    #[test]
+    fn table_preserves_names_and_errors_with_literal_punctuation() {
+        let state = TorrentState {
+            status: Status::Failed,
+            error: Some(r#"Can't open "a\b"."#.into()),
+            ..state_named("Bob's file.bin", "ab01")
+        };
+        let table = render_table(std::slice::from_ref(&state), now());
+        assert!(
+            table
+                .lines()
+                .nth(1)
+                .unwrap()
+                .starts_with("Bob's file.bin  ")
+        );
+        assert!(table.ends_with("failed — Can't open \"a\\b\".\n"));
+        assert!(matches(&state, "Bob's file.bin"));
+        assert_eq!(
+            serde_json::to_value(&state).unwrap()["name"],
+            "Bob's file.bin"
+        );
+    }
+
+    #[test]
+    fn table_neutralizes_controls_in_names_and_errors() {
+        let state = TorrentState {
+            status: Status::Failed,
+            error: Some("bad\r\n\u{2066}path\u{2069}\x07".into()),
+            ..state_named("Bob's \"file\"\\.bin\n\x1b\u{202e}", "ab01")
+        };
+        let table = render_table(std::slice::from_ref(&state), now());
+        assert_eq!(table.lines().count(), 2);
+        assert!(
+            table
+                .lines()
+                .nth(1)
+                .unwrap()
+                .starts_with("Bob's \"file\"\\.bin   ")
+        );
+        assert!(table.ends_with("failed — bad  path\n"));
     }
 
     #[test]
