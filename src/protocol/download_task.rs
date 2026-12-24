@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -127,6 +128,29 @@ struct DownloadSession {
     have: Bitfield,
     recorder: StateRecorder,
     resumed: bool,
+}
+
+struct Preparation {
+    session: DownloadSession,
+    pending_recheck: Option<PathBuf>,
+    needs_checkpoint: bool,
+}
+
+impl Preparation {
+    fn publish(mut self, paths: &StatePaths) -> Result<DownloadSession, String> {
+        self.session.record_startup()?;
+        let session = self.commit()?;
+        paths.clear_resolution()?;
+        Ok(session)
+    }
+
+    fn commit(mut self) -> Result<DownloadSession, String> {
+        self.session.storage.commit_reservation();
+        if let Some(pending) = self.pending_recheck {
+            fs::remove_file(&pending).map_err(|error| format!("{}: {error}", pending.display()))?;
+        }
+        Ok(self.session)
+    }
 }
 
 impl DownloadTask {
@@ -315,8 +339,31 @@ impl Metainfo {
         info_hash: &str,
         paths: &StatePaths,
     ) -> Result<DownloadSession, String> {
+        let prepared = self
+            .prepare_cancellable(args, info_hash, paths, &|| false)?
+            .ok_or("download preparation stopped")?;
+        if prepared.needs_checkpoint {
+            save_atomic(prepared.session.recorder.state(), paths)
+                .map_err(|error| format!("{}: {error}", paths.json.display()))?;
+        }
+        prepared.commit()
+    }
+
+    fn prepare_cancellable(
+        self,
+        args: &DownloadArgs,
+        info_hash: &str,
+        paths: &StatePaths,
+        should_stop: &impl Fn() -> bool,
+    ) -> Result<Option<Preparation>, String> {
+        if should_stop() {
+            return Ok(None);
+        }
         let saved = load(&paths.json);
         let (selected, mode) = self.output(args, &saved, info_hash)?;
+        if should_stop() {
+            return Ok(None);
+        }
         let Self {
             bytes,
             torrent,
@@ -352,7 +399,7 @@ impl Metainfo {
             .and_then(|s| s.output_id.clone());
         let was_complete = matches!(&saved, Ok(Some(state)) if state.status == Status::Completed);
         let legacy_reopen = mode == OutputMode::Existing && previous_id.is_none();
-        let resume = plan_resume(
+        let mut resume = plan_resume(
             saved,
             &Expected {
                 info_hash,
@@ -362,14 +409,19 @@ impl Metainfo {
             Storage::matches_checkpoint(dest, &torrent.info, checkpoint),
             args.recheck || interrupted || legacy_reopen,
         );
-        let rechecking = resume == ResumePlan::Recheck;
-        if rechecking && !interrupted {
+        if should_stop() {
+            return Ok(None);
+        }
+        if resume == ResumePlan::Recheck && !interrupted {
             File::create_new(&pending)
                 .map_err(|error| format!("{}: {error}", pending.display()))?;
         }
         magnet_cache::store(&paths.torrent, &bytes)?;
+        if should_stop() {
+            return Ok(None);
+        }
 
-        let mut storage = Storage::open(dest, &torrent.info, mode).map_err(|error| {
+        let storage = Storage::open(dest, &torrent.info, mode).map_err(|error| {
             if mode == OutputMode::Exclusive && error.kind() == std::io::ErrorKind::AlreadyExists {
                 format!(
                     "{}: output occupied, choose a different --dest",
@@ -390,8 +442,23 @@ impl Metainfo {
                 output_path.display()
             ));
         }
+        if replaced && matches!(resume, ResumePlan::Trust(_)) {
+            File::create_new(&pending)
+                .map_err(|error| format!("{}: {error}", pending.display()))?;
+            resume = ResumePlan::Recheck;
+        }
+        if should_stop() {
+            return Ok(None);
+        }
+        let rechecking = resume == ResumePlan::Recheck;
         let have = match resume {
-            ResumePlan::Trust(_) if replaced => recheck(&mut storage, &pieces),
+            ResumePlan::Recheck => {
+                tracing::info!(piece_count, "Rechecking pieces on disk");
+                let Some(have) = recheck(&storage, &pieces, should_stop) else {
+                    return Ok(None);
+                };
+                have
+            }
             ResumePlan::Fresh => Bitfield::new(piece_count),
             ResumePlan::Trust(indices) => {
                 let mut have = Bitfield::new(piece_count);
@@ -400,11 +467,10 @@ impl Metainfo {
                     .for_each(|index| have.set_downloaded(index as usize));
                 have
             }
-            ResumePlan::Recheck => {
-                tracing::info!(piece_count, "Rechecking pieces on disk");
-                recheck(&mut storage, &pieces)
-            }
         };
+        if should_stop() {
+            return Ok(None);
+        }
 
         if mode == OutputMode::Existing && (was_complete || legacy_reopen) && !have.is_completed() {
             return Err(format!(
@@ -430,24 +496,20 @@ impl Metainfo {
             pid: None,
             error: None,
         };
-        if rechecking || mode == OutputMode::Exclusive {
-            save_atomic(&state, paths)
-                .map_err(|error| format!("{}: {error}", paths.json.display()))?;
-        }
-        storage.commit_reservation();
-        if rechecking {
-            fs::remove_file(&pending).map_err(|error| format!("{}: {error}", pending.display()))?;
-        }
-        Ok(DownloadSession {
-            torrent,
-            total_length,
-            output_path,
-            storage,
-            pieces,
-            have,
-            resumed,
-            recorder: StateRecorder::new(state, paths.clone(), STATE_WRITE_INTERVAL),
-        })
+        Ok(Some(Preparation {
+            session: DownloadSession {
+                torrent,
+                total_length,
+                output_path,
+                storage,
+                pieces,
+                have,
+                resumed,
+                recorder: StateRecorder::new(state, paths.clone(), STATE_WRITE_INTERVAL),
+            },
+            pending_recheck: rechecking.then_some(pending),
+            needs_checkpoint: rechecking || mode == OutputMode::Exclusive,
+        }))
     }
 
     fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
@@ -506,21 +568,17 @@ impl RunningDownload {
             socket,
             stage,
             paths,
-            lock: _lock,
+            lock,
             ..
         } = self;
-        let mut shutdown = socket.download_stop.subscribe();
+        let lock = Arc::new(lock);
+        let shutdown = socket.download_stop.subscribe();
         let outcome = match stage {
             DownloadStage::Ready(session) => {
                 session.run(progress_tx.clone(), shutdown, false).await
             }
             DownloadStage::Resolving(session) => {
-                let MetadataSession {
-                    magnet,
-                    args,
-                    state,
-                } = *session;
-                run_magnet(state, &magnet, &args, &paths, &progress_tx, &mut shutdown).await
+                run_magnet(*session, &paths, &progress_tx, shutdown, Arc::clone(&lock)).await
             }
         };
         if outcome == Outcome::Stopped {
@@ -533,59 +591,108 @@ impl RunningDownload {
 }
 
 async fn run_magnet(
-    mut state: TorrentState,
-    magnet: &Magnet,
-    args: &DownloadArgs,
+    metadata: MetadataSession,
     paths: &StatePaths,
     progress_tx: &UnboundedSender<ProgressEvent>,
-    shutdown: &mut watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
+    lock: Arc<File>,
 ) -> Outcome {
+    let MetadataSession {
+        magnet,
+        args,
+        mut state,
+    } = metadata;
     let _ = progress_tx.send(ProgressEvent::Resolving {
         name: state.name.clone(),
     });
-    let resolved = {
-        let mut fetch = std::pin::pin!(magnet_cache::resolve(
-            magnet,
-            &paths.torrent,
-            |received, total| {
-                let _ = progress_tx.send(ProgressEvent::MetadataProgress { received, total });
+
+    let worker_shutdown = shutdown.clone();
+    let worker_paths = paths.clone();
+    let info_hash = state.info_hash.clone();
+    let preparation_lock = Arc::clone(&lock);
+    let preparation = async {
+        let resolved = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|&stop| stop) => return Ok(None),
+            resolved = magnet_cache::resolve(
+                &magnet,
+                &paths.torrent,
+                |received, total| {
+                    let _ = progress_tx.send(ProgressEvent::MetadataProgress { received, total });
+                }
+            ) => resolved?,
+        };
+        prepare_on_disk(preparation_lock, move || {
+            let should_stop =
+                || *worker_shutdown.borrow() || worker_shutdown.has_changed().is_err();
+            if should_stop() {
+                return Ok(None);
             }
-        ));
-        let interval = STATE_WRITE_INTERVAL;
-        let mut heartbeat =
-            tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.wait_for(|&stop| stop) => break None,
-                resolved = &mut fetch => break Some(resolved),
-                _ = heartbeat.tick() => {
-                    state.updated_at = now_rfc3339();
-                    if let Err(error) = paths.record_resolution(&state) {
-                        tracing::warn!("{error}");
-                    }
+            let meta = Metainfo::from_bytes(resolved)?;
+            if sha1(&meta.torrent.info_raw) != magnet.info_hash {
+                return Err("metainfo does not match the magnet info hash".into());
+            }
+            meta.prepare_cancellable(&args, &info_hash, &worker_paths, &should_stop)
+        })
+        .await?
+    };
+    let prepared = while_resolving(&mut state, paths, preparation).await;
+    if *shutdown.borrow() {
+        return finish_resolution(state, paths, progress_tx, Outcome::Stopped);
+    }
+
+    match prepared {
+        Ok(Some(prepared)) => {
+            let worker_paths = paths.clone();
+            let worker_shutdown = shutdown.clone();
+            let session = prepare_on_disk(lock, move || {
+                if *worker_shutdown.borrow() {
+                    return Ok(None);
+                }
+                prepared.publish(&worker_paths).map(Some)
+            })
+            .await
+            .and_then(|result| result);
+            match session {
+                Ok(Some(session)) => session.run(progress_tx.clone(), shutdown, true).await,
+                Ok(None) => finish_resolution(state, paths, progress_tx, Outcome::Stopped),
+                Err(error) => finish_resolution(state, paths, progress_tx, Outcome::Failed(error)),
+            }
+        }
+        Ok(None) => finish_resolution(state, paths, progress_tx, Outcome::Stopped),
+        Err(error) => finish_resolution(state, paths, progress_tx, Outcome::Failed(error)),
+    }
+}
+
+async fn prepare_on_disk<T: Send + 'static>(
+    lock: Arc<File>,
+    prepare: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(move || (prepare(), lock))
+        .await
+        .map(|(prepared, _lock)| prepared)
+        .map_err(|error| format!("download preparation failed: {error}"))
+}
+
+async fn while_resolving<T>(
+    state: &mut TorrentState,
+    paths: &StatePaths,
+    preparation: impl Future<Output = T>,
+) -> T {
+    let mut preparation = std::pin::pin!(preparation);
+    let interval = STATE_WRITE_INTERVAL;
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    loop {
+        tokio::select! {
+            biased;
+            prepared = &mut preparation => return prepared,
+            _ = heartbeat.tick() => {
+                state.updated_at = now_rfc3339();
+                if let Err(error) = paths.record_resolution(state) {
+                    tracing::warn!("{error}");
                 }
             }
         }
-    };
-    let Some(resolved) = resolved else {
-        return finish_resolution(state, paths, progress_tx, Outcome::Stopped);
-    };
-    let prepared = resolved.and_then(Metainfo::from_bytes).and_then(|meta| {
-        if sha1(&meta.torrent.info_raw) != magnet.info_hash {
-            return Err("metainfo does not match the magnet info hash".into());
-        }
-        let mut session = meta.prepare(args, &state.info_hash, paths)?;
-        session.publish_startup(paths)?;
-        Ok(session)
-    });
-    match prepared {
-        Ok(session) => {
-            session
-                .run(progress_tx.clone(), shutdown.clone(), true)
-                .await
-        }
-        Err(error) => finish_resolution(state, paths, progress_tx, Outcome::Failed(error)),
     }
 }
 
@@ -607,13 +714,18 @@ fn finish_resolution(
 
 impl DownloadSession {
     fn publish_startup(&mut self, paths: &StatePaths) -> Result<Started, String> {
+        let started = self.record_startup()?;
+        paths.clear_resolution()?;
+        Ok(started)
+    }
+
+    fn record_startup(&mut self) -> Result<Started, String> {
         let status = if self.have.count() == self.pieces.len() {
             Status::Completed
         } else {
             Status::Downloading
         };
         self.recorder.record_startup(&self.have, status)?;
-        paths.clear_resolution()?;
         Ok(started(
             self.recorder.state(),
             if status == Status::Completed {
@@ -891,6 +1003,139 @@ mod tests {
         assert_eq!(fs::read(paths.json).unwrap(), checkpoint);
         assert!(!dir.path().join("out").exists());
         assert!(DownloadTask::lock(&torrent_path, dir.path()).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolution_heartbeat_continues_until_a_stopped_disk_worker_drains() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path(), "test");
+        let old = b"previous checkpoint";
+        fs::write(&paths.json, old).unwrap();
+        let lock = Arc::new(acquire_lock(&paths.lock).unwrap());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task_paths = paths.clone();
+        let mut state = TorrentState {
+            version: STATE_VERSION,
+            info_hash: "test".into(),
+            name: "pending".into(),
+            destination: dir.path().into(),
+            total_length: 0,
+            piece_length: 0,
+            piece_count: 0,
+            have: String::new(),
+            status: Status::Resolving,
+            updated_at: "2000-01-01T00:00:00Z".into(),
+            download_rate: None,
+            peers_live: None,
+            pid: Some(std::process::id()),
+            output_id: None,
+            error: None,
+        };
+        paths.record_resolution(&state).unwrap();
+
+        let task = tokio::spawn(async move {
+            let stopped = while_resolving(
+                &mut state,
+                &task_paths,
+                prepare_on_disk(lock, move || {
+                    ready_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    *stop_rx.borrow()
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(stopped);
+            finish_resolution(state, &task_paths, &progress_tx, Outcome::Stopped)
+        });
+        ready_rx.await.unwrap();
+        tokio::time::advance(STATE_WRITE_INTERVAL * 4).await;
+        tokio::task::yield_now().await;
+        let heartbeat = load(&paths.resolution).unwrap().unwrap();
+        assert_eq!(heartbeat.status, Status::Resolving);
+        assert_ne!(heartbeat.updated_at, "2000-01-01T00:00:00Z");
+        assert_eq!(fs::read(&paths.json).unwrap(), old);
+
+        stop_tx.send_replace(true);
+        assert!(!task.is_finished());
+        assert_eq!(
+            acquire_lock(&paths.lock).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        tokio::time::advance(STATE_WRITE_INTERVAL).await;
+        tokio::task::yield_now().await;
+        let draining = load(&paths.resolution).unwrap().unwrap();
+        assert_eq!(draining.status, Status::Resolving);
+        assert_ne!(draining.updated_at, heartbeat.updated_at);
+
+        release_tx.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), Outcome::Stopped);
+        assert_eq!(
+            load(&paths.resolution).unwrap().unwrap().status,
+            Status::Stopped
+        );
+        assert_eq!(fs::read(&paths.json).unwrap(), old);
+        assert!(acquire_lock(&paths.lock).is_ok());
+    }
+
+    #[test]
+    fn cancelling_a_recheck_preserves_the_checkpoint_and_marks_it_for_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let torrent_path = dir.path().join("sample.torrent");
+        let args = DownloadArgs {
+            torrent: torrent_path.clone(),
+            dest: Some(dir.path().join("out")),
+            state_dir: None,
+            log_file: None,
+            recheck: true,
+            headless: true,
+            detach: false,
+            origin: Default::default(),
+        };
+        let bytes = TorrentBytes::default().encode();
+        fs::write(&torrent_path, &bytes).unwrap();
+        let mut initial = DownloadTask::lock(&torrent_path, dir.path())
+            .unwrap()
+            .prepare(&args)
+            .unwrap();
+        let mut have = Bitfield::new(3);
+        (0..3).for_each(|index| have.set_downloaded(index));
+        initial
+            .session
+            .recorder
+            .record_startup(&have, Status::Completed)
+            .unwrap();
+        let output = initial.session.output_path.clone();
+        drop(initial);
+        let (_, info_hash) = DownloadTask::describe(&torrent_path).unwrap();
+        let paths = StatePaths::new(dir.path(), &info_hash);
+        let checkpoint = fs::read(&paths.json).unwrap();
+        let pending = paths.json.with_extension("recheck");
+        let lock = acquire_lock(&paths.lock).unwrap();
+        let prepared = Metainfo::from_bytes(bytes)
+            .unwrap()
+            .prepare_cancellable(&args, &info_hash, &paths, &|| pending.exists())
+            .unwrap();
+        assert!(prepared.is_none());
+        assert!(pending.exists());
+        assert_eq!(fs::read(&paths.json).unwrap(), checkpoint);
+        assert!(output.is_file());
+        drop(lock);
+
+        let resumed = DownloadTask::lock(&torrent_path, dir.path())
+            .unwrap()
+            .prepare(&DownloadArgs {
+                recheck: false,
+                ..args
+            })
+            .unwrap();
+        assert_eq!(resumed.session.have.count(), 0);
+        assert!(!pending.exists());
     }
 
     #[test]

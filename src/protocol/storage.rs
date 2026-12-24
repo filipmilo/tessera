@@ -145,6 +145,7 @@ impl Storage {
         })
     }
 
+    #[cfg(test)]
     pub fn read_piece(&mut self, index: u32) -> io::Result<Vec<u8>> {
         self.require_piece_index(index)?;
         let size = self.layout.piece_size(index);
@@ -154,6 +155,28 @@ impl Storage {
             self.files[span.file].read_exact_at(&mut piece[span.range.clone()], span.file_offset)
         })?;
         Ok(piece)
+    }
+
+    pub fn hash_piece(
+        &self,
+        index: u32,
+        buffer: &mut [u8],
+        should_stop: &impl Fn() -> bool,
+    ) -> io::Result<Option<[u8; 20]>> {
+        self.require_piece_index(index)?;
+        let mut digest = Sha1::new();
+        for span in self.piece_spans(index) {
+            for offset in (0..span.range.len()).step_by(buffer.len()) {
+                if should_stop() {
+                    return Ok(None);
+                }
+                let length = (span.range.len() - offset).min(buffer.len());
+                self.files[span.file]
+                    .read_exact_at(&mut buffer[..length], span.file_offset + offset as u64)?;
+                digest.update(&buffer[..length]);
+            }
+        }
+        Ok(Some(digest.finalize().into()))
     }
 
     pub fn root(dest: &Path, info: &Info) -> PathBuf {
