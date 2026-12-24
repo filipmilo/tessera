@@ -1122,3 +1122,71 @@ async fn invalid_metadata_does_not_create_output_or_cache() {
         tracker.abort();
     }
 }
+
+#[tokio::test]
+async fn detached_workers_send_private_tracker_credentials_without_exposing_them() {
+    const PASSKEY: &str = "fixture-8a81d5";
+    const MAX_MAGNET_BYTES: usize = 64 * 1024;
+
+    for over_ssh in [false, true] {
+        let dir = tempdir();
+        let home = dir.path();
+        let remote = desktop(home, json!({}));
+        let target = if over_ssh { &remote } else { home };
+        let destination = target.join("downloads");
+        let destination = destination.to_str().unwrap();
+        let (mut launch, mut stop) = (discovery_cli(home), cli(home));
+        if over_ssh {
+            launch.args(["--host", "nas", "open"]);
+            stop.args(["--host", "nas"]);
+        } else {
+            launch.args(["--local", "download", "--detach"]);
+            stop.arg("--local");
+        }
+        let torrent = Torrent::fixture();
+        let tracker = listener().await;
+        let tracker_url = format!(
+            "http://{}/announce?passkey={PASSKEY}%252Btail%2526value",
+            tracker.local_addr().unwrap()
+        );
+        let mut uri = format!("{}&padding=", torrent.magnet(Some(&tracker_url)));
+        uri.extend(std::iter::repeat_n('x', MAX_MAGNET_BYTES - uri.len()));
+
+        let result = output(launch.args(["--dest", destination, "--", &uri])).await;
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(PASSKEY));
+        let acknowledgement = success(result);
+        assert!(acknowledgement.contains("Resolving metadata for Pending name"));
+        assert!(!acknowledgement.contains(PASSKEY));
+
+        let mut request = within(async {
+            let (connection, _) = tracker.accept().await.unwrap();
+            BufReader::new(connection)
+        })
+        .await;
+        let mut line = String::new();
+        within(request.read_line(&mut line)).await.unwrap();
+        assert!(
+            line.starts_with(&format!(
+                "GET /announce?passkey={PASSKEY}%2Btail%26value&info_hash="
+            )),
+            "{line}"
+        );
+
+        let pending = wait_for_state(target, "resolving").await;
+        if cfg!(target_os = "linux") {
+            let pid = pending["pid"].as_u64().unwrap();
+            for field in ["cmdline", "environ"] {
+                let value = fs::read(format!("/proc/{pid}/{field}")).unwrap();
+                assert!(!value.is_empty());
+                assert!(
+                    !String::from_utf8_lossy(&value).contains(PASSKEY),
+                    "{field}"
+                );
+            }
+        }
+        run(stop.args(["stop", &torrent.hash()])).await;
+        wait_for_worker(target, &torrent).await;
+        let log = fs::read_to_string(target.join(STATE_DIR).join("tessera.log")).unwrap();
+        assert!(!log.contains(PASSKEY));
+    }
+}

@@ -1,13 +1,15 @@
-use std::ffi::OsString;
-use std::io::{self, BufRead, BufReader, Write};
+use std::ffi::{OsStr, OsString};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::cli::{APP_NAME, DownloadArgs, Origin};
-use crate::protocol::magnet::TorrentSource;
+use crate::protocol::magnet::{MAX_URI_BYTES, Magnet, TorrentSource};
 
 const STARTUP_ACK_ENV: &str = "BT_DETACH_STARTUP_ACK";
+const MAGNET_STDIN_ACK: &str = "magnet-stdin";
+const MAGNET_STDIN_ARG: &str = "-";
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq)]
 pub enum Startup {
@@ -78,16 +80,17 @@ pub fn status_tip(host: Option<&str>, info_hash: &str, state_dir: Option<&Path>)
     )
 }
 
-pub fn detached_argv(args: &DownloadArgs, state_dir: &Path, cwd: &Path) -> Vec<OsString> {
+fn detached_argv(
+    args: &DownloadArgs,
+    state_dir: &Path,
+    cwd: &Path,
+    source: PathBuf,
+) -> Vec<OsString> {
     let state_dir = cwd.join(state_dir);
     let log_path = args.log_file.as_ref().map_or_else(
         || state_dir.join(format!("{APP_NAME}.log")),
         |path| cwd.join(path),
     );
-    let source = match TorrentSource::from_path(&args.torrent) {
-        Ok(TorrentSource::File(path)) => cwd.join(path),
-        Ok(TorrentSource::Magnet(_)) | Err(_) => args.torrent.clone(),
-    };
     let mut argv = vec![
         "--local".into(),
         "download".into(),
@@ -112,20 +115,63 @@ pub fn detached_argv(args: &DownloadArgs, state_dir: &Path, cwd: &Path) -> Vec<O
     argv
 }
 
-pub fn spawn_detached(argv: Vec<OsString>) -> std::io::Result<Started> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command.args(argv);
-    spawn_background(command)
+pub fn spawn_detached(
+    args: &DownloadArgs,
+    state_dir: &Path,
+    cwd: &Path,
+) -> Result<Started, String> {
+    let (source, uri) = match TorrentSource::from_path(&args.torrent)? {
+        TorrentSource::File(path) => (cwd.join(path), None),
+        TorrentSource::Magnet(magnet) => (MAGNET_STDIN_ARG.into(), Some(magnet.uri)),
+    };
+    let start = || {
+        let mut command = Command::new(std::env::current_exe()?);
+        command.args(detached_argv(args, state_dir, cwd, source));
+        spawn_background(command, uri.as_deref())
+    };
+    start().map_err(|error| format!("cannot start detached download: {error}"))
 }
 
-fn spawn_background(mut command: Command) -> std::io::Result<Started> {
+pub fn receive_magnet(args: &mut DownloadArgs) -> Result<(), String> {
+    if args.torrent != Path::new(MAGNET_STDIN_ARG)
+        || std::env::var_os(STARTUP_ACK_ENV).as_deref() != Some(OsStr::new(MAGNET_STDIN_ACK))
+    {
+        return Ok(());
+    }
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Err("detached magnet worker requires piped stdin".into());
+    }
+    let mut uri = String::new();
+    stdin
+        .lock()
+        .take((MAX_URI_BYTES + 1) as u64)
+        .read_to_string(&mut uri)
+        .map_err(|error| format!("cannot read detached magnet URI: {error}"))?;
+    args.torrent = Magnet::parse(&uri)?.uri.into();
+    Ok(())
+}
+
+fn spawn_background(mut command: Command, uri: Option<&str>) -> io::Result<Started> {
+    let (ack, stdin) = if uri.is_some() {
+        (MAGNET_STDIN_ACK, Stdio::piped())
+    } else {
+        ("1", Stdio::null())
+    };
     let mut child = command
-        .env(STARTUP_ACK_ENV, "1")
-        .stdin(Stdio::null())
+        .env(STARTUP_ACK_ENV, ack)
+        .stdin(stdin)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()?;
+    let written = uri.map_or(Ok(()), |uri| {
+        child
+            .stdin
+            .take()
+            .expect("piped magnet input")
+            .write_all(uri.as_bytes())
+    });
     let mut response = String::new();
     BufReader::new(child.stderr.take().expect("piped startup acknowledgement"))
         .read_line(&mut response)?;
@@ -136,6 +182,9 @@ fn spawn_background(mut command: Command) -> std::io::Result<Started> {
 
     let status = child.wait()?;
     Err(io::Error::other(if response.is_empty() {
+        written.map_err(|error| {
+            io::Error::other(format!("cannot send detached magnet URI: {error}"))
+        })?;
         format!("child exited before acknowledging startup ({status})")
     } else {
         response
@@ -210,7 +259,7 @@ mod tests {
         child.args(["--exact", "detach::tests::detached_child", "--nocapture"]);
         child.env(TEST_DOWNLOAD_DIR, dir.path());
 
-        let error = spawn_background(child).unwrap_err();
+        let error = spawn_background(child, None).unwrap_err();
 
         assert!(error.to_string().contains("already running"), "{error}");
         assert_eq!(fs::read(&paths.json).unwrap(), b"saved progress");
@@ -245,7 +294,8 @@ mod tests {
             detach: true,
             origin: Default::default(),
         };
-        let argv = detached_argv(&args, Path::new("/state"), Path::new("/work"));
+        let cwd = Path::new("/work");
+        let argv = detached_argv(&args, Path::new("/state"), cwd, cwd.join(&args.torrent));
         assert_eq!(
             argv,
             [

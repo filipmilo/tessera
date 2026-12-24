@@ -65,6 +65,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             return Err("install-desktop only installs on this machine. Omit --host".into());
         }
         Command::InstallDesktop { magnet } => return desktop::install(magnet),
+        Command::Download(mut args) if local && args.headless => {
+            detach::receive_magnet(&mut args)?;
+            Command::Download(args)
+        }
         Command::Open { torrent, dest } => {
             let Some((args, host)) = desktop::request(torrent, dest, host, local)? else {
                 return Ok(ExitCode::SUCCESS);
@@ -249,8 +253,7 @@ async fn download(
 fn start_detached(args: &DownloadArgs, state_dir: &Path) -> Result<detach::Started, String> {
     let cwd = std::env::current_dir()
         .map_err(|error| format!("cannot read current directory: {error}"))?;
-    let argv = detach::detached_argv(args, state_dir, &cwd);
-    detach::spawn_detached(argv).map_err(|error| format!("cannot start detached download: {error}"))
+    detach::spawn_detached(args, state_dir, &cwd)
 }
 
 async fn run_tui(
