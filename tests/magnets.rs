@@ -918,7 +918,7 @@ async fn direct_terminal_download_sends_the_custom_destination_to_ssh() {
 }
 
 #[tokio::test]
-async fn terminal_download_offers_the_saved_folder_and_open_reuses_it() {
+async fn terminal_download_offers_the_saved_folder_and_open_waits_to_reuse_it() {
     let dir = tempdir();
     let home = dir.path();
     let torrent = Torrent::fixture();
@@ -942,7 +942,15 @@ async fn terminal_download_offers_the_saved_folder_and_open_reuses_it() {
     ]))
     .await;
 
-    let reopened = run(cli(home).args(["open", "--", &uri])).await;
+    let lock = fs::File::open(torrent.state_file(home, "lock")).unwrap();
+    lock.try_lock().unwrap();
+    let mut reopen = cli(home);
+    reopen.args(["open", "--", &uri]);
+    let reopened = tokio::spawn(async move { run(&mut reopen).await });
+    sleep(Duration::from_millis(600)).await;
+    assert!(!reopened.is_finished());
+    drop(lock);
+    let reopened = reopened.await.unwrap();
     assert!(
         reopened.contains(destination.to_str().unwrap()),
         "{reopened}"

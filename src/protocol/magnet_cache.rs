@@ -96,7 +96,7 @@ fn verified_metainfo(bytes: &[u8], info_hash: &[u8; 20]) -> Result<TorrentFile, 
         return Err("metainfo has trailing data".into());
     }
     let torrent = TorrentFile::from_dictionary(dictionary, bytes)?;
-    if sha1(&torrent.info_raw).0 != *info_hash {
+    if sha1(&torrent.info_raw) != *info_hash {
         return Err("metainfo does not match the magnet info hash".into());
     }
     torrent.info.validated_length()?;
@@ -153,12 +153,12 @@ mod tests {
     const FRESH_TRACKER: &str = "udp://tracker.example:1234/announce";
 
     fn magnet(info: &[u8], tracker: &str) -> Magnet {
-        let info_hash = hex(&sha1(info).0);
+        let info_hash = hex(&sha1(info));
         Magnet::parse(&format!("magnet:?xt=urn:btih:{info_hash}{tracker}")).unwrap()
     }
 
     fn verified(info: &[u8]) -> Result<TorrentFile, String> {
-        verified_metainfo(&wrap(info, &[SAVED_TRACKER.into()]), &sha1(info).0)
+        verified_metainfo(&wrap(info, &[SAVED_TRACKER.into()]), &sha1(info))
     }
 
     #[tokio::test]
@@ -251,7 +251,7 @@ mod tests {
         store(&valid, &wrap(INFO, &[SAVED_TRACKER.into()])).unwrap();
         symlink(valid, &linked).unwrap();
 
-        let info_hash = sha1(INFO).0;
+        let info_hash = sha1(INFO);
         for (path, expected) in [(oversized, "size limit"), (linked, "regular file")] {
             let error = read_verified(&path, &info_hash).await.unwrap_err();
             assert!(error.contains(expected), "{error}");
@@ -296,7 +296,7 @@ mod tests {
 
         let mut bytes = wrap(INFO, &[SAVED_TRACKER.into()]);
         bytes.extend_from_slice(b"trailing");
-        let error = verified_metainfo(&bytes, &sha1(INFO).0).unwrap_err();
+        let error = verified_metainfo(&bytes, &sha1(INFO)).unwrap_err();
         assert!(error.contains("trailing data"), "{error}");
     }
 }

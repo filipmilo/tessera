@@ -21,7 +21,7 @@ use super::{
     torrent_file::{Info, TorrentFile},
     tracker::{Event, TrackerRequest},
     tracker_tiers::TrackerTiers,
-    utils::{hex, percent_encode, sha1},
+    utils::{hex, sha1},
 };
 use crate::detach::{Started, Startup};
 use crate::{cli::DownloadArgs, tui::ProgressEvent};
@@ -123,7 +123,7 @@ struct DownloadSession {
     total_length: u64,
     output_path: PathBuf,
     storage: Storage,
-    pieces: Vec<String>,
+    pieces: Vec<[u8; HASH_LENGTH]>,
     have: Bitfield,
     recorder: StateRecorder,
     resumed: bool,
@@ -156,7 +156,7 @@ impl LockedSource {
         match self {
             Self::File(meta) => (
                 meta.torrent.info.name.clone(),
-                hex(&sha1(&meta.torrent.info_raw).0),
+                hex(&sha1(&meta.torrent.info_raw)),
             ),
             Self::Magnet(magnet) => {
                 let hash = hex(&magnet.info_hash);
@@ -471,13 +471,8 @@ impl DownloadTask {
         Metainfo::from_bytes(bytes).map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    fn piece_hashes(info: &Info) -> Vec<String> {
-        info.pieces
-            .as_chunks::<HASH_LENGTH>()
-            .0
-            .iter()
-            .map(|chunk| percent_encode(chunk))
-            .collect()
+    fn piece_hashes(info: &Info) -> Vec<[u8; HASH_LENGTH]> {
+        info.pieces.as_chunks::<HASH_LENGTH>().0.to_vec()
     }
 
     fn parse_file(file: &[u8]) -> Result<TorrentFile, String> {
@@ -577,7 +572,7 @@ async fn run_magnet(
         return finish_resolution(state, paths, progress_tx, Outcome::Stopped);
     };
     let prepared = resolved.and_then(Metainfo::from_bytes).and_then(|meta| {
-        if sha1(&meta.torrent.info_raw).0 != magnet.info_hash {
+        if sha1(&meta.torrent.info_raw) != magnet.info_hash {
             return Err("metainfo does not match the magnet info hash".into());
         }
         let mut session = meta.prepare(args, &state.info_hash, paths)?;
@@ -679,7 +674,7 @@ impl DownloadSession {
                 .map(|index| layout.piece_size(index) as u64)
                 .sum::<u64>();
 
-        let (info_hash, _) = sha1(&torrent.info_raw);
+        let info_hash = sha1(&torrent.info_raw);
 
         let peer_id = format!("-RS0001-{}", nanoid!(12));
 
@@ -922,7 +917,7 @@ mod tests {
                 let piece = storage
                     .read_piece(index as u32)
                     .unwrap_or_else(|error| panic!("cannot read piece {index}: {error}"));
-                let (actual, _) = sha1(&piece);
+                let actual = sha1(&piece);
                 assert_eq!(
                     actual.as_slice(),
                     expected,

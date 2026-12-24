@@ -99,13 +99,17 @@ impl Roster {
 
     fn row(address: &str, lifecycle: Lifecycle, handle: Option<&ConnectionHandle>) -> PeerRow {
         match (lifecycle, handle) {
-            (Lifecycle::Live, Some(handle)) if !handle.tx.is_closed() => PeerRow {
-                ip: address.to_string(),
-                phase: Self::live_phase(handle),
-                available_pieces: handle.available_pieces.len(),
-                in_flight: handle.current_piece,
-                in_flight_bytes: handle.current_piece.map(|_| handle.in_flight_bytes),
-            },
+            (Lifecycle::Live, Some(handle)) if !handle.tx.is_closed() => {
+                let in_flight = handle.in_flight();
+
+                PeerRow {
+                    ip: address.to_string(),
+                    phase: Self::live_phase(handle),
+                    available_pieces: handle.available_pieces.count(),
+                    in_flight: in_flight.map(|(index, _)| index),
+                    in_flight_bytes: in_flight.map(|(_, bytes)| bytes),
+                }
+            }
             (Lifecycle::Connecting, _) => Self::pending_row(address, PeerPhase::Connecting),
             (Lifecycle::Handshaking, _) => Self::pending_row(address, PeerPhase::Handshaking),
             _ => Self::pending_row(address, PeerPhase::Failed),
@@ -113,7 +117,7 @@ impl Roster {
     }
 
     fn live_phase(handle: &ConnectionHandle) -> PeerPhase {
-        match (handle.choked, handle.current_piece) {
+        match (handle.choked, handle.queue.front()) {
             (true, _) => PeerPhase::Choked,
             (false, Some(_)) => PeerPhase::Downloading,
             (false, None) => PeerPhase::Idle,
@@ -136,6 +140,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::protocol::{bitfield::Bitfield, connection::QueuedPiece};
 
     fn peers(addresses: &[&str]) -> Vec<Peer> {
         addresses
@@ -164,11 +169,13 @@ mod tests {
         ConnectionHandle {
             address: address.to_string(),
             choked,
-            is_downloading: current_piece.is_some(),
-            current_piece,
+            queue: current_piece
+                .into_iter()
+                .map(|index| QueuedPiece { index, size: 1 })
+                .collect(),
             pending_bytes: Default::default(),
-            in_flight_bytes: 0,
-            available_pieces: (0..has as u32).collect(),
+            receiving: Default::default(),
+            available_pieces: Bitfield::from(vec![0xFF; has.div_ceil(8)], has),
             tx,
         }
     }
@@ -354,11 +361,10 @@ mod tests {
         let connections = live(vec![ConnectionHandle {
             address: "1.1.1.1:6881".to_string(),
             choked: false,
-            is_downloading: false,
-            current_piece: None,
+            queue: Default::default(),
             pending_bytes: Default::default(),
-            in_flight_bytes: 0,
-            available_pieces: HashSet::new(),
+            receiving: Default::default(),
+            available_pieces: Bitfield::new(0),
             tx,
         }]);
 

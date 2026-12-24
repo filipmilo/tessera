@@ -317,7 +317,7 @@ async fn receive_metadata(
         }
     }
 
-    if sha1(&bytes).0 != *info_hash {
+    if sha1(&bytes) != *info_hash {
         return Err(invalid_data("metadata does not match the magnet info hash"));
     }
     Ok(bytes)
@@ -435,7 +435,7 @@ mod tests {
     async fn pipelines_blocks_rejects_requests_and_verifies_out_of_order_metadata() {
         let (mut client, mut peer) = tokio::io::duplex(REQUEST_BLOCK_SIZE + 1024);
         let raw = [vec![b'a'; REQUEST_BLOCK_SIZE], vec![b'b'; 3]].concat();
-        let hash = sha1(&raw).0;
+        let hash = sha1(&raw);
         let report = RefCell::new(Vec::new());
 
         let (result, ()) = tokio::join!(
@@ -513,7 +513,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_wrong_indices_totals_block_lengths_and_hashes() {
-        let good_hash = sha1(b"abc").0;
+        let good_hash = sha1(b"abc");
         for (piece, total, block, message) in [
             (1, 3, b"abc".as_slice(), "piece index"),
             (0, 4, b"abc".as_slice(), "block size"),
