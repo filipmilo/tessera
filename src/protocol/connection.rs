@@ -170,7 +170,7 @@ impl Messages {
             // logged because silence here once hid a peer sending us nothing we
             // understood.
             _ => {
-                tracing::info!(
+                tracing::debug!(
                     "Ignoring unknown message id {} ({} bytes)",
                     code,
                     payload.len()
@@ -570,6 +570,7 @@ pub struct ConnectionHandle {
     pub receiving: ReceivingPiece,
     pub available_pieces: Bitfield,
     pub interested: bool,
+    pub interest_changed_this_tick: bool,
     pub sequence: u64,
     pub uploaded: Arc<AtomicU64>,
     pub traffic: Box<Traffic>,
@@ -592,6 +593,7 @@ impl ConnectionHandle {
             receiving: ReceivingPiece::default(),
             available_pieces: Bitfield::new(piece_count),
             interested: false,
+            interest_changed_this_tick: false,
             sequence: 0,
             uploaded: Arc::default(),
             traffic: Box::new(Traffic::starting(Instant::now().into_std())),
@@ -1299,7 +1301,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             Messages::Choke => {
                 self.choked = true;
 
-                tracing::info!("Peer {} choked us", self.peer.address());
+                tracing::debug!("Peer {} choked us", self.peer.address());
 
                 // A choked peer discards what it was already
                 // asked for, so nothing outstanding is coming.
@@ -1317,7 +1319,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 self.choked = false;
                 self.refused = false;
 
-                tracing::info!("Peer {} unchoked us", self.peer.address());
+                tracing::debug!("Peer {} unchoked us", self.peer.address());
 
                 ManagerMessage::ChokeState(self.source(), false)
             }
@@ -1325,7 +1327,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 let offered = Bitfield::from(bitfield, self.layout.piece_count());
                 let offered_count = offered.count();
 
-                tracing::info!(
+                tracing::debug!(
                     "Peer {} announced {} pieces by bitfield",
                     self.peer.address(),
                     offered_count

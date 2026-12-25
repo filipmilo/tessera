@@ -599,6 +599,7 @@ impl ConnectionManager {
     fn on_sample_tick(&mut self) {
         self.sample_transfer();
         self.refresh_peer_rates();
+        self.settle_interest();
         self.rotate_unhelpful_peer();
         self.dial_due_peers();
         self.publish_changed_peers();
@@ -637,6 +638,19 @@ impl ConnectionManager {
             let _ = self
                 .progress_tx
                 .send(ProgressEvent::BytesReceived(received));
+        }
+    }
+
+    fn settle_interest(&mut self) {
+        let settled = self
+            .connections
+            .values_mut()
+            .filter(|conn| conn.interest_changed_this_tick)
+            .map(|conn| conn.interest_changed_this_tick = false)
+            .count();
+
+        if settled > 0 {
+            self.rechoke();
         }
     }
 
@@ -923,8 +937,12 @@ impl ConnectionManager {
 
                 conn.interested = interested;
                 tracing::debug!("Peer {peer_ip} interested: {}", conn.interested);
-                self.rechoke();
-                self.publish_peers();
+                let is_flapping = std::mem::replace(&mut conn.interest_changed_this_tick, true);
+
+                if !is_flapping {
+                    self.rechoke();
+                    self.publish_peers();
+                }
 
                 None
             }
@@ -1201,7 +1219,7 @@ impl ConnectionManager {
             .zip(&snapshots)
             .filter(|(_, peer)| peer.unchoked != chosen.contains(peer.address))
             .for_each(|(conn, peer)| {
-                tracing::info!(
+                tracing::debug!(
                     "{} peer {} (down {} B/s, up {} B/s)",
                     if peer.unchoked {
                         "Choking"
@@ -3894,13 +3912,42 @@ mod tests {
             leechers[1].address.as_str().into(),
             false,
         ));
+        manager.on_sample_tick();
         assert_eq!(served_slots(&leechers), [true, false, true, true, true]);
 
         manager.handle_message(ManagerMessage::InterestChanged(
             leechers[1].address.as_str().into(),
             true,
         ));
+        manager.on_sample_tick();
         assert_eq!(served_slots(&leechers), [true, false, true, true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_peer_flapping_its_interest_is_rechoked_once_per_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, mut events) = banning_manager(dir.path());
+        let leechers = interested_leechers(&mut manager, 1);
+        let flip = |manager: &mut ConnectionManager, interested| {
+            manager.handle_message(ManagerMessage::InterestChanged(
+                leechers[0].address.as_str().into(),
+                interested,
+            ));
+        };
+        while events.try_recv().is_ok() {}
+
+        for _ in 0..100 {
+            flip(&mut manager, true);
+            flip(&mut manager, false);
+        }
+
+        assert!(events.try_recv().is_err());
+        assert_eq!(served_slots(&leechers), [true]);
+        manager.on_sample_tick();
+        assert_eq!(served_slots(&leechers), [false]);
+
+        flip(&mut manager, true);
+        assert_eq!(served_slots(&leechers), [true]);
     }
 
     async fn read_exactly<const LENGTH: usize>(stream: &mut TcpStream) -> [u8; LENGTH] {
