@@ -10,6 +10,7 @@ pub const INSTRUCTION_CAPACITY: usize = 100;
 pub const MAX_QUEUED_PIECES: usize = INSTRUCTION_CAPACITY - 20;
 pub const QUEUE_LOW_BLOCKS: usize = 2 * MAX_OUTBOUND_REQUESTS;
 pub const BLOCK_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+pub const PEER_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(150);
 pub const NUMBER_OF_WANTED_PEERS: usize = 100;
 pub const RAREST_FIRST_DOWNLOAD_COUNT_THRESHOLD: u32 = 4;
 pub const END_GAME_PIECE_THRESHOLD: usize = 5;
