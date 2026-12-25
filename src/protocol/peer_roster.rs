@@ -279,6 +279,7 @@ impl Roster {
                 entry.lifecycle = Lifecycle::Live;
                 entry.inbound = true;
                 entry.helpful_at = now;
+                entry.reached_through = None;
             }
             None => self.entries.push(Entry::incoming(peer, now)),
         }
@@ -337,7 +338,8 @@ impl Roster {
             .filter(|entry| entry.reached_through.as_deref() == Some(address))
             .for_each(|entry| {
                 entry.reached_through = None;
-                entry.dial_at = now + REDIAL_BASE_DELAY;
+                entry.failures = entry.failures.saturating_add(1);
+                entry.dial_at = now + backoff(entry.failures);
             });
     }
 

@@ -4395,6 +4395,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_incoming_peer_is_listed_even_from_an_address_known_to_be_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, TWIN_DIALLED);
+        let _incoming = arrive(&mut manager, TWIN_INCOMING, LOWER_THAN_OURS);
+        let _refused = answered(&mut manager, TWIN_DIALLED, LOWER_THAN_OURS);
+
+        let _other = arrive(&mut manager, TWIN_DIALLED, HIGHER_THAN_OURS);
+
+        assert_eq!(connected_to(&manager), [TWIN_INCOMING, TWIN_DIALLED]);
+        assert_eq!(manager.roster.rows(&manager.connections).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_incoming_peer_is_listed_after_replacing_a_dial_to_its_own_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, TWIN_DIALLED);
+        let _dialled = answered(&mut manager, TWIN_DIALLED, LOWER_THAN_OURS);
+
+        let _incoming = arrive(&mut manager, TWIN_DIALLED, LOWER_THAN_OURS);
+
+        assert_eq!(connected_to(&manager), [TWIN_DIALLED]);
+        assert_eq!(manager.roster.rows(&manager.connections).len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_dialled_connection_replaced_by_an_incoming_one_is_not_redialled_meanwhile() {
         let dir = tempfile::tempdir().unwrap();
         let (mut manager, _events) = banning_manager(dir.path());
