@@ -1060,13 +1060,13 @@ impl ConnectionManager {
 
     fn admit_dialled(&mut self, address: String, handle: ConnectionHandle) {
         let duplicate = self.duplicate_of(&handle);
-
-        if duplicate
+        let kept = duplicate
             .as_deref()
-            .is_some_and(|existing| !self.supersedes(&handle, existing))
-        {
+            .filter(|existing| !self.supersedes(&handle, existing));
+
+        if let Some(existing) = kept {
             tracing::debug!("Already connected to the peer at {address}");
-            self.roster.fail(&address, time::Instant::now());
+            self.roster.already_reached(&address, existing);
             self.publish_peers();
         } else if self.roster.connected(&address, time::Instant::now()) {
             if let Some(existing) = duplicate {
@@ -1079,7 +1079,8 @@ impl ConnectionManager {
     fn admit_incoming(&mut self, peer: Peer, handle: ConnectionHandle) {
         let address = peer.address();
         let now = time::Instant::now();
-        let replaced = match self.duplicate_of(&handle) {
+        let duplicate = self.duplicate_of(&handle);
+        let replaced = match duplicate.clone() {
             Some(existing) => (self.supersedes(&handle, &existing)
                 && self.roster.allows_incoming(peer, Some(&existing)))
             .then_some(Some(existing)),
@@ -1094,6 +1095,9 @@ impl ConnectionManager {
         if let Some(existing) = replaced {
             tracing::info!("Replacing peer {existing} with incoming peer {address}");
             self.release_peer(&existing);
+        }
+        if let Some(existing) = duplicate {
+            self.roster.already_reached(&existing, &address);
         }
         self.roster.admit_incoming(peer, now);
         tracing::debug!("Peer: {address} -> Incoming");
@@ -1258,6 +1262,7 @@ impl ConnectionManager {
         let Some(conn) = self.connections.remove(address) else {
             return;
         };
+        self.roster.connection_ended(address, time::Instant::now());
 
         for piece in conn.available_pieces.pieces() {
             self.piece_availability.decrement_piece(piece as usize);
@@ -4266,9 +4271,7 @@ mod tests {
                 assert_eq!(connected_to(&manager), [kept], "first: {dialled_first}");
                 assert_eq!(is_closed(&mut dialled), kept != TWIN_DIALLED);
                 assert_eq!(is_closed(&mut incoming), kept != TWIN_INCOMING);
-                assert_eq!(manager.roster.rows(&manager.connections).len(), {
-                    if kept == TWIN_DIALLED { 1 } else { 2 }
-                });
+                assert_eq!(manager.roster.rows(&manager.connections).len(), 1);
             }
         }
     }
@@ -4286,6 +4289,49 @@ mod tests {
         assert_eq!(connected_to(&manager), [TWIN_INCOMING]);
         assert!(!is_closed(&mut incoming));
         assert!(is_closed(&mut dialled));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_duplicate_dial_rotates_nobody_out_and_waits_for_its_connection_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, TWIN_DIALLED);
+        let _incoming = arrive(&mut manager, TWIN_INCOMING, LOWER_THAN_OURS);
+        assert!(is_closed(&mut answered(
+            &mut manager,
+            TWIN_DIALLED,
+            LOWER_THAN_OURS
+        )));
+        let _others = (1..TARGET_LIVE_PEERS)
+            .map(|host| {
+                let address = format!("198.51.100.{host}:6881");
+                dial(&mut manager, &address);
+                answered(&mut manager, &address, 1 + host as u8)
+            })
+            .collect::<Vec<_>>();
+
+        time::advance(UNHELPFUL_PEER_PATIENCE + REDIAL_MAX_DELAY).await;
+        manager.rotate_unhelpful_peer();
+        assert_eq!(manager.connections.len(), TARGET_LIVE_PEERS);
+
+        manager.handle_message(ManagerMessage::Disconnected(TWIN_INCOMING.into()));
+        assert!(!manager.dial_due_peers());
+        time::advance(REDIAL_BASE_DELAY).await;
+        assert_eq!(redialled(&mut manager), [TWIN_DIALLED]);
+    }
+
+    #[tokio::test]
+    async fn a_dialled_connection_replaced_by_an_incoming_one_is_not_redialled_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, TWIN_DIALLED);
+        let _dialled = answered(&mut manager, TWIN_DIALLED, LOWER_THAN_OURS);
+
+        let _incoming = arrive(&mut manager, TWIN_INCOMING, LOWER_THAN_OURS);
+        assert!(redialled(&mut manager).is_empty());
+
+        manager.handle_message(ManagerMessage::Disconnected(TWIN_INCOMING.into()));
+        assert_eq!(redialled(&mut manager), [TWIN_DIALLED]);
     }
 
     #[tokio::test]

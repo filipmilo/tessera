@@ -36,6 +36,7 @@ struct Entry {
     failures: u32,
     dial_at: Instant,
     helpful_at: Instant,
+    reached_through: Option<String>,
 }
 
 impl Entry {
@@ -49,6 +50,7 @@ impl Entry {
             failures: 0,
             dial_at: now,
             helpful_at: now,
+            reached_through: None,
         }
     }
 
@@ -74,7 +76,7 @@ impl Entry {
     }
 
     fn is_due(&self, now: Instant) -> bool {
-        self.is_waiting() && self.dial_at <= now
+        self.is_waiting() && self.reached_through.is_none() && self.dial_at <= now
     }
 
     fn is_pending(&self) -> bool {
@@ -321,6 +323,24 @@ impl Roster {
         }
     }
 
+    pub fn already_reached(&mut self, address: &str, through: &str) {
+        if let Some(entry) = self.entry_mut(address) {
+            entry.lifecycle = Lifecycle::Waiting;
+            entry.inbound = false;
+            entry.reached_through = Some(through.to_string());
+        }
+    }
+
+    pub fn connection_ended(&mut self, address: &str, now: Instant) {
+        self.entries
+            .iter_mut()
+            .filter(|entry| entry.reached_through.as_deref() == Some(address))
+            .for_each(|entry| {
+                entry.reached_through = None;
+                entry.dial_at = now + REDIAL_BASE_DELAY;
+            });
+    }
+
     pub fn delivered(&mut self, address: &str, now: Instant) {
         let Some(entry) = self.entry_mut(address) else {
             return;
@@ -411,7 +431,7 @@ impl Roster {
         let mut rows = self
             .entries
             .iter()
-            .filter(|entry| !entry.is_untried())
+            .filter(|entry| !entry.is_untried() && entry.reached_through.is_none())
             .map(|entry| Self::row(&entry.address, entry.lifecycle, live.get(&entry.address)))
             .collect::<Vec<PeerRow>>();
 
