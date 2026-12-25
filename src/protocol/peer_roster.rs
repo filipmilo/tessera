@@ -79,6 +79,7 @@ fn backoff(failures: u32) -> Duration {
 pub struct Roster {
     entries: Vec<Entry>,
     offences: HashMap<String, u32>,
+    dismissed: HashSet<String>,
 }
 
 impl Roster {
@@ -92,7 +93,10 @@ impl Roster {
             .iter()
             .copied()
             .filter(|&peer| seen.insert(peer))
-            .filter(|peer| !self.is_banned(&peer.address()))
+            .filter(|peer| {
+                let address = peer.address();
+                !self.is_banned(&address) && !self.dismissed.contains(&address)
+            })
             .take(cap)
             .map(|peer| Entry::new(peer, now))
             .collect::<Vec<_>>();
@@ -216,6 +220,11 @@ impl Roster {
         } else {
             entry.failures = 0;
         }
+    }
+
+    pub fn dismiss(&mut self, address: &str) {
+        self.entries.retain(|entry| entry.address != address);
+        self.dismissed.insert(address.to_string());
     }
 
     pub fn penalise(&mut self, address: &str) -> bool {
@@ -943,6 +952,21 @@ mod tests {
         assert_eq!(roster.absorb(&peers(&["1.1.1.1:6881"]), PLENTY, now), 1);
 
         assert!(roster.penalise("1.1.1.1:6881"));
+    }
+
+    #[test]
+    fn a_dismissed_address_is_forgotten_and_never_learned_again() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881"]);
+
+        roster.dismiss("1.1.1.1:6881");
+
+        assert_eq!(known(&roster), vec!["2.2.2.2:6881"]);
+        assert_eq!(
+            roster.absorb(&peers(&["1.1.1.1:6881", "1.1.1.1:51413"]), PLENTY, now),
+            1
+        );
+        assert_eq!(known(&roster), vec!["2.2.2.2:6881", "1.1.1.1:51413"]);
     }
 
     #[test]

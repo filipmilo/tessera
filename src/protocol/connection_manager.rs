@@ -20,7 +20,7 @@ use super::bitfield::Bitfield;
 use super::{
     choker::{PeerSnapshot, peers_to_unchoke},
     connection::{
-        BlockReader, Connection, ConnectionHandle, ConnectionMessage, QueuedPiece, Share,
+        BlockReader, Connection, ConnectionHandle, ConnectionMessage, QueuedPiece, Share, Source,
     },
     constants::{
         ANNOUNCE_RETRY_BASE_DELAY, ANNOUNCE_RETRY_MAX_DELAY, END_GAME_BYTE_BUDGET,
@@ -41,7 +41,7 @@ use super::{
 pub(super) struct Dialer {
     layout: PieceLayout,
     raw_info_hash: [u8; 20],
-    peer_id: String,
+    peer_id: [u8; 20],
 }
 
 impl Dialer {
@@ -49,7 +49,9 @@ impl Dialer {
         Self {
             layout,
             raw_info_hash,
-            peer_id,
+            peer_id: std::array::from_fn(|index| {
+                peer_id.as_bytes().get(index).copied().unwrap_or_default()
+            }),
         }
     }
 
@@ -62,13 +64,16 @@ impl Dialer {
             match Connection::initialize(
                 dialer.layout,
                 &dialer.raw_info_hash,
-                dialer.peer_id.as_bytes(),
+                &dialer.peer_id,
                 peer,
                 tx.clone(),
                 share,
             )
             .await
             {
+                Ok((_, handle)) if handle.remote_id == Some(dialer.peer_id) => {
+                    let _ = tx.send(ManagerMessage::DialledSelf(address)).await;
+                }
                 Ok((mut conn, handle)) => {
                     let connected = ManagerMessage::Connected(address, handle);
 
@@ -104,13 +109,28 @@ pub enum ManagerMessage {
     Handshaking(String),
     Connected(String, ConnectionHandle),
     ConnectionFailed(String),
-    Disconnected(String),
-    PieceRecieved(String, u32, Vec<u8>),
-    PieceAvailable(String, u32),
-    BitfieldReceived(String, Bitfield),
-    ChokeState(String, bool),
-    InterestChanged(String, bool),
+    DialledSelf(String),
+    Disconnected(Source),
+    PieceRecieved(Source, u32, Vec<u8>),
+    PieceAvailable(Source, u32),
+    BitfieldReceived(Source, Bitfield),
+    ChokeState(Source, bool),
+    InterestChanged(Source, bool),
     QueueRunningLow,
+}
+
+impl ManagerMessage {
+    fn source(&self) -> Option<&Source> {
+        match self {
+            Self::Disconnected(source)
+            | Self::PieceRecieved(source, ..)
+            | Self::PieceAvailable(source, _)
+            | Self::BitfieldReceived(source, _)
+            | Self::ChokeState(source, _)
+            | Self::InterestChanged(source, _) => Some(source),
+            _ => None,
+        }
+    }
 }
 
 type PieceWriter = Arc<dyn Fn(u32, &[u8]) -> io::Result<()> + Send + Sync>;
@@ -123,8 +143,8 @@ struct FinishedTask {
 }
 
 enum Verdict {
-    Verified(String, Vec<u8>),
-    Mismatch(String, [u8; 20]),
+    Verified(Source, Vec<u8>),
+    Mismatch(Source, [u8; 20]),
     Stored(u64),
     Unwritable(io::Error),
 }
@@ -512,7 +532,7 @@ impl ConnectionManager {
         self.pending_pieces.len() < MAX_PENDING_PIECES && pending_bytes < MAX_PENDING_BYTES
     }
 
-    fn begin_verification(&mut self, sender: String, index: u32, piece: Vec<u8>) {
+    fn begin_verification(&mut self, sender: Source, index: u32, piece: Vec<u8>) {
         if self.bitfield.check_piece(index) || !self.pending_pieces.insert(index) {
             return;
         }
@@ -560,7 +580,7 @@ impl ConnectionManager {
 
         match verdict {
             Verdict::Verified(sender, piece) => {
-                self.roster.delivered(&sender, time::Instant::now());
+                self.roster.delivered(&sender.address, time::Instant::now());
                 self.finalize_piece(index);
                 self.begin_write(index, piece);
 
@@ -590,7 +610,7 @@ impl ConnectionManager {
 
                 let _ = self.progress_tx.send(ProgressEvent::HashMismatch { index });
 
-                self.penalise(&sender);
+                self.penalise(&sender.address);
                 self.release_if_unowned(index);
 
                 None
@@ -621,7 +641,20 @@ impl ConnectionManager {
         }
     }
 
+    fn is_current(&self, source: &Source) -> bool {
+        self.connections
+            .get(&source.address)
+            .is_some_and(|conn| conn.id == source.id)
+    }
+
     fn handle_message(&mut self, message: ManagerMessage) -> Option<Outcome> {
+        if message
+            .source()
+            .is_some_and(|source| !self.is_current(source))
+        {
+            return None;
+        }
+
         match message {
             ManagerMessage::Announced(peers) => {
                 let _ = self
@@ -667,6 +700,9 @@ impl ConnectionManager {
             }
             ManagerMessage::Connected(peer_ip, mut handle) => {
                 if self.roster.connected(&peer_ip, time::Instant::now()) {
+                    if let Some(admission) = handle.admission.take() {
+                        let _ = admission.send(());
+                    }
                     handle.sequence = self.next_sequence;
                     self.next_sequence += 1;
                     self.connections.insert(peer_ip, handle);
@@ -682,14 +718,28 @@ impl ConnectionManager {
 
                 None
             }
-            ManagerMessage::Disconnected(peer_ip) => {
+            ManagerMessage::DialledSelf(peer_ip) => {
+                tracing::info!("Forgetting {peer_ip}: it is our own address");
+                self.roster.dismiss(&peer_ip);
+                self.publish_peers();
+
+                None
+            }
+            ManagerMessage::Disconnected(Source {
+                address: peer_ip, ..
+            }) => {
                 self.release_peer(&peer_ip);
                 self.fill_request_slots();
                 self.publish_peers();
 
                 None
             }
-            ManagerMessage::ChokeState(peer_ip, choked) => {
+            ManagerMessage::ChokeState(
+                Source {
+                    address: peer_ip, ..
+                },
+                choked,
+            ) => {
                 self.sample_transfer();
                 let conn = self.connections.get_mut(&peer_ip)?;
 
@@ -705,7 +755,12 @@ impl ConnectionManager {
 
                 None
             }
-            ManagerMessage::InterestChanged(peer_ip, interested) => {
+            ManagerMessage::InterestChanged(
+                Source {
+                    address: peer_ip, ..
+                },
+                interested,
+            ) => {
                 let conn = self.connections.get_mut(&peer_ip)?;
 
                 conn.interested = interested;
@@ -715,12 +770,22 @@ impl ConnectionManager {
 
                 None
             }
-            ManagerMessage::PieceAvailable(peer_ip, piece) => {
+            ManagerMessage::PieceAvailable(
+                Source {
+                    address: peer_ip, ..
+                },
+                piece,
+            ) => {
                 self.record_announcement(&peer_ip, std::iter::once(piece));
 
                 None
             }
-            ManagerMessage::BitfieldReceived(peer_ip, offered) => {
+            ManagerMessage::BitfieldReceived(
+                Source {
+                    address: peer_ip, ..
+                },
+                offered,
+            ) => {
                 self.record_announcement(&peer_ip, offered.pieces());
 
                 None
@@ -733,11 +798,11 @@ impl ConnectionManager {
             }
             ManagerMessage::PieceRecieved(from, index, piece) => {
                 self.sample_transfer();
-                let conn = self.connections.get_mut(&from)?;
+                let conn = self.connections.get_mut(&from.address)?;
 
                 conn.unqueue(index);
 
-                self.disown(index, &from);
+                self.disown(index, &from.address);
                 self.begin_verification(from, index, piece);
                 self.fill_request_slots();
                 self.publish_peers();
@@ -1026,7 +1091,7 @@ mod tests {
     use crate::protocol::{
         constants::{
             INSTRUCTION_CAPACITY, MAX_QUEUED_PIECES, PEER_RATE_WINDOW, REDIAL_BASE_DELAY,
-            UNHELPFUL_PEER_PATIENCE,
+            REDIAL_MAX_DELAY, UNHELPFUL_PEER_PATIENCE,
         },
         state::{self, StatePaths, TorrentState},
         torrent_file::{Info, Layout},
@@ -2303,6 +2368,7 @@ mod tests {
             .unwrap();
         let mut handshake = [0; 68];
         stream.read_exact(&mut handshake).await.unwrap();
+        handshake[48..].copy_from_slice(b"-TS0001-greeting-one");
         stream.write_all(&handshake).await.unwrap();
         stream
     }
@@ -2479,6 +2545,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dial_that_reaches_ourselves_is_forgotten_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = Peer::from(listener.local_addr().unwrap());
+        let (manager, mut events) = manager_of_swarm(
+            dir.path(),
+            8,
+            &[peer],
+            NO_TRACKER,
+            UNHURRIED_CHECKPOINTS,
+            shutdown,
+        );
+        let messages = manager.tx.clone();
+        let download = run(manager);
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut echo = [0; 68];
+        stream.read_exact(&mut echo).await.unwrap();
+        stream.write_all(&echo).await.unwrap();
+
+        assert_eq!(stream.read(&mut echo).await.unwrap(), 0);
+        messages
+            .send(ManagerMessage::PeersDiscovered(vec![peer]))
+            .await
+            .unwrap();
+        skip(REDIAL_MAX_DELAY).await;
+
+        assert!(
+            time::timeout(Duration::from_millis(700), listener.accept())
+                .await
+                .is_err()
+        );
+        assert_eq!(discovered_counts(&mut events), [0]);
+        shutdown_tx.send(true).unwrap();
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+    }
+
+    #[tokio::test]
     async fn the_only_peer_of_a_swarm_is_dialled_again_after_dropping() {
         let dir = tempfile::tempdir().unwrap();
         let (shutdown_tx, shutdown) = watch::channel(false);
@@ -2623,7 +2727,7 @@ mod tests {
             .roster
             .connected(&peer.address(), start + REDIAL_BASE_DELAY);
 
-        manager.begin_verification(peer.address(), 0, b"x".to_vec());
+        manager.begin_verification(peer.address().as_str().into(), 0, b"x".to_vec());
         settle_next(&mut manager).await;
         manager.roster.fail(&peer.address(), start);
 
@@ -2884,7 +2988,7 @@ mod tests {
         manager.dialer = Dialer::new(
             PieceLayout::new(piece_length, total_length),
             [0; 20],
-            "peer".into(),
+            "-TS0001-000000000000".into(),
         );
     }
 
@@ -3000,7 +3104,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stale_disconnect_during_a_redial_leaves_no_uncounted_connection() {
+    async fn a_stale_disconnect_during_a_redial_leaves_the_redial_alone() {
         let dir = tempfile::tempdir().unwrap();
         let (mut manager, _events) = banning_manager(dir.path());
         dial(&mut manager, HONEST);
@@ -3012,14 +3116,51 @@ mod tests {
             ConnectionHandle::new(HONEST.into(), 8, handle_tx),
         ));
 
-        assert!(manager.connections.is_empty());
-        assert!(is_closed(&mut requests));
-        assert_eq!(
+        assert!(manager.connections.contains_key(HONEST));
+        assert!(!is_closed(&mut requests));
+        assert!(
             manager
                 .roster
-                .claim_due(TARGET_LIVE_PEERS, time::Instant::now() + REDIAL_BASE_DELAY),
-            [Peer::from(HONEST.parse::<std::net::SocketAddr>().unwrap())]
+                .claim_due(TARGET_LIVE_PEERS, time::Instant::now() + REDIAL_BASE_DELAY)
+                .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn messages_from_an_earlier_connection_at_the_same_address_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, HONEST);
+        let (handle_tx, mut requests) = mpsc::channel(1);
+        let current = ConnectionHandle {
+            id: 7,
+            ..ConnectionHandle::new(HONEST.into(), 8, handle_tx)
+        };
+        manager.handle_message(ManagerMessage::Connected(HONEST.into(), current));
+        let earlier = Source {
+            id: 6,
+            address: HONEST.into(),
+        };
+
+        [
+            ManagerMessage::ChokeState(earlier.clone(), false),
+            ManagerMessage::InterestChanged(earlier.clone(), true),
+            ManagerMessage::BitfieldReceived(earlier.clone(), Bitfield::from(vec![0xFF], 8)),
+            ManagerMessage::PieceAvailable(earlier.clone(), 1),
+            ManagerMessage::PieceRecieved(earlier.clone(), 0, b"x".to_vec()),
+            ManagerMessage::Disconnected(earlier),
+        ]
+        .into_iter()
+        .for_each(|message| {
+            manager.handle_message(message);
+        });
+
+        let conn = &manager.connections[HONEST];
+        assert!(conn.choked && !conn.interested);
+        assert_eq!(conn.available_pieces.count(), 0);
+        assert_eq!(manager.piece_availability, availability(&[0; 8]));
+        assert!(manager.piece_tasks.is_empty());
+        assert!(!is_closed(&mut requests));
     }
 
     async fn choke_and_keep_alive(listener: TcpListener) {
@@ -3243,7 +3384,10 @@ mod tests {
                 let handle = ConnectionHandle::new(address.clone(), 8, tx);
                 let unchoked = handle.unchoke.subscribe();
                 manager.handle_message(ManagerMessage::Connected(address.clone(), handle));
-                manager.handle_message(ManagerMessage::InterestChanged(address.clone(), true));
+                manager.handle_message(ManagerMessage::InterestChanged(
+                    address.as_str().into(),
+                    true,
+                ));
 
                 Leecher {
                     address,
@@ -3268,7 +3412,9 @@ mod tests {
         let leechers = interested_leechers(&mut manager, 5);
         assert_eq!(served_slots(&leechers), [true, true, true, true, false]);
 
-        manager.handle_message(ManagerMessage::Disconnected(leechers[1].address.clone()));
+        manager.handle_message(ManagerMessage::Disconnected(
+            leechers[1].address.as_str().into(),
+        ));
 
         assert_eq!(served_slots(&leechers[2..]), [true, true, true]);
         assert!(*leechers[0].unchoked.borrow());
@@ -3282,13 +3428,13 @@ mod tests {
         let leechers = interested_leechers(&mut manager, 5);
 
         manager.handle_message(ManagerMessage::InterestChanged(
-            leechers[1].address.clone(),
+            leechers[1].address.as_str().into(),
             false,
         ));
         assert_eq!(served_slots(&leechers), [true, false, true, true, true]);
 
         manager.handle_message(ManagerMessage::InterestChanged(
-            leechers[1].address.clone(),
+            leechers[1].address.as_str().into(),
             true,
         ));
         assert_eq!(served_slots(&leechers), [true, false, true, true, true]);

@@ -4,12 +4,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{
     bencode::{Bencode, BencodeState},
-    constants::HANDSHAKE_MESSAGE,
+    handshake::{HANDSHAKE_LENGTH, Handshake},
 };
 
-const HANDSHAKE_LENGTH: usize = 68;
-const PROTOCOL_LENGTH: u8 = 19;
-const EXTENSION_RESERVED_BYTE: usize = 25;
+const EXTENSION_RESERVED_INDEX: usize = 5;
 const EXTENSION_MASK: u8 = 0x10;
 const EXTENDED_MESSAGE_ID: u8 = 20;
 const MAX_WIRE_FRAME: u32 = 1024 * 1024;
@@ -30,19 +28,18 @@ pub(super) async fn exchange_handshake(
     info_hash: &[u8; 20],
     peer_id: &[u8; 20],
 ) -> io::Result<()> {
-    stream
-        .write_all(&standard_handshake(info_hash, peer_id))
-        .await?;
-    let mut handshake = [0; HANDSHAKE_LENGTH];
-    stream.read_exact(&mut handshake).await?;
+    let mut reserved = [0; 8];
+    reserved[EXTENSION_RESERVED_INDEX] = EXTENSION_MASK;
+    let ours = Handshake {
+        reserved,
+        ..Handshake::plain(*info_hash, *peer_id)
+    };
+    stream.write_all(&ours.encode()).await?;
+    let mut bytes = [0; HANDSHAKE_LENGTH];
+    stream.read_exact(&mut bytes).await?;
+    let theirs = Handshake::parse(&bytes, info_hash)?;
 
-    if handshake[0] != PROTOCOL_LENGTH || &handshake[1..20] != HANDSHAKE_MESSAGE {
-        return Err(invalid_data("invalid BitTorrent peer handshake"));
-    }
-    if &handshake[28..48] != info_hash {
-        return Err(invalid_data("peer handshake info hash mismatch"));
-    }
-    if handshake[EXTENSION_RESERVED_BYTE] & EXTENSION_MASK == 0 {
+    if theirs.reserved[EXTENSION_RESERVED_INDEX] & EXTENSION_MASK == 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "peer does not support extension messaging",
@@ -51,16 +48,6 @@ pub(super) async fn exchange_handshake(
 
     let payload = format!("d1:md11:ut_metadatai{LOCAL_METADATA_ID}eee");
     write_extended(stream, EXTENDED_HANDSHAKE_ID, payload.as_bytes()).await
-}
-
-fn standard_handshake(info_hash: &[u8; 20], peer_id: &[u8; 20]) -> [u8; HANDSHAKE_LENGTH] {
-    let mut handshake = [0; HANDSHAKE_LENGTH];
-    handshake[0] = PROTOCOL_LENGTH;
-    handshake[1..20].copy_from_slice(HANDSHAKE_MESSAGE);
-    handshake[EXTENSION_RESERVED_BYTE] = EXTENSION_MASK;
-    handshake[28..48].copy_from_slice(info_hash);
-    handshake[48..68].copy_from_slice(peer_id);
-    handshake
 }
 
 pub(super) async fn read_extended(
@@ -199,7 +186,8 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_validates_protocol_hash_and_extension_bit() {
-        let expected = standard_handshake(&INFO_HASH, &PEER_ID);
+        let mut expected = Handshake::plain(INFO_HASH, PEER_ID).encode();
+        expected[25] = EXTENSION_MASK;
         for (offset, wrong, expected_error) in [
             (0, 18, io::ErrorKind::InvalidData),
             (1, b'X', io::ErrorKind::InvalidData),

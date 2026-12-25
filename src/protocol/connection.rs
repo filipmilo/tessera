@@ -13,7 +13,7 @@ use tokio::{
     net::TcpStream,
     sync::{
         mpsc::{self, error::TrySendError},
-        watch,
+        oneshot, watch,
     },
     task::JoinHandle,
     time::Instant,
@@ -25,16 +25,17 @@ use super::{
     bitfield::Bitfield,
     connection_manager::ManagerMessage,
     constants::{
-        BLOCK_IDLE_GRACE, BLOCK_IDLE_TIMEOUT, CONNECT_TIMEOUT, HANDSHAKE_MESSAGE,
-        HANDSHAKE_TIMEOUT, INSTRUCTION_CAPACITY, KEEPALIVE_INTERVAL, MAX_OUTBOUND_REQUESTS,
-        MAX_QUEUED_PIECES, MAX_QUEUED_UPLOADS, PEER_INACTIVITY_TIMEOUT, PEER_RATE_WINDOW,
-        QUEUE_LOW_BLOCKS, QUEUE_TARGET_BYTES, REQUEST_BLOCK_SIZE,
+        BLOCK_IDLE_GRACE, BLOCK_IDLE_TIMEOUT, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT,
+        INSTRUCTION_CAPACITY, KEEPALIVE_INTERVAL, MAX_OUTBOUND_REQUESTS, MAX_QUEUED_PIECES,
+        MAX_QUEUED_UPLOADS, PEER_INACTIVITY_TIMEOUT, PEER_RATE_WINDOW, QUEUE_LOW_BLOCKS,
+        QUEUE_TARGET_BYTES, REQUEST_BLOCK_SIZE,
     },
+    handshake::{HANDSHAKE_LENGTH, Handshake},
     piece_layout::PieceLayout,
     tracker::Peer,
 };
 
-const HANDSHAKE_LENGTH: usize = 68;
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 const LENGTH_PREFIX: usize = 4;
 const PIECE_FRAME_OVERHEAD: usize = 9;
 const MINIMUM_FRAME_LIMIT: usize = 32 * 1024;
@@ -48,6 +49,22 @@ pub type BlockReader = Arc<dyn Fn(u32, u32, u32) -> std::io::Result<Vec<u8>> + S
 pub struct Share {
     pub have: watch::Receiver<Bitfield>,
     pub read_block: BlockReader,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub id: u64,
+    pub address: String,
+}
+
+#[cfg(test)]
+impl From<&str> for Source {
+    fn from(address: &str) -> Self {
+        Self {
+            id: 0,
+            address: address.to_string(),
+        }
+    }
 }
 
 fn invalid_data(reason: String) -> std::io::Error {
@@ -541,6 +558,9 @@ impl Traffic {
 #[derive(Debug)]
 pub struct ConnectionHandle {
     pub address: String,
+    pub id: u64,
+    pub remote_id: Option<[u8; 20]>,
+    pub admission: Option<oneshot::Sender<()>>,
     pub choked: bool,
     pub queue: VecDeque<QueuedPiece>,
     pub pending_bytes: Arc<AtomicU64>,
@@ -559,6 +579,9 @@ impl ConnectionHandle {
     pub fn new(address: String, piece_count: usize, tx: mpsc::Sender<ConnectionMessage>) -> Self {
         Self {
             address,
+            id: 0,
+            remote_id: None,
+            admission: None,
             choked: true,
             queue: VecDeque::new(),
             pending_bytes: Arc::default(),
@@ -723,6 +746,8 @@ async fn finished_load(loading: &mut Option<Loading>) -> Loaded {
 }
 
 pub struct Connection<S = TcpStream> {
+    id: u64,
+    admission: Option<oneshot::Receiver<()>>,
     peer: Peer,
     reader: ReadHalf<S>,
     writer: WriteHalf<S>,
@@ -759,8 +784,8 @@ pub struct Connection<S = TcpStream> {
 impl Connection<TcpStream> {
     pub async fn initialize(
         layout: PieceLayout,
-        raw_info_hash: &[u8],
-        raw_peer_id: &[u8],
+        info_hash: &[u8; 20],
+        peer_id: &[u8; 20],
         peer: Peer,
         tx: mpsc::Sender<ManagerMessage>,
         share: Share,
@@ -775,35 +800,48 @@ impl Connection<TcpStream> {
         stream.set_nodelay(true)?;
         let _ = tx.send(ManagerMessage::Handshaking(peer.address())).await;
 
-        let handshake = Self::construct_handshake(raw_info_hash, raw_peer_id);
-        let mut data = vec![0; HANDSHAKE_LENGTH];
+        let ours = Handshake::plain(*info_hash, *peer_id).encode();
+        let mut bytes = [0; HANDSHAKE_LENGTH];
 
         timed_out(
             HANDSHAKE_TIMEOUT,
             async {
-                stream.write_all(&handshake).await?;
-                stream.read_exact(&mut data).await
+                stream.write_all(&ours).await?;
+                stream.read_exact(&mut bytes).await
             },
             "handshake",
         )
         .await?;
 
-        if data[28..48] != handshake[28..48] {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "info hash mismatch",
-            ));
-        }
+        let theirs = Handshake::parse(&bytes, info_hash)?;
 
         tracing::info!("Peer: {} -> Success", peer.address());
 
+        Ok(Self::awaiting_admission(
+            peer, stream, layout, tx, share, theirs,
+        ))
+    }
+
+    fn awaiting_admission(
+        peer: Peer,
+        stream: TcpStream,
+        layout: PieceLayout,
+        tx: mpsc::Sender<ManagerMessage>,
+        share: Share,
+        theirs: Handshake,
+    ) -> (Self, ConnectionHandle) {
         let (instructions, rx) = mpsc::channel::<ConnectionMessage>(INSTRUCTION_CAPACITY);
-
         let (unchoke, unchoked) = watch::channel(false);
-        let connection = Connection::over(peer, stream, layout, tx, rx, share, unchoked);
-        let handle = connection.handle_sending_to(instructions, unchoke);
+        let (admit, admission) = oneshot::channel();
+        let mut connection = Connection::over(peer, stream, layout, tx, rx, share, unchoked);
+        connection.admission = Some(admission);
+        let handle = ConnectionHandle {
+            remote_id: Some(theirs.peer_id),
+            admission: Some(admit),
+            ..connection.handle_sending_to(instructions, unchoke)
+        };
 
-        Ok((connection, handle))
+        (connection, handle)
     }
 }
 
@@ -820,6 +858,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         let (reader, writer) = tokio::io::split(stream);
 
         Self {
+            id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            admission: None,
             peer,
             reader,
             writer,
@@ -855,6 +895,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         unchoke: watch::Sender<bool>,
     ) -> ConnectionHandle {
         ConnectionHandle {
+            id: self.id,
             choked: self.choked,
             pending_bytes: self.pending_bytes.clone(),
             receiving: self.receiving.clone(),
@@ -864,7 +905,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         }
     }
 
+    fn source(&self) -> Source {
+        Source {
+            id: self.id,
+            address: self.peer.address(),
+        }
+    }
+
     pub async fn serve(&mut self) {
+        if let Some(admission) = self.admission.take()
+            && admission.await.is_err()
+        {
+            return;
+        }
+
         if let Err(error) = self.exchange().await
             && !self.rx.is_closed()
         {
@@ -872,7 +926,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
             let _ = self
                 .tx
-                .send(ManagerMessage::Disconnected(self.peer.address()))
+                .send(ManagerMessage::Disconnected(self.source()))
                 .await;
         }
     }
@@ -1190,7 +1244,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     self.declare_interest();
                 }
 
-                ManagerMessage::PieceAvailable(self.peer.address(), piece_index)
+                ManagerMessage::PieceAvailable(self.source(), piece_index)
             }
             Messages::Choke => {
                 self.choked = true;
@@ -1207,7 +1261,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 self.stocked = false;
                 self.discard_stale_instructions();
 
-                ManagerMessage::ChokeState(self.peer.address(), true)
+                ManagerMessage::ChokeState(self.source(), true)
             }
             Messages::Unchoke => {
                 self.choked = false;
@@ -1215,7 +1269,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
                 tracing::info!("Peer {} unchoked us", self.peer.address());
 
-                ManagerMessage::ChokeState(self.peer.address(), false)
+                ManagerMessage::ChokeState(self.source(), false)
             }
             Messages::Bitfield(bitfield) => {
                 let offered = Bitfield::from(bitfield, self.layout.piece_count());
@@ -1231,7 +1285,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     self.declare_interest();
                 }
 
-                ManagerMessage::BitfieldReceived(self.peer.address(), offered)
+                ManagerMessage::BitfieldReceived(self.source(), offered)
             }
             Messages::Piece(index, begin, block) => {
                 return self.accept_block(index, begin, block, activity).await;
@@ -1244,7 +1298,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 }
                 self.peer_interested = interested;
 
-                ManagerMessage::InterestChanged(self.peer.address(), interested)
+                ManagerMessage::InterestChanged(self.source(), interested)
             }
             Messages::Request(index, begin, length) => {
                 self.queue_upload(BlockRequest {
@@ -1314,7 +1368,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         }
 
         let finished = self.in_progress.remove(&index).unwrap();
-        let message = ManagerMessage::PieceRecieved(self.peer.address(), index, finished.piece);
+        let message = ManagerMessage::PieceRecieved(self.source(), index, finished.piece);
         let delivery = self.report(message, activity).await?;
 
         if delivery.is_continue() {
@@ -1405,21 +1459,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             self.download_pipeline.len() + self.in_flight_requests.len() >= QUEUE_LOW_BLOCKS;
 
         was_stocked && !self.stocked
-    }
-
-    fn construct_handshake(raw_info_hash: &[u8], raw_peer_id: &[u8]) -> Vec<u8> {
-        let mut handshake = Vec::with_capacity(68);
-
-        handshake.push(19);
-        handshake.extend_from_slice(HANDSHAKE_MESSAGE);
-
-        handshake.extend_from_slice(&[0u8; 8]);
-
-        handshake.extend_from_slice(raw_info_hash);
-
-        handshake.extend_from_slice(raw_peer_id);
-
-        handshake
     }
 }
 
@@ -1514,6 +1553,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut handshake = [0; HANDSHAKE_LENGTH];
             stream.read_exact(&mut handshake).await.unwrap();
+            handshake[48..].copy_from_slice(b"-TS0001-ipv6-fixture");
             stream.write_all(&handshake).await.unwrap();
             stream
         });
