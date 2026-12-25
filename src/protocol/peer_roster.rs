@@ -1,95 +1,200 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+
+use tokio::time::Instant;
 
 use crate::tui::{PeerPhase, PeerRow};
 
-use super::{connection::ConnectionHandle, tracker::Peer};
+use super::{
+    connection::ConnectionHandle,
+    constants::{REDIAL_BASE_DELAY, REDIAL_MAX_DELAY},
+    tracker::Peer,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lifecycle {
+    Waiting,
     Connecting,
     Handshaking,
     Live,
-    Failed,
 }
 
 #[derive(Debug)]
+struct Entry {
+    peer: Peer,
+    address: String,
+    lifecycle: Lifecycle,
+    failures: u32,
+    dial_at: Instant,
+}
+
+impl Entry {
+    fn new(peer: Peer, now: Instant) -> Self {
+        Self {
+            peer,
+            address: peer.address(),
+            lifecycle: Lifecycle::Waiting,
+            failures: 0,
+            dial_at: now,
+        }
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.lifecycle == Lifecycle::Waiting
+    }
+
+    fn is_untried(&self) -> bool {
+        self.is_waiting() && self.failures == 0
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.is_waiting() && self.dial_at <= now
+    }
+}
+
+fn backoff(failures: u32) -> Duration {
+    REDIAL_BASE_DELAY
+        .saturating_mul(2u32.saturating_pow(failures.saturating_sub(1)))
+        .min(REDIAL_MAX_DELAY)
+}
+
+#[derive(Debug, Default)]
 pub struct Roster {
-    peers: Vec<(String, Lifecycle)>,
-    retired: HashSet<String>,
+    entries: Vec<Entry>,
 }
 
 impl Roster {
-    pub fn from(peers: &[Peer]) -> Self {
-        Self {
-            peers: peers
-                .iter()
-                .map(|peer| (peer.address(), Lifecycle::Connecting))
-                .collect(),
-            retired: HashSet::new(),
-        }
-    }
+    pub fn absorb(&mut self, peers: &[Peer], cap: usize, now: Instant) -> usize {
+        let fresh = peers
+            .iter()
+            .fold(Vec::new(), |mut fresh: Vec<Entry>, &peer| {
+                let address = peer.address();
+                let seen = self.entry(&address).is_some()
+                    || fresh.iter().any(|held| held.address == address);
 
-    pub fn absorb(&mut self, peers: &[Peer], limit: usize) -> Vec<Peer> {
-        let fresh = self
-            .unknown(peers)
+                if !seen {
+                    fresh.push(Entry::new(peer, now));
+                }
+
+                fresh
+            });
+        let known = self.entries.len();
+
+        self.entries.extend(fresh);
+
+        let evicted = self.eviction_candidates(self.entries.len().saturating_sub(cap));
+        let evicted_newcomers = evicted.iter().filter(|&&index| index >= known).count();
+        let newcomers = self.entries.len() - known;
+
+        self.entries = std::mem::take(&mut self.entries)
             .into_iter()
-            .take(limit)
-            .collect::<Vec<Peer>>();
+            .enumerate()
+            .filter(|(index, _)| !evicted.contains(index))
+            .map(|(_, entry)| entry)
+            .collect();
 
-        self.peers.extend(
-            fresh
-                .iter()
-                .map(|peer| (peer.address(), Lifecycle::Connecting)),
-        );
-
-        fresh
+        newcomers - evicted_newcomers
     }
 
-    fn unknown(&self, peers: &[Peer]) -> Vec<Peer> {
-        peers.iter().fold(Vec::new(), |mut fresh, peer| {
-            let address = peer.address();
+    fn eviction_candidates(&self, excess: usize) -> HashSet<usize> {
+        let mut waiting = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.is_waiting())
+            .map(|(index, entry)| (entry.failures, entry.dial_at, index))
+            .collect::<Vec<_>>();
 
-            let seen =
-                self.knows(&address) || fresh.iter().any(|held: &Peer| held.address() == address);
+        waiting.sort_unstable_by_key(|&key| Reverse(key));
 
-            if !seen {
-                fresh.push(*peer);
-            }
-
-            fresh
-        })
+        waiting
+            .into_iter()
+            .take(excess)
+            .map(|(_, _, index)| index)
+            .collect()
     }
 
-    fn knows(&self, address: &str) -> bool {
-        self.retired.contains(address) || self.peers.iter().any(|(known, _)| known == address)
+    pub fn claim_due(&mut self, limit: usize, now: Instant) -> Vec<Peer> {
+        let busy = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_waiting())
+            .count();
+        let mut due = self
+            .entries
+            .iter_mut()
+            .filter(|entry| entry.is_due(now))
+            .collect::<Vec<_>>();
+
+        due.sort_by_key(|entry| (entry.failures, entry.dial_at));
+
+        due.into_iter()
+            .take(limit.saturating_sub(busy))
+            .map(|entry| {
+                entry.lifecycle = Lifecycle::Connecting;
+                entry.peer
+            })
+            .collect()
     }
 
-    pub fn prune(&mut self, cap: usize) {
-        let mut excess = self.peers.len().saturating_sub(cap);
-
-        self.peers.retain(|(address, lifecycle)| {
-            let expendable = excess > 0 && *lifecycle == Lifecycle::Failed;
-
-            if expendable {
-                excess -= 1;
-                self.retired.insert(address.clone());
-            }
-
-            !expendable
-        });
-    }
-
-    pub fn mark(&mut self, address: &str, lifecycle: Lifecycle) {
-        if let Some((_, current)) = self.peers.iter_mut().find(|(known, _)| known == address) {
-            *current = lifecycle;
+    pub fn handshaking(&mut self, address: &str) {
+        if let Some(entry) = self.entry_mut(address)
+            && entry.lifecycle == Lifecycle::Connecting
+        {
+            entry.lifecycle = Lifecycle::Handshaking;
         }
+    }
+
+    pub fn connected(&mut self, address: &str) {
+        if let Some(entry) = self.entry_mut(address)
+            && !entry.is_waiting()
+        {
+            entry.lifecycle = Lifecycle::Live;
+        }
+    }
+
+    pub fn fail(&mut self, address: &str, now: Instant) {
+        if let Some(entry) = self.entry_mut(address)
+            && !entry.is_waiting()
+        {
+            entry.lifecycle = Lifecycle::Waiting;
+            entry.failures = entry.failures.saturating_add(1);
+            entry.dial_at = now + backoff(entry.failures);
+        }
+    }
+
+    pub fn delivered(&mut self, address: &str, now: Instant) {
+        let Some(entry) = self.entry_mut(address) else {
+            return;
+        };
+
+        if entry.is_waiting() && entry.failures > 0 {
+            entry.failures = 1;
+            entry.dial_at = entry.dial_at.min(now + backoff(1));
+        } else {
+            entry.failures = 0;
+        }
+    }
+
+    fn entry(&self, address: &str) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.address == address)
+    }
+
+    fn entry_mut(&mut self, address: &str) -> Option<&mut Entry> {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.address == address)
     }
 
     pub fn rows(&self, live: &HashMap<String, ConnectionHandle>) -> Vec<PeerRow> {
         let mut rows = self
-            .peers
+            .entries
             .iter()
-            .map(|(address, lifecycle)| Self::row(address, *lifecycle, live.get(address)))
+            .filter(|entry| !entry.is_untried())
+            .map(|entry| Self::row(&entry.address, entry.lifecycle, live.get(&entry.address)))
             .collect::<Vec<PeerRow>>();
 
         rows.sort_by_key(|row| row.phase.group());
@@ -151,6 +256,43 @@ mod tests {
             .collect()
     }
 
+    const PLENTY: usize = 100;
+
+    fn waiting(addresses: &[&str], now: Instant) -> Roster {
+        let mut roster = Roster::default();
+        roster.absorb(&peers(addresses), PLENTY, now);
+        roster
+    }
+
+    fn dialling(addresses: &[&str]) -> Roster {
+        let now = Instant::now();
+        let mut roster = waiting(addresses, now);
+        roster.claim_due(PLENTY, now);
+        roster
+    }
+
+    fn claimed(roster: &mut Roster, limit: usize, now: Instant) -> Vec<String> {
+        roster
+            .claim_due(limit, now)
+            .iter()
+            .map(Peer::address)
+            .collect()
+    }
+
+    fn known(roster: &Roster) -> Vec<&str> {
+        roster
+            .entries
+            .iter()
+            .map(|entry| entry.address.as_str())
+            .collect()
+    }
+
+    fn redial_delay(roster: &mut Roster, address: &str, now: Instant) -> Duration {
+        roster.fail(address, now);
+        let dial_at = roster.entry(address).expect("known").dial_at;
+        dial_at - now
+    }
+
     fn handle(
         address: &str,
         choked: bool,
@@ -187,8 +329,8 @@ mod tests {
     }
 
     #[test]
-    fn every_tracker_peer_is_listed_as_connecting_before_anything_happens() {
-        let roster = Roster::from(&peers(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]));
+    fn every_dialled_peer_is_listed_as_connecting_before_anything_happens() {
+        let roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]);
 
         let rows = roster.rows(&HashMap::new());
 
@@ -198,16 +340,16 @@ mod tests {
 
     #[test]
     fn a_peer_moves_through_connecting_handshaking_and_live() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881"]));
+        let mut roster = dialling(&["1.1.1.1:6881"]);
 
-        roster.mark("1.1.1.1:6881", Lifecycle::Handshaking);
+        roster.handshaking("1.1.1.1:6881");
 
         assert_eq!(
             phases(&roster.rows(&HashMap::new())),
             vec![PeerPhase::Handshaking]
         );
 
-        roster.mark("1.1.1.1:6881", Lifecycle::Live);
+        roster.connected("1.1.1.1:6881");
 
         let connections = live(vec![handle("1.1.1.1:6881", false, None, 42)]);
 
@@ -216,9 +358,9 @@ mod tests {
 
     #[test]
     fn a_failed_peer_stays_in_the_roster() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881", "2.2.2.2:6881"]));
+        let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881"]);
 
-        roster.mark("2.2.2.2:6881", Lifecycle::Failed);
+        roster.fail("2.2.2.2:6881", Instant::now());
 
         let rows = roster.rows(&HashMap::new());
 
@@ -229,8 +371,8 @@ mod tests {
 
     #[test]
     fn a_live_peer_reports_its_handles_piece_data() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881"]));
-        roster.mark("1.1.1.1:6881", Lifecycle::Live);
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        roster.connected("1.1.1.1:6881");
 
         let rows = roster.rows(&live(vec![handle("1.1.1.1:6881", false, Some(7), 1521)]));
 
@@ -245,11 +387,11 @@ mod tests {
 
     #[test]
     fn a_choked_peer_still_outranks_one_that_has_not_connected() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]));
+        let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]);
 
-        roster.mark("1.1.1.1:6881", Lifecycle::Handshaking);
-        roster.mark("2.2.2.2:6881", Lifecycle::Live);
-        roster.mark("3.3.3.3:6881", Lifecycle::Live);
+        roster.handshaking("1.1.1.1:6881");
+        roster.connected("2.2.2.2:6881");
+        roster.connected("3.3.3.3:6881");
 
         let connections = live(vec![
             handle("2.2.2.2:6881", true, None, 10),
@@ -264,11 +406,11 @@ mod tests {
 
     #[test]
     fn a_live_peer_holds_its_row_when_it_stops_downloading() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]));
+        let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]);
 
         ["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]
             .iter()
-            .for_each(|address| roster.mark(address, Lifecycle::Live));
+            .for_each(|address| roster.connected(address));
 
         let while_downloading = live(vec![
             handle("1.1.1.1:6881", false, None, 10),
@@ -290,11 +432,11 @@ mod tests {
 
     #[test]
     fn a_peer_that_starts_downloading_does_not_jump_the_table() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]));
+        let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]);
 
         ["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]
             .iter()
-            .for_each(|address| roster.mark(address, Lifecycle::Live));
+            .for_each(|address| roster.connected(address));
 
         let rows = roster.rows(&live(vec![
             handle("1.1.1.1:6881", false, None, 10),
@@ -310,15 +452,15 @@ mod tests {
 
     #[test]
     fn working_peers_sort_above_the_dead_tail() {
-        let mut roster = Roster::from(&peers(&[
+        let mut roster = dialling(&[
             "1.1.1.1:6881",
             "2.2.2.2:6881",
             "3.3.3.3:6881",
             "4.4.4.4:6881",
-        ]));
+        ]);
 
-        roster.mark("1.1.1.1:6881", Lifecycle::Failed);
-        roster.mark("3.3.3.3:6881", Lifecycle::Live);
+        roster.fail("1.1.1.1:6881", Instant::now());
+        roster.connected("3.3.3.3:6881");
 
         let rows = roster.rows(&live(vec![handle("3.3.3.3:6881", false, Some(1), 5)]));
 
@@ -335,7 +477,7 @@ mod tests {
 
     #[test]
     fn peers_keep_tracker_order_within_a_phase() {
-        let roster = Roster::from(&peers(&["9.9.9.9:6881", "1.1.1.1:6881", "5.5.5.5:6881"]));
+        let roster = dialling(&["9.9.9.9:6881", "1.1.1.1:6881", "5.5.5.5:6881"]);
 
         let rows = roster.rows(&HashMap::new());
 
@@ -347,8 +489,8 @@ mod tests {
 
     #[test]
     fn a_live_peer_whose_connection_dropped_is_reported_as_failed() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881"]));
-        roster.mark("1.1.1.1:6881", Lifecycle::Live);
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        roster.connected("1.1.1.1:6881");
 
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
@@ -368,9 +510,9 @@ mod tests {
 
     #[test]
     fn two_peers_on_one_ip_are_tracked_independently() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881", "1.1.1.1:51413"]));
+        let mut roster = dialling(&["1.1.1.1:6881", "1.1.1.1:51413"]);
 
-        roster.mark("1.1.1.1:51413", Lifecycle::Live);
+        roster.connected("1.1.1.1:51413");
 
         let rows = roster.rows(&live(vec![handle("1.1.1.1:51413", false, Some(3), 8)]));
 
@@ -387,59 +529,51 @@ mod tests {
 
     #[test]
     fn absorbs_only_addresses_it_does_not_already_know() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881", "2.2.2.2:6881"]));
+        let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881"]);
 
-        let fresh = roster.absorb(&peers(&["2.2.2.2:6881", "3.3.3.3:6881"]), 10);
-
-        assert_eq!(
-            fresh.iter().map(Peer::address).collect::<Vec<_>>(),
-            vec!["3.3.3.3:6881"]
+        let learned = roster.absorb(
+            &peers(&["2.2.2.2:6881", "3.3.3.3:6881"]),
+            PLENTY,
+            Instant::now(),
         );
-        assert_eq!(roster.rows(&HashMap::new()).len(), 3);
+
+        assert_eq!(learned, 1);
+        assert_eq!(
+            known(&roster),
+            vec!["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]
+        );
     }
 
     #[test]
     fn the_same_address_twice_in_one_batch_is_absorbed_once() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881"]));
+        let mut roster = dialling(&["1.1.1.1:6881"]);
 
-        let fresh = roster.absorb(&peers(&["9.9.9.9:6881", "9.9.9.9:6881"]), 10);
-
-        assert_eq!(fresh.len(), 1);
-        assert_eq!(roster.rows(&HashMap::new()).len(), 2);
-    }
-
-    #[test]
-    fn absorbing_stops_at_the_limit() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881"]));
-
-        let fresh = roster.absorb(&peers(&["2.2.2.2:6881", "3.3.3.3:6881", "4.4.4.4:6881"]), 2);
-
-        assert_eq!(
-            fresh.iter().map(Peer::address).collect::<Vec<_>>(),
-            vec!["2.2.2.2:6881", "3.3.3.3:6881"]
+        let learned = roster.absorb(
+            &peers(&["9.9.9.9:6881", "9.9.9.9:6881"]),
+            PLENTY,
+            Instant::now(),
         );
-        assert_eq!(roster.rows(&HashMap::new()).len(), 3);
+
+        assert_eq!(learned, 1);
+        assert_eq!(known(&roster).len(), 2);
     }
 
     #[test]
-    fn a_limit_of_zero_absorbs_nothing() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881"]));
+    fn an_absorbed_peer_is_unlisted_until_it_is_dialled_and_keeps_the_existing_order() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        roster.fail("1.1.1.1:6881", now);
 
-        assert!(roster.absorb(&peers(&["2.2.2.2:6881"]), 0).is_empty());
-        assert_eq!(roster.rows(&HashMap::new()).len(), 1);
-    }
+        roster.absorb(&peers(&["2.2.2.2:6881"]), PLENTY, now);
 
-    #[test]
-    fn an_absorbed_peer_starts_out_connecting_and_keeps_the_existing_order() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881"]));
-        roster.mark("1.1.1.1:6881", Lifecycle::Failed);
+        assert_eq!(order(&roster.rows(&HashMap::new())), vec!["1.1.1.1:6881"]);
 
-        roster.absorb(&peers(&["2.2.2.2:6881"]), 10);
-
-        let rows = roster.rows(&HashMap::new());
+        roster.claim_due(PLENTY, now);
 
         assert_eq!(
-            rows.iter()
+            roster
+                .rows(&HashMap::new())
+                .iter()
                 .map(|row| (row.ip.as_str(), row.phase))
                 .collect::<Vec<_>>(),
             vec![
@@ -450,11 +584,13 @@ mod tests {
     }
 
     #[test]
-    fn absorbing_a_peer_that_already_failed_does_not_resurrect_it() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881"]));
-        roster.mark("1.1.1.1:6881", Lifecycle::Failed);
+    fn listing_a_failed_address_again_does_not_shorten_its_backoff() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        roster.fail("1.1.1.1:6881", now);
 
-        assert!(roster.absorb(&peers(&["1.1.1.1:6881"]), 10).is_empty());
+        assert_eq!(roster.absorb(&peers(&["1.1.1.1:6881"]), PLENTY, now), 0);
+        assert!(claimed(&mut roster, PLENTY, now).is_empty());
         assert_eq!(
             phases(&roster.rows(&HashMap::new())),
             vec![PeerPhase::Failed]
@@ -462,77 +598,246 @@ mod tests {
     }
 
     #[test]
-    fn pruning_drops_the_oldest_failed_rows_once_the_cap_is_passed() {
-        let mut roster = Roster::from(&peers(&[
-            "1.1.1.1:6881",
-            "2.2.2.2:6881",
-            "3.3.3.3:6881",
-            "4.4.4.4:6881",
-        ]));
+    fn each_consecutive_failure_doubles_the_wait_up_to_the_cap() {
+        let mut now = Instant::now();
+        let mut roster = waiting(&["1.1.1.1:6881"], now);
 
-        ["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]
-            .iter()
-            .for_each(|address| roster.mark(address, Lifecycle::Failed));
+        let delays = (0..8)
+            .map(|_| {
+                roster.claim_due(PLENTY, now);
+                let delay = redial_delay(&mut roster, "1.1.1.1:6881", now);
+                now += delay;
+                delay.as_secs()
+            })
+            .collect::<Vec<_>>();
 
-        roster.prune(2);
+        assert_eq!(delays, vec![15, 30, 60, 120, 240, 300, 300, 300]);
+    }
+
+    #[test]
+    fn a_huge_failure_count_still_waits_only_the_cap() {
+        assert_eq!(backoff(33), REDIAL_MAX_DELAY);
+        assert_eq!(backoff(u32::MAX), REDIAL_MAX_DELAY);
+
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        roster.entry_mut("1.1.1.1:6881").expect("known").failures = u32::MAX;
 
         assert_eq!(
-            roster
-                .rows(&HashMap::new())
-                .iter()
-                .map(|row| row.ip.clone())
-                .collect::<Vec<_>>(),
-            vec!["4.4.4.4:6881", "3.3.3.3:6881"]
+            redial_delay(&mut roster, "1.1.1.1:6881", now),
+            REDIAL_MAX_DELAY
         );
     }
 
     #[test]
-    fn pruning_sacrifices_only_failures_even_when_that_misses_the_cap() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]));
+    fn a_failed_peer_is_not_due_before_its_time_and_is_due_at_it() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        roster.fail("1.1.1.1:6881", now);
+        let due = now + REDIAL_BASE_DELAY;
 
-        roster.mark("1.1.1.1:6881", Lifecycle::Live);
-        roster.mark("2.2.2.2:6881", Lifecycle::Handshaking);
-        roster.mark("3.3.3.3:6881", Lifecycle::Failed);
-
-        roster.prune(1);
-
-        let mut remaining = roster
-            .rows(&HashMap::new())
-            .iter()
-            .map(|row| row.ip.clone())
-            .collect::<Vec<_>>();
-        remaining.sort();
-
-        assert_eq!(remaining, vec!["1.1.1.1:6881", "2.2.2.2:6881"]);
+        assert!(claimed(&mut roster, PLENTY, due - Duration::from_millis(1)).is_empty());
+        assert_eq!(claimed(&mut roster, PLENTY, due), vec!["1.1.1.1:6881"]);
+        assert!(claimed(&mut roster, PLENTY, due).is_empty());
     }
 
     #[test]
-    fn a_pruned_address_is_still_known_and_is_never_dialled_again() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881", "2.2.2.2:6881"]));
+    fn connecting_alone_does_not_forget_earlier_failures() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        roster.fail("1.1.1.1:6881", now);
+        roster.claim_due(PLENTY, now + REDIAL_BASE_DELAY);
+        roster.connected("1.1.1.1:6881");
 
-        roster.mark("1.1.1.1:6881", Lifecycle::Failed);
-        roster.prune(1);
-
-        assert_eq!(roster.rows(&HashMap::new()).len(), 1);
-        assert!(roster.absorb(&peers(&["1.1.1.1:6881"]), 10).is_empty());
-        assert_eq!(roster.rows(&HashMap::new()).len(), 1);
+        assert_eq!(
+            redial_delay(&mut roster, "1.1.1.1:6881", now),
+            2 * REDIAL_BASE_DELAY
+        );
     }
 
     #[test]
-    fn pruning_below_the_cap_changes_nothing() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881", "2.2.2.2:6881"]));
-        roster.mark("1.1.1.1:6881", Lifecycle::Failed);
+    fn a_verified_piece_forgets_earlier_failures() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        roster.fail("1.1.1.1:6881", now);
+        roster.claim_due(PLENTY, now + REDIAL_BASE_DELAY);
+        roster.connected("1.1.1.1:6881");
 
-        roster.prune(10);
+        roster.delivered("1.1.1.1:6881", now);
 
-        assert_eq!(roster.rows(&HashMap::new()).len(), 2);
+        assert_eq!(
+            redial_delay(&mut roster, "1.1.1.1:6881", now),
+            REDIAL_BASE_DELAY
+        );
     }
 
     #[test]
-    fn marking_an_unknown_peer_is_ignored() {
-        let mut roster = Roster::from(&peers(&["1.1.1.1:6881"]));
+    fn a_piece_verified_after_the_sender_dropped_shortens_the_wait_and_keeps_the_row() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        roster.entry_mut("1.1.1.1:6881").expect("known").failures = 4;
+        roster.fail("1.1.1.1:6881", now);
 
-        roster.mark("9.9.9.9:6881", Lifecycle::Live);
+        roster.delivered("1.1.1.1:6881", now);
+
+        assert_eq!(
+            phases(&roster.rows(&HashMap::new())),
+            vec![PeerPhase::Failed]
+        );
+        assert_eq!(
+            claimed(&mut roster, PLENTY, now + REDIAL_BASE_DELAY),
+            vec!["1.1.1.1:6881"]
+        );
+    }
+
+    #[test]
+    fn a_second_terminal_message_for_one_connection_counts_nothing() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        roster.fail("1.1.1.1:6881", now);
+
+        roster.fail("1.1.1.1:6881", now + Duration::from_secs(5));
+        roster.handshaking("1.1.1.1:6881");
+        roster.connected("1.1.1.1:6881");
+
+        assert_eq!(
+            claimed(&mut roster, PLENTY, now + REDIAL_BASE_DELAY),
+            vec!["1.1.1.1:6881"]
+        );
+        assert_eq!(
+            redial_delay(&mut roster, "1.1.1.1:6881", now),
+            2 * REDIAL_BASE_DELAY
+        );
+    }
+
+    #[test]
+    fn connecting_handshaking_and_live_peers_all_use_up_the_budget() {
+        let now = Instant::now();
+        let mut roster = waiting(
+            &[
+                "1.1.1.1:6881",
+                "2.2.2.2:6881",
+                "3.3.3.3:6881",
+                "4.4.4.4:6881",
+                "5.5.5.5:6881",
+            ],
+            now,
+        );
+        roster.claim_due(3, now);
+        roster.handshaking("2.2.2.2:6881");
+        roster.connected("3.3.3.3:6881");
+
+        assert!(claimed(&mut roster, 3, now).is_empty());
+        assert_eq!(claimed(&mut roster, 4, now), vec!["4.4.4.4:6881"]);
+    }
+
+    #[test]
+    fn peers_over_the_budget_are_kept_and_dialled_as_slots_free_up() {
+        let now = Instant::now();
+        let mut roster = waiting(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"], now);
+
+        assert_eq!(claimed(&mut roster, 1, now), vec!["1.1.1.1:6881"]);
+        roster.fail("1.1.1.1:6881", now);
+        assert_eq!(claimed(&mut roster, 1, now), vec!["2.2.2.2:6881"]);
+        roster.fail("2.2.2.2:6881", now);
+        assert_eq!(claimed(&mut roster, 1, now), vec!["3.3.3.3:6881"]);
+    }
+
+    #[test]
+    fn untried_peers_are_dialled_before_failed_ones_and_older_failures_first() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]);
+        roster.entry_mut("1.1.1.1:6881").expect("known").failures = 1;
+        roster.fail("1.1.1.1:6881", now);
+        roster.fail("3.3.3.3:6881", now + Duration::from_secs(1));
+        roster.fail("2.2.2.2:6881", now);
+        roster.absorb(&peers(&["4.4.4.4:6881"]), PLENTY, now);
+
+        assert_eq!(
+            claimed(&mut roster, PLENTY, now + REDIAL_MAX_DELAY),
+            vec![
+                "4.4.4.4:6881",
+                "2.2.2.2:6881",
+                "3.3.3.3:6881",
+                "1.1.1.1:6881"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cap_evicts_the_most_failed_and_then_the_latest_due() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]);
+        roster.entry_mut("2.2.2.2:6881").expect("known").failures = 1;
+        roster.fail("1.1.1.1:6881", now + Duration::from_secs(20));
+        roster.fail("2.2.2.2:6881", now);
+        roster.fail("3.3.3.3:6881", now);
+
+        roster.absorb(&peers(&["4.4.4.4:6881"]), 3, now);
+        assert_eq!(
+            known(&roster),
+            vec!["1.1.1.1:6881", "3.3.3.3:6881", "4.4.4.4:6881"]
+        );
+
+        roster.absorb(&peers(&["5.5.5.5:6881"]), 3, now);
+        assert_eq!(
+            known(&roster),
+            vec!["3.3.3.3:6881", "4.4.4.4:6881", "5.5.5.5:6881"]
+        );
+    }
+
+    #[test]
+    fn the_cap_never_evicts_a_peer_being_dialled_or_connected() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]);
+        roster.handshaking("2.2.2.2:6881");
+        roster.connected("3.3.3.3:6881");
+
+        let learned = roster.absorb(&peers(&["4.4.4.4:6881"]), 1, now);
+
+        assert_eq!(learned, 0);
+        assert_eq!(
+            known(&roster),
+            vec!["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]
+        );
+    }
+
+    #[test]
+    fn only_newcomers_that_stay_in_the_roster_are_counted() {
+        let now = Instant::now();
+        let mut roster = Roster::default();
+
+        let learned = roster.absorb(
+            &peers(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]),
+            2,
+            now,
+        );
+
+        assert_eq!(learned, 2);
+        assert_eq!(known(&roster), vec!["1.1.1.1:6881", "2.2.2.2:6881"]);
+    }
+
+    #[test]
+    fn an_evicted_address_can_be_learned_again() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        roster.fail("1.1.1.1:6881", now);
+        roster.absorb(&peers(&["2.2.2.2:6881"]), 1, now);
+        assert_eq!(known(&roster), vec!["2.2.2.2:6881"]);
+        roster.claim_due(PLENTY, now);
+        roster.fail("2.2.2.2:6881", now);
+
+        assert_eq!(roster.absorb(&peers(&["1.1.1.1:6881"]), 1, now), 1);
+        assert_eq!(claimed(&mut roster, PLENTY, now), vec!["1.1.1.1:6881"]);
+    }
+
+    #[test]
+    fn messages_about_an_unknown_peer_are_ignored() {
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+
+        roster.connected("9.9.9.9:6881");
+        roster.fail("9.9.9.9:6881", Instant::now());
+        roster.delivered("9.9.9.9:6881", Instant::now());
 
         assert_eq!(
             phases(&roster.rows(&HashMap::new())),
