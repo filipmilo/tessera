@@ -6,6 +6,7 @@ use super::stats::{format_bytes, format_duration, format_rate};
 pub enum ExitReason {
     Completed,
     Stopped,
+    SeedingStopped,
     Quit,
     Detached,
     Disconnected,
@@ -27,11 +28,25 @@ pub struct Summary {
     pub uploaded: u64,
     pub elapsed: Duration,
     pub output_path: String,
+    pub seeding: bool,
 }
 
 impl Summary {
     pub fn lines(&self) -> Vec<String> {
         let (headline, destination) = match &self.reason {
+            ExitReason::SeedingStopped => ("Seeding stopped".to_string(), "Saved to"),
+            ExitReason::Stopped | ExitReason::Quit if self.seeding => {
+                ("Seeding stopped".to_string(), "Saved to")
+            }
+            ExitReason::Detached if self.seeding => {
+                ("Detached; seeding continues".to_string(), "Saved to")
+            }
+            ExitReason::Disconnected if self.seeding => {
+                ("The seeder is no longer running".to_string(), "Saved to")
+            }
+            ExitReason::Failed(reason) if self.seeding => {
+                (format!("Seeding failed — {reason}"), "Saved to")
+            }
             ExitReason::Completed => ("Download complete".to_string(), "Saved to"),
             ExitReason::Stopped => ("Download stopped".to_string(), "Partial file"),
             ExitReason::Quit => ("Cancelled by user".to_string(), "Partial file"),
@@ -92,6 +107,7 @@ mod tests {
             uploaded: 0,
             elapsed: Duration::from_secs(10),
             output_path: "debian-13.2.0-amd64-netinst.iso".to_string(),
+            seeding: false,
         }
     }
 
@@ -180,6 +196,30 @@ mod tests {
     }
 
     #[test]
+    fn a_seeder_is_never_called_cancelled_or_partial() {
+        for reason in [
+            ExitReason::Quit,
+            ExitReason::Stopped,
+            ExitReason::SeedingStopped,
+            ExitReason::Detached,
+            ExitReason::Disconnected,
+            ExitReason::Failed("tracker refused".to_string()),
+        ] {
+            let text = joined(&Summary {
+                seeding: true,
+                ..summary(reason.clone(), 100)
+            });
+
+            assert!(text.to_lowercase().contains("seed"), "{reason:?}: {text}");
+            assert!(text.contains("Saved to"), "{reason:?}: {text}");
+            assert!(
+                !text.contains("Cancelled") && !text.contains("Partial"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn survives_a_quit_before_the_torrent_metadata_arrived() {
         let empty = Summary {
             reason: ExitReason::Quit,
@@ -189,6 +229,7 @@ mod tests {
             uploaded: 0,
             elapsed: Duration::ZERO,
             output_path: String::new(),
+            seeding: false,
         };
 
         assert!(

@@ -107,8 +107,10 @@ pub enum ProgressEvent {
         index: u32,
     },
     EndGame,
+    Seeding,
     Completed,
     Stopped,
+    SeedingStopped,
     Failed {
         reason: String,
     },
@@ -147,6 +149,7 @@ impl ProgressEvent {
                 Some(format!("Hash mismatch on piece {index}, re-requesting"))
             }
             Self::EndGame => Some("Entered end game mode".to_string()),
+            Self::Seeding => Some("Download complete, seeding".to_string()),
             _ => None,
         }
     }

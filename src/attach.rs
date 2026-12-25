@@ -97,7 +97,10 @@ async fn request_stop(
             let event = decode_line(&line)?;
             if matches!(
                 event,
-                ProgressEvent::Stopped | ProgressEvent::Completed | ProgressEvent::Failed { .. }
+                ProgressEvent::Stopped
+                    | ProgressEvent::SeedingStopped
+                    | ProgressEvent::Completed
+                    | ProgressEvent::Failed { .. }
             ) {
                 return Ok(event);
             }
@@ -121,6 +124,7 @@ pub async fn stop(args: StopArgs) -> Result<ExitCode, String> {
     let (reader, mut writer) = socket.split();
     match request_stop(&mut writer, &mut BufReader::new(reader).lines()).await? {
         ProgressEvent::Stopped => println!("Download stopped"),
+        ProgressEvent::SeedingStopped => println!("Seeding stopped"),
         ProgressEvent::Failed { reason } => return Err(reason),
         ProgressEvent::Completed => return Err("download already completed".into()),
         _ => unreachable!(),

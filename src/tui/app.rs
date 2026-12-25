@@ -138,6 +138,7 @@ pub struct App {
     throughput: Throughput,
     upload: Throughput,
     receives_block_updates: bool,
+    seeding: bool,
     started_at: Instant,
     exit_reason: Option<ExitReason>,
     attached: bool,
@@ -160,6 +161,7 @@ impl App {
             throughput: Throughput::new(RATE_WINDOW, started_at),
             upload: Throughput::new(RATE_WINDOW, started_at),
             receives_block_updates: false,
+            seeding: false,
             exit_reason: None,
             attached: false,
             stop_tx: None,
@@ -220,7 +222,11 @@ impl App {
                     }
                 }
                 ProgressEvent::Peers(peers) => self.peers = peers,
+                ProgressEvent::Seeding => self.seeding = true,
                 ProgressEvent::Stopped => self.exit_reason = Some(ExitReason::Stopped),
+                ProgressEvent::SeedingStopped => {
+                    self.exit_reason = Some(ExitReason::SeedingStopped)
+                }
                 ProgressEvent::Completed => self.exit_reason = Some(ExitReason::Completed),
                 ProgressEvent::Failed { reason } => {
                     self.exit_reason = Some(ExitReason::Failed(reason))
@@ -249,6 +255,8 @@ impl App {
     pub fn quit(&mut self) {
         self.exit_reason = Some(if self.attached {
             ExitReason::Detached
+        } else if self.seeding {
+            ExitReason::SeedingStopped
         } else {
             ExitReason::Quit
         });
@@ -263,6 +271,7 @@ impl App {
             uploaded: self.upload.total_bytes(),
             elapsed: now.saturating_duration_since(self.started_at),
             output_path: self.output_path.clone(),
+            seeding: self.seeding,
         }
     }
 
@@ -299,6 +308,8 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant) {
                     " S to stop · Esc to detach "
                 } else if app.attached {
                     " Stopping… "
+                } else if app.seeding {
+                    " Esc to stop seeding "
                 } else {
                     " Esc to quit "
                 }
@@ -347,7 +358,12 @@ fn piece_gauge(app: &App) -> LineGauge<'_> {
     LineGauge::default()
         .filled_style(Style::default().fg(Color::Green))
         .unfilled_style(Style::default().fg(Color::DarkGray))
-        .label(format!("{}/{}", app.downloaded, app.total_pieces))
+        .label(format!(
+            "{}/{}{}",
+            app.downloaded,
+            app.total_pieces,
+            if app.seeding { " seeding" } else { "" }
+        ))
         .ratio(ratio.clamp(0.0, 1.0))
 }
 
@@ -376,14 +392,21 @@ fn transfer_stats(app: &App, now: Instant, width: u16) -> Paragraph<'_> {
         .into_iter()
         .chain([gap()])
         .chain(direction("↑", &app.upload))
-        .chain([
-            gap(),
-            Span::raw("ETA "),
-            Span::styled(
-                format_duration(app.throughput.eta(now, app.remaining_bytes())),
-                accent,
-            ),
-        ])
+        .chain(
+            (!app.seeding)
+                .then(|| {
+                    [
+                        gap(),
+                        Span::raw("ETA "),
+                        Span::styled(
+                            format_duration(app.throughput.eta(now, app.remaining_bytes())),
+                            accent,
+                        ),
+                    ]
+                })
+                .into_iter()
+                .flatten(),
+        )
         .collect::<Vec<_>>();
     let optional = [
         gap(),
@@ -595,6 +618,49 @@ mod tests {
         tx.send(ProgressEvent::Stopped).unwrap();
         app.apply_pending_events(Instant::now());
         assert_eq!(app.exit_reason, Some(ExitReason::Stopped));
+    }
+
+    #[test]
+    fn escaping_a_foreground_seeder_stops_it_and_keeps_the_data_complete() {
+        let (mut app, _tx, start) = app_with_events(vec![started(), ProgressEvent::Seeding]);
+        app.apply_pending_events(start);
+        let screen = rendered_text(&app, start, 100, 30);
+        assert!(screen.contains("Esc to stop seeding"), "{screen}");
+        assert!(
+            screen.contains("seeding") && !screen.contains("ETA"),
+            "{screen}"
+        );
+
+        app.handle_key(KeyCode::Esc.into());
+
+        assert_eq!(app.summary(start).reason, ExitReason::SeedingStopped);
+    }
+
+    #[test]
+    fn escaping_an_attached_viewer_of_a_seeder_only_detaches() {
+        let (tx, rx) = unbounded_channel();
+        let (stop, mut request) = oneshot::channel();
+        let mut app = App::new_attached(rx, Instant::now(), stop);
+        tx.send(started()).unwrap();
+        tx.send(ProgressEvent::Seeding).unwrap();
+        app.apply_pending_events(Instant::now());
+
+        app.handle_key(KeyCode::Esc.into());
+
+        assert!(request.try_recv().is_err());
+        let summary = app.summary(Instant::now());
+        assert_eq!(summary.reason, ExitReason::Detached);
+        assert!(summary.lines()[0].contains("seeding continues"));
+    }
+
+    #[test]
+    fn a_confirmed_stop_of_a_seeder_ends_the_attached_viewer() {
+        let (mut app, tx, start) = app_with_events(vec![started(), ProgressEvent::Seeding]);
+        tx.send(ProgressEvent::SeedingStopped).unwrap();
+
+        app.apply_pending_events(start);
+
+        assert_eq!(app.exit_reason, Some(ExitReason::SeedingStopped));
     }
 
     #[test]

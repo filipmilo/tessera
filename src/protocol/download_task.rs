@@ -46,6 +46,7 @@ pub struct LockedDownload {
 pub enum Outcome {
     Completed,
     Stopped,
+    SeedingStopped,
     Failed(String),
 }
 
@@ -56,7 +57,7 @@ impl Outcome {
         record: impl FnOnce(Status) -> Result<(), String>,
     ) -> Self {
         let status = match &self {
-            Outcome::Completed => Status::Completed,
+            Outcome::Completed | Outcome::SeedingStopped => Status::Completed,
             Outcome::Stopped => Status::Stopped,
             Outcome::Failed(_) => Status::Failed,
         };
@@ -64,13 +65,14 @@ impl Outcome {
             Ok(()) => self,
             Err(error) => Outcome::Failed(match self {
                 Outcome::Failed(reason) => format!("{reason}; {error}"),
-                Outcome::Completed | Outcome::Stopped => error,
+                Outcome::Completed | Outcome::Stopped | Outcome::SeedingStopped => error,
             }),
         };
 
         let event = match &outcome {
             Outcome::Completed => Some(ProgressEvent::Completed),
             Outcome::Stopped => None,
+            Outcome::SeedingStopped => Some(ProgressEvent::SeedingStopped),
             Outcome::Failed(reason) => Some(ProgressEvent::Failed {
                 reason: reason.clone(),
             }),
@@ -131,6 +133,7 @@ struct DownloadSession {
     have: Bitfield,
     recorder: StateRecorder,
     resumed: bool,
+    seed: bool,
 }
 
 struct Preparation {
@@ -514,6 +517,7 @@ impl Metainfo {
                 pieces,
                 have,
                 resumed,
+                seed: args.seed,
                 recorder: StateRecorder::new(state, paths.clone(), STATE_WRITE_INTERVAL),
             },
             pending_recheck: rechecking.then_some(pending),
@@ -584,7 +588,7 @@ impl RunningDownload {
         let lock = Arc::new(lock);
         let shutdown = socket.download_stop.subscribe();
         let outcome = match stage {
-            DownloadStage::Ready(session) if session.is_complete() => {
+            DownloadStage::Ready(session) if session.is_complete() && !session.seed => {
                 let network = Network::closed(port);
                 session
                     .run(progress_tx.clone(), shutdown, false, network)
@@ -784,11 +788,17 @@ impl DownloadSession {
         } else {
             Status::Downloading
         };
-        self.recorder
-            .record_startup(&self.have, status, Live::default())?;
+        let seeding = self.seed && status == Status::Completed;
+        let live = Live {
+            seeding,
+            ..Live::default()
+        };
+        self.recorder.record_startup(&self.have, status, live)?;
         Ok(started(
             self.recorder.state(),
-            if status == Status::Completed {
+            if seeding {
+                Startup::Seeding
+            } else if status == Status::Completed {
                 Startup::Complete
             } else if self.resumed {
                 Startup::Resumed
@@ -817,6 +827,7 @@ impl DownloadSession {
             pieces,
             have,
             mut recorder,
+            seed,
             ..
         } = self;
         let layout = PieceLayout::new(torrent.info.piece_length, total_length);
@@ -839,13 +850,15 @@ impl DownloadSession {
             let _ = progress_tx.send(event);
         }
 
-        if already_have == pieces.len() {
+        if already_have == pieces.len() && !seed {
             return Outcome::Completed.finish(&progress_tx, |status| {
                 recorder.record(&have, status, Live::default(), Instant::now())
             });
         }
 
-        let _ = recorder.record(&have, Status::Downloading, Live::default(), Instant::now());
+        if already_have < pieces.len() {
+            let _ = recorder.record(&have, Status::Downloading, Live::default(), Instant::now());
+        }
         let left = total_length
             - have
                 .get_available_pieces()
@@ -883,6 +896,9 @@ impl DownloadSession {
             recorder,
             shutdown,
         );
+        if seed {
+            manager.keep_seeding();
+        }
         if let Some(listener) = incoming.socket {
             manager.listen(listener);
         }
@@ -891,7 +907,7 @@ impl DownloadSession {
         drop(manager);
         let event = match outcome {
             Outcome::Completed => Some(Event::Completed),
-            Outcome::Stopped => Some(Event::Stopped),
+            Outcome::Stopped | Outcome::SeedingStopped => Some(Event::Stopped),
             Outcome::Failed(_) => None,
         };
         if let Some(event) = event {
@@ -976,6 +992,7 @@ mod tests {
             log_file: None,
             recheck: false,
             port: None,
+            seed: false,
             headless: false,
             detach: false,
             origin: Default::default(),
@@ -1231,6 +1248,7 @@ mod tests {
             log_file: None,
             recheck: false,
             port: None,
+            seed: false,
             headless: true,
             detach: false,
             origin: Default::default(),
@@ -1366,6 +1384,7 @@ mod tests {
             log_file: None,
             recheck: true,
             port: None,
+            seed: false,
             headless: true,
             detach: false,
             origin: Default::default(),
@@ -1454,6 +1473,7 @@ mod tests {
             log_file: None,
             recheck: false,
             port: None,
+            seed: false,
             headless: true,
             detach: false,
             origin: Default::default(),

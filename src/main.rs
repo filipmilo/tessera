@@ -171,9 +171,13 @@ async fn active_download(
 ) -> Result<Option<detach::Started>, String> {
     let (_, info_hash) = DownloadTask::describe(torrent)?;
     let paths = protocol::state::StatePaths::new(state_dir, &info_hash);
-    let Some(state) = status::load_latest(&paths)?.filter(|state| {
-        state.info_hash == info_hash && status::shown(state, SystemTime::now()).is_active()
-    }) else {
+    let Some((state, shown)) = status::load_latest(&paths)?
+        .map(|state| {
+            let shown = status::shown(&state, SystemTime::now());
+            (state, shown)
+        })
+        .filter(|(state, shown)| state.info_hash == info_hash && shown.is_active())
+    else {
         return Ok(None);
     };
     let Some(pid) = state.pid else {
@@ -186,10 +190,10 @@ async fn active_download(
         return Ok(None);
     }
     Ok(Some(detach::Started {
-        outcome: if state.status == protocol::state::Status::Resolving {
-            detach::Startup::ResolvingActive
-        } else {
-            detach::Startup::Active
+        outcome: match shown {
+            status::Shown::Resolving => detach::Startup::ResolvingActive,
+            status::Shown::Seeding => detach::Startup::SeedingActive,
+            _ => detach::Startup::Active,
         },
         pid,
         destination: state.destination,
@@ -267,7 +271,12 @@ async fn run_tui(
     let outcome = run_dashboard(tui::app::App::new(progress_rx, Instant::now()));
     shutdown_tx.send_replace(true);
     let result = task.await.map_err(|error| error.to_string())?;
-    let summary = outcome?;
+    let mut summary = outcome?;
+    if result == protocol::download_task::Outcome::SeedingStopped
+        && summary.reason == tui::summary::ExitReason::Quit
+    {
+        summary.reason = tui::summary::ExitReason::SeedingStopped;
+    }
     if let protocol::download_task::Outcome::Failed(reason) = result
         && !summary.reason.is_failure()
     {

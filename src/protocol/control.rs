@@ -316,6 +316,8 @@ mod tests {
             }]),
             ProgressEvent::HashMismatch { index: 9 },
             ProgressEvent::EndGame,
+            ProgressEvent::Seeding,
+            ProgressEvent::SeedingStopped,
             ProgressEvent::Failed { reason: "r".into() },
             ProgressEvent::Completed,
         ];

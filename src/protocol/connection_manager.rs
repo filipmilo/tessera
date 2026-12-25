@@ -35,7 +35,7 @@ use super::{
     piece_layout::PieceLayout,
     state::{Live, STATE_WRITE_INTERVAL, StateRecorder, Status},
     storage::Storage,
-    tracker::{Peer, PeerInfo, Transfer},
+    tracker::{Event, Peer, PeerInfo, Transfer},
     tracker_tiers::{AnnounceFailure, TrackerTiers},
     utils::{hex, sha1},
 };
@@ -206,7 +206,13 @@ pub struct ConnectionManager {
     read_block: BlockReader,
     state: StateRecorder,
     throughput: Throughput,
+    upload: Throughput,
     transfer: watch::Sender<Transfer>,
+    trackers: TrackerTiers,
+    seed: bool,
+    seeding: bool,
+    owes_completed: bool,
+    completed_announce: Option<tokio::task::JoinHandle<()>>,
     replenisher: tokio::task::JoinHandle<()>,
     shutdown: watch::Receiver<bool>,
 
@@ -253,8 +259,9 @@ impl ConnectionManager {
         let (announce_tx, announce_rx) = mpsc::channel::<()>(1);
 
         let transfer = watch::Sender::new(transfer);
+        let announcer = trackers.clone();
         let replenisher = tokio::spawn(Self::keep_announcing(
-            async move |current| trackers.announce(current).await,
+            async move |current| announcer.announce(current).await,
             transfer.subscribe(),
             announce_rx,
             tx.clone(),
@@ -278,7 +285,13 @@ impl ConnectionManager {
             announce_tx,
             replenisher,
             throughput: Throughput::new(STATE_WRITE_INTERVAL, Instant::now()),
+            upload: Throughput::new(STATE_WRITE_INTERVAL, Instant::now()),
             transfer,
+            trackers,
+            seed: false,
+            seeding: false,
+            owes_completed: false,
+            completed_announce: None,
             piece_hashes,
             write_piece: Arc::new(move |index, piece: &[u8]| storage.write_piece(index, piece)),
             piece_tasks: JoinSet::new(),
@@ -300,6 +313,11 @@ impl ConnectionManager {
             piece_owners: HashMap::new(),
             end_game: false,
         }
+    }
+
+    pub(super) fn keep_seeding(&mut self) {
+        self.seed = true;
+        self.owes_completed = !self.bitfield.is_completed();
     }
 
     pub(super) fn listen(&mut self, listener: TcpListener) {
@@ -488,6 +506,14 @@ impl ConnectionManager {
         let mut sample = tokio::time::interval(Duration::from_millis(500));
 
         let outcome = loop {
+            if self.seed
+                && !self.seeding
+                && self.bitfield.is_completed()
+                && let Err(error) = self.begin_seeding().await
+            {
+                break Outcome::Failed(error);
+            }
+
             tokio::select! {
                 biased;
                 _ = async { let _ = self.shutdown.wait_for(|&stop| stop).await; } => break Outcome::Stopped,
@@ -518,11 +544,48 @@ impl ConnectionManager {
         self.sample_transfer();
         let outcome = self.drain_piece_tasks(outcome).await;
         while self.checkpoints.join_next().await.is_some() {}
+        let holds_everything = self.seed && self.bitfield.is_completed();
+        if holds_everything {
+            self.announce_completion();
+        }
+        self.seeding = false;
         let tx = self.progress_tx.clone();
-        let outcome = outcome.finish(&tx, |status| self.record_state(status));
+        let outcome = outcome.finish(&tx, |status| {
+            self.record_state(if holds_everything {
+                Status::Completed
+            } else {
+                status
+            })
+        });
         self.replenisher.abort();
         let _ = (&mut self.replenisher).await;
+        if let Some(announce) = self.completed_announce.take() {
+            let _ = announce.await;
+        }
         outcome
+    }
+
+    async fn begin_seeding(&mut self) -> Result<(), String> {
+        while self.checkpoints.join_next().await.is_some() {}
+        self.seeding = true;
+        self.record_state(Status::Completed)?;
+        let _ = self.progress_tx.send(ProgressEvent::Seeding);
+        self.announce_completion();
+        self.publish_peers();
+
+        Ok(())
+    }
+
+    fn announce_completion(&mut self) {
+        if !std::mem::take(&mut self.owes_completed) {
+            return;
+        }
+
+        let trackers = self.trackers.clone();
+        let transfer = self.transfer();
+        self.completed_announce = Some(tokio::spawn(async move {
+            trackers.announce_terminal(Event::Completed, transfer).await;
+        }));
     }
 
     pub fn transfer(&self) -> Transfer {
@@ -554,6 +617,7 @@ impl ConnectionManager {
             });
 
         if sent > 0 {
+            self.upload.record(Instant::now(), sent);
             self.transfer
                 .send_modify(|transfer| *transfer = transfer.after_uploading(sent));
             let _ = self.progress_tx.send(ProgressEvent::BytesSent(sent));
@@ -578,7 +642,10 @@ impl ConnectionManager {
         Live {
             download_rate: self.throughput.bytes_per_sec(now).map(|rate| rate as u64),
             peers_live: self.live_peers(),
-            ..Live::default()
+            upload_rate: self
+                .seeding
+                .then(|| self.upload.bytes_per_sec(now).unwrap_or_default() as u64),
+            seeding: self.seeding,
         }
     }
 
@@ -591,10 +658,12 @@ impl ConnectionManager {
     fn begin_checkpoint(&mut self) {
         let now = Instant::now();
         let live = self.live(now);
-        if let Some(checkpoint) =
-            self.state
-                .checkpoint(&self.bitfield, Status::Downloading, live, now)
-        {
+        let status = if self.seeding {
+            Status::Completed
+        } else {
+            Status::Downloading
+        };
+        if let Some(checkpoint) = self.state.checkpoint(&self.bitfield, status, live, now) {
             self.checkpoints.spawn_blocking(move || checkpoint.save());
         }
     }
@@ -679,7 +748,7 @@ impl ConnectionManager {
                 self.piece_availability.increment_download_count();
                 let _ = self.progress_tx.send(ProgressEvent::PieceDownloaded);
 
-                self.bitfield.is_completed().then_some(Outcome::Completed)
+                (self.bitfield.is_completed() && !self.seed).then_some(Outcome::Completed)
             }
             Verdict::Mismatch(sender, digest) => {
                 self.pending_pieces.remove(&index);
@@ -716,10 +785,12 @@ impl ConnectionManager {
             }
         }
 
-        if outcome == Outcome::Stopped && self.bitfield.is_completed() {
-            Outcome::Completed
-        } else {
-            outcome
+        match outcome {
+            Outcome::Stopped if self.bitfield.is_completed() && self.seed => {
+                Outcome::SeedingStopped
+            }
+            Outcome::Stopped if self.bitfield.is_completed() => Outcome::Completed,
+            outcome => outcome,
         }
     }
 
@@ -2681,6 +2752,177 @@ mod tests {
                 .handle_message(announce_failed(refusal(true)))
                 .is_some()
         );
+    }
+
+    async fn seeder_with_a_joined_tracker(
+        dir: &Path,
+        shutdown: watch::Receiver<bool>,
+    ) -> (
+        ConnectionManager,
+        mpsc::UnboundedReceiver<ProgressEvent>,
+        mpsc::UnboundedReceiver<String>,
+    ) {
+        let (tracker, mut requests) = recording_tracker().await;
+        let (mut manager, events) = manager_announcing_to(dir, 1, &tracker, shutdown);
+        requests.recv().await.unwrap();
+        assert!(matches!(
+            manager.rx.recv().await,
+            Some(ManagerMessage::Announced(_))
+        ));
+        (manager, events, requests)
+    }
+
+    fn holds_everything(manager: &mut ConnectionManager) {
+        manager.bitfield.set_downloaded(0);
+        manager.have.send_modify(|have| have.set_downloaded(0));
+    }
+
+    async fn seeding_started(events: &mut mpsc::UnboundedReceiver<ProgressEvent>) {
+        time::timeout(Duration::from_secs(5), async {
+            while !matches!(events.recv().await.unwrap(), ProgressEvent::Seeding) {}
+        })
+        .await
+        .expect("never started seeding");
+    }
+
+    fn completed_announces(requests: &mut mpsc::UnboundedReceiver<String>) -> usize {
+        std::iter::from_fn(|| requests.try_recv().ok())
+            .filter(|request| request.contains("event=completed"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn finishing_with_seed_records_completion_and_carries_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, mut events, mut requests) =
+            seeder_with_a_joined_tracker(dir.path(), shutdown).await;
+        manager.keep_seeding();
+        manager.begin_verification("peer".into(), 0, b"x".to_vec());
+        let download = run(manager);
+
+        seeding_started(&mut events).await;
+        let state = saved_state(dir.path());
+        assert_eq!(state.status, Status::Completed);
+        assert!(state.seeding);
+        assert_eq!(state.upload_rate, Some(0));
+        let announce = time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(announce.contains("event=completed"), "{announce}");
+        assert!(announce.contains("left=0&"), "{announce}");
+        assert!(!download.is_finished());
+
+        shutdown_tx.send(true).unwrap();
+
+        assert_eq!(download.await.unwrap(), Outcome::SeedingStopped);
+        let state = saved_state(dir.path());
+        assert_eq!(state.status, Status::Completed);
+        assert!(!state.seeding);
+        assert_eq!(state.upload_rate, None);
+        assert_eq!(completed_announces(&mut requests), 0);
+        let rest = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+        assert!(matches!(rest.last(), Some(ProgressEvent::SeedingStopped)));
+        assert!(
+            !rest
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::Completed))
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_as_a_seeding_download_finishes_announces_completion_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, mut events, mut requests) =
+            seeder_with_a_joined_tracker(dir.path(), shutdown).await;
+        manager.keep_seeding();
+        let mut writes = block_writes(&mut manager);
+        manager.begin_verification("peer".into(), 0, b"x".to_vec());
+        let download = run(manager);
+        writes.entered.recv().await.unwrap();
+
+        shutdown_tx.send(true).unwrap();
+        settled().await;
+        writes.release();
+
+        assert_eq!(download.await.unwrap(), Outcome::SeedingStopped);
+        assert_eq!(saved_state(dir.path()).status, Status::Completed);
+        assert!(!saved_state(dir.path()).seeding);
+        assert_eq!(completed_announces(&mut requests), 1);
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .all(|event| !matches!(event, ProgressEvent::Seeding))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_seeder_that_started_complete_never_announces_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, mut events, mut requests) =
+            seeder_with_a_joined_tracker(dir.path(), shutdown).await;
+        holds_everything(&mut manager);
+        manager.keep_seeding();
+        let download = run(manager);
+        seeding_started(&mut events).await;
+
+        shutdown_tx.send(true).unwrap();
+
+        assert_eq!(download.await.unwrap(), Outcome::SeedingStopped);
+        assert_eq!(completed_announces(&mut requests), 0);
+    }
+
+    #[tokio::test]
+    async fn a_seeder_keeps_beating_as_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, mut events) = manager_of_swarm(
+            dir.path(),
+            1,
+            &[],
+            "http://127.0.0.1:1",
+            Duration::from_millis(10),
+            shutdown,
+        );
+        holds_everything(&mut manager);
+        manager.keep_seeding();
+        let state_file = StatePaths::new(dir.path(), "ab01").json;
+        let download = run(manager);
+        seeding_started(&mut events).await;
+
+        for _ in 0..3 {
+            let _ = fs::remove_file(&state_file);
+            checkpointed(dir.path()).await;
+            let state = saved_state(dir.path());
+            assert_eq!(state.status, Status::Completed);
+            assert!(state.seeding);
+        }
+        shutdown_tx.send(true).unwrap();
+        assert_eq!(download.await.unwrap(), Outcome::SeedingStopped);
+    }
+
+    #[tokio::test]
+    async fn a_refused_seeder_without_peers_fails_but_stays_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, mut events) = manager_of(dir.path(), 1, shutdown);
+        holds_everything(&mut manager);
+        manager.keep_seeding();
+        let messages = manager.tx.clone();
+        let download = run(manager);
+        seeding_started(&mut events).await;
+
+        messages.send(announce_failed(refusal(true))).await.unwrap();
+
+        assert_eq!(
+            download.await.unwrap(),
+            Outcome::Failed("unregistered torrent".into())
+        );
+        let state = saved_state(dir.path());
+        assert_eq!(state.status, Status::Completed);
+        assert!(!state.seeding);
     }
 
     #[tokio::test]

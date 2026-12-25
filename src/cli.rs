@@ -108,6 +108,10 @@ pub struct DownloadArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
 
+    #[arg(long, help = "Keep seeding after the download completes")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seed: bool,
+
     #[arg(
         long,
         conflicts_with = "detach",
@@ -316,6 +320,12 @@ mod tests {
     }
 
     #[test]
+    fn only_download_can_seed() {
+        assert!(Cli::try_parse_from([APP_NAME, "download", "a.torrent", "--seed"]).is_ok());
+        assert!(Cli::try_parse_from([APP_NAME, "open", "a.torrent", "--seed"]).is_err());
+    }
+
+    #[test]
     fn short_dest_flag_is_accepted() {
         let Command::Download(args) =
             Cli::try_parse_from([APP_NAME, "download", "a.torrent", "-d", "/tmp/out"])
@@ -389,6 +399,7 @@ mod tests {
         assert!(help.contains("--state-dir"));
         assert!(help.contains("--log-file"));
         assert!(help.contains("--port"));
+        assert!(help.contains("--seed"));
         assert!(help.contains("BitTorrent v1 magnet URI"));
         assert!(help.contains(&state_dir_env_var()));
     }

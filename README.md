@@ -68,6 +68,8 @@ To stop a download from another terminal, use a name or hash prefix from `status
 
 Tessera accepts incoming peer connections on port 6881. If that port is busy it tries 6881 to 6889 and then any free port, and it reports the one in use. Pass `--port` to ask for a different one. Set `TESSERA_LISTEN_ADDRESS` to an IP address to listen on that address only.
 
+Pass `download --seed` to keep serving the data to other peers after the download completes, or to serve data that is already complete. `status` shows such a job as `seeding` with its upload rate. Stop it with `tessera stop` or Esc in a foreground dashboard. In an attached dashboard Esc only detaches.
+
 Foreground headless logs go to stdout by default. TUI and detached downloads default to `tessera.log` in the state directory. Use `--log-file` to choose a different path.
 
 If you used a development build before the rename, pass `--state-dir` with your previous state directory to reuse those checkpoints. Keep each torrent’s output separate.
@@ -288,6 +290,7 @@ Options:
       --log-file <PATH>  Log file path [default: stdout in headless mode, <state-dir>/tessera.log otherwise]
       --recheck          Verify existing pieces against the torrent before downloading
       --port <PORT>      Port to accept peers on, 0 for any free port [default: 6881]
+      --seed             Keep seeding after the download completes
       --headless         Run in the foreground without the TUI
       --detach           Start a background download
   -h, --help             Print help

@@ -12,7 +12,7 @@ use crate::tui::ProgressEvent;
 
 pub fn exit_code(outcome: &Outcome) -> ExitCode {
     match outcome {
-        Outcome::Completed | Outcome::Stopped => ExitCode::SUCCESS,
+        Outcome::Completed | Outcome::Stopped | Outcome::SeedingStopped => ExitCode::SUCCESS,
         Outcome::Failed(_) => ExitCode::FAILURE,
     }
 }
@@ -39,6 +39,7 @@ pub async fn run_headless(
     match &outcome {
         Outcome::Completed => tracing::info!("Download completed"),
         Outcome::Stopped => tracing::info!("Download stopped"),
+        Outcome::SeedingStopped => tracing::info!("Seeding stopped"),
         Outcome::Failed(reason) => tracing::error!("{reason}"),
     }
     if let Some(name) = announced {
@@ -46,6 +47,7 @@ pub async fn run_headless(
             Outcome::Failed(reason) => format!("Download failed for {name}: {reason}"),
             Outcome::Completed => format!("Download completed for {name}"),
             Outcome::Stopped => format!("Download stopped for {name}"),
+            Outcome::SeedingStopped => format!("Seeding stopped for {name}"),
         };
         crate::desktop::notify(&message);
     }
@@ -122,6 +124,7 @@ mod tests {
     fn only_failure_exits_non_zero() {
         assert_eq!(exit_code(&Outcome::Completed), ExitCode::SUCCESS);
         assert_eq!(exit_code(&Outcome::Stopped), ExitCode::SUCCESS);
+        assert_eq!(exit_code(&Outcome::SeedingStopped), ExitCode::SUCCESS);
         assert_eq!(exit_code(&Outcome::Failed("x".into())), ExitCode::FAILURE);
     }
 }
