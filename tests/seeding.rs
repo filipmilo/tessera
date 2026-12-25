@@ -256,6 +256,54 @@ fn payload_peer() -> u16 {
     port
 }
 
+fn announced_port(announce: &str) -> u16 {
+    let (_, rest) = announce.split_once("&port=").unwrap();
+    rest.split('&').next().unwrap().parse().unwrap()
+}
+
+fn info_hash(record: &Value) -> Vec<u8> {
+    let hex = record["info_hash"].as_str().unwrap();
+    (0..hex.len())
+        .step_by(2)
+        .map(|start| u8::from_str_radix(&hex[start..start + 2], 16).unwrap())
+        .collect()
+}
+
+fn read_message(stream: &mut TcpStream) -> Vec<u8> {
+    let mut length = [0; 4];
+    stream.read_exact(&mut length).unwrap();
+    let mut frame = vec![0; u32::from_be_bytes(length) as usize];
+    stream.read_exact(&mut frame).unwrap();
+    frame
+}
+
+fn fetch_payload(port: u16, record: &Value) -> Vec<u8> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    let handshake = [
+        &b"\x13BitTorrent protocol"[..],
+        &[0; 8],
+        &info_hash(record),
+        b"-TS0001-fixture-leec",
+    ]
+    .concat();
+    stream.write_all(&handshake).unwrap();
+    stream.read_exact(&mut [0; 68]).unwrap();
+    assert_eq!(read_message(&mut stream), [5, 0x80]);
+    stream.write_all(&[0, 0, 0, 1, 2]).unwrap();
+    assert_eq!(read_message(&mut stream), [1]);
+    let request = [
+        &[0, 0, 0, 13, 6][..],
+        &[0; 8],
+        &(PAYLOAD.len() as u32).to_be_bytes(),
+    ]
+    .concat();
+    stream.write_all(&request).unwrap();
+    let block = read_message(&mut stream);
+    assert_eq!(block[..9], [7, 0, 0, 0, 0, 0, 0, 0, 0]);
+    block[9..].to_vec()
+}
+
 #[test]
 fn a_detached_seeder_of_complete_data_reports_and_stops() {
     let dir = tempdir();
@@ -283,11 +331,15 @@ fn a_detached_seeder_of_complete_data_reports_and_stops() {
     assert_eq!(record["status"], "completed");
     assert!(run(home, &["status"]).contains("seeding"));
     tracker.wait_for("started");
-    assert!(tracker.requests()[0].contains("&left=0&"));
+    let announce = tracker.requests().remove(0);
+    assert!(announce.contains("&left=0&"), "{announce}");
+    assert_eq!(fetch_payload(announced_port(&announce), &record), PAYLOAD);
 
     assert_eq!(run(home, &["stop", "payload"]), "Seeding stopped\n");
 
     wait_for_worker(home, &record);
+    let farewell = tracker.requests().pop().unwrap();
+    assert!(farewell.contains("&uploaded=4&"), "{farewell}");
     assert_finished_seeding(home);
     assert_eq!(tracker.count("stopped"), 1);
     assert_eq!(tracker.count("completed"), 0);
