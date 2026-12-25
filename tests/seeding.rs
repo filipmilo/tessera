@@ -1,0 +1,501 @@
+mod support;
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::Value;
+use sha1::{Digest, Sha1};
+
+const PAYLOAD: &[u8] = b"data";
+const LIMIT: Duration = Duration::from_secs(20);
+const STATE_DIR: &str = ".local/state/tessera";
+
+fn tempdir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("tss")
+        .tempdir_in(fs::canonicalize("/tmp").unwrap())
+        .unwrap()
+}
+
+fn cli(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessera"));
+    command
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", home)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("TESSERA_LISTEN_ADDRESS", "127.0.0.1");
+    command
+}
+
+fn success(output: Output) -> String {
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn run(home: &Path, args: &[&str]) -> String {
+    success(cli(home).args(args).output().unwrap())
+}
+
+fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if let Some(found) = attempt() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "condition was never met");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[derive(Clone)]
+struct Tracker {
+    url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Tracker {
+    fn listing(peer: Option<u16>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/announce", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let compact = peer
+            .map(|port| [&[127, 0, 0, 1][..], &port.to_be_bytes()].concat())
+            .unwrap_or_default();
+        let body = [
+            format!("d8:intervali1800e5:peers{}:", compact.len()).into_bytes(),
+            compact,
+            b"e".to_vec(),
+        ]
+        .concat();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0; 4096];
+                let length = stream.read(&mut buffer).unwrap_or_default();
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer[..length]).into_owned());
+                let _ = stream.write_all(&[header.as_bytes(), &body].concat());
+            }
+        });
+        Self { url, requests }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn count(&self, event: &str) -> usize {
+        let wanted = format!("event={event}");
+        self.requests()
+            .iter()
+            .filter(|request| request.contains(&wanted))
+            .count()
+    }
+
+    fn wait_for(&self, event: &str) {
+        eventually(|| (self.count(event) > 0).then_some(()));
+    }
+}
+
+fn metainfo(tracker: &str) -> Vec<u8> {
+    let head = format!(
+        "d8:announce{}:{tracker}4:infod6:lengthi{}e4:name11:payload.bin12:piece lengthi4e6:pieces20:",
+        tracker.len(),
+        PAYLOAD.len()
+    );
+    [
+        head.into_bytes(),
+        Sha1::digest(PAYLOAD).to_vec(),
+        b"ee".to_vec(),
+    ]
+    .concat()
+}
+
+fn torrent(home: &Path, tracker: &Tracker) {
+    fs::write(home.join("sample.torrent"), metainfo(&tracker.url)).unwrap();
+}
+
+fn complete_data(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("payload.bin"), PAYLOAD).unwrap();
+}
+
+fn records(home: &Path) -> Vec<Value> {
+    serde_json::from_str(&run(home, &["status", "--json"])).unwrap()
+}
+
+fn wait_for_record(home: &Path, matches: impl Fn(&Value) -> bool) -> Value {
+    eventually(|| records(home).into_iter().find(|record| matches(record)))
+}
+
+fn wait_for_seeding(home: &Path) -> Value {
+    wait_for_record(home, |record| record["seeding"] == true)
+}
+
+fn assert_finished_seeding(home: &Path) {
+    let record = records(home).remove(0);
+    assert_eq!(record["status"], "completed", "{record}");
+    assert!(record.get("seeding").is_none(), "{record}");
+    assert!(record.get("upload_rate").is_none(), "{record}");
+}
+
+struct StopOnDrop {
+    home: PathBuf,
+}
+
+impl StopOnDrop {
+    fn new(home: &Path) -> Self {
+        Self { home: home.into() }
+    }
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let _ = cli(&self.home).args(["stop", "payload"]).output();
+    }
+}
+
+fn wait_for_worker(home: &Path, record: &Value) {
+    let lock = home
+        .join(STATE_DIR)
+        .join(format!("{}.lock", record["info_hash"].as_str().unwrap()));
+    eventually(|| support::worker_has_exited(&lock).then_some(()));
+}
+
+struct Foreground(Child);
+
+impl Foreground {
+    fn seed(home: &Path, extra: &[&str]) -> Self {
+        Self(
+            cli(home)
+                .args(["download", "sample.torrent", "--headless", "--seed"])
+                .args(extra)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn signal(&self, name: &str) {
+        let status = Command::new("/bin/kill")
+            .args([format!("-{name}"), self.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn finish(mut self) -> String {
+        eventually(|| self.0.try_wait().unwrap().map(|_| ()));
+        let mut log = String::new();
+        self.0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut log)
+            .unwrap();
+        assert!(self.0.wait().unwrap().success(), "{log}");
+        log
+    }
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn serve_payload(mut stream: TcpStream) -> std::io::Result<()> {
+    let mut handshake = [0; 68];
+    stream.read_exact(&mut handshake)?;
+    handshake[48..].copy_from_slice(b"-TS0001-fixture-peer");
+    stream.write_all(&handshake)?;
+    stream.write_all(&[0, 0, 0, 2, 5, 0x80, 0, 0, 0, 1, 1])?;
+    loop {
+        let mut length = [0; 4];
+        stream.read_exact(&mut length)?;
+        let mut frame = vec![0; u32::from_be_bytes(length) as usize];
+        stream.read_exact(&mut frame)?;
+        if frame.first() == Some(&6) {
+            let reply = [
+                &(9 + PAYLOAD.len() as u32).to_be_bytes()[..],
+                &[7],
+                &frame[1..9],
+                PAYLOAD,
+            ]
+            .concat();
+            stream.write_all(&reply)?;
+        }
+    }
+}
+
+fn payload_peer() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || serve_payload(stream));
+        }
+    });
+    port
+}
+
+#[test]
+fn a_detached_seeder_of_complete_data_reports_and_stops() {
+    let dir = tempdir();
+    let home = dir.path();
+    let tracker = Tracker::listing(None);
+    torrent(home, &tracker);
+    complete_data(&home.join("out"));
+    let _guard = StopOnDrop::new(home);
+
+    let text = run(
+        home,
+        &[
+            "download",
+            "sample.torrent",
+            "--dest",
+            "out",
+            "--recheck",
+            "--seed",
+            "--detach",
+        ],
+    );
+
+    assert!(text.starts_with("Seeding payload.bin"), "{text}");
+    let record = wait_for_seeding(home);
+    assert_eq!(record["status"], "completed");
+    assert!(run(home, &["status"]).contains("seeding"));
+    tracker.wait_for("started");
+    assert!(tracker.requests()[0].contains("&left=0&"));
+
+    assert_eq!(run(home, &["stop", "payload"]), "Seeding stopped\n");
+
+    wait_for_worker(home, &record);
+    assert_finished_seeding(home);
+    assert_eq!(tracker.count("stopped"), 1);
+    assert_eq!(tracker.count("completed"), 0);
+}
+
+#[test]
+fn a_download_finishes_into_seeding_and_announces_completion_once() {
+    let dir = tempdir();
+    let home = dir.path();
+    let tracker = Tracker::listing(Some(payload_peer()));
+    torrent(home, &tracker);
+    let _guard = StopOnDrop::new(home);
+
+    let text = run(
+        home,
+        &[
+            "download",
+            "sample.torrent",
+            "--dest",
+            "out",
+            "--seed",
+            "--detach",
+        ],
+    );
+
+    assert!(text.starts_with("Downloading"), "{text}");
+    let record = wait_for_seeding(home);
+    assert_eq!(fs::read(home.join("out/payload.bin")).unwrap(), PAYLOAD);
+    tracker.wait_for("completed");
+
+    assert_eq!(run(home, &["stop", "payload"]), "Seeding stopped\n");
+
+    wait_for_worker(home, &record);
+    assert_finished_seeding(home);
+    assert_eq!(tracker.count("completed"), 1);
+    assert_eq!(tracker.count("stopped"), 1);
+}
+
+#[test]
+fn stopping_an_unfinished_seeding_download_is_an_ordinary_stop() {
+    let dir = tempdir();
+    let home = dir.path();
+    let tracker = Tracker::listing(None);
+    torrent(home, &tracker);
+    let _guard = StopOnDrop::new(home);
+    run(
+        home,
+        &[
+            "download",
+            "sample.torrent",
+            "--dest",
+            "out",
+            "--seed",
+            "--detach",
+        ],
+    );
+    tracker.wait_for("started");
+
+    assert_eq!(run(home, &["stop", "payload"]), "Download stopped\n");
+
+    assert_eq!(records(home)[0]["status"], "stopped");
+    assert_eq!(tracker.count("completed"), 0);
+}
+
+#[test]
+fn interrupting_or_terminating_a_headless_seeder_succeeds() {
+    for signal in ["INT", "TERM"] {
+        let dir = tempdir();
+        let home = dir.path();
+        let tracker = Tracker::listing(None);
+        torrent(home, &tracker);
+        complete_data(&home.join("out"));
+        let seeder = Foreground::seed(home, &["--dest", "out", "--recheck"]);
+        wait_for_seeding(home);
+        tracker.wait_for("started");
+
+        seeder.signal(signal);
+        let log = seeder.finish();
+
+        assert!(log.contains("Seeding stopped"), "{log}");
+        assert_finished_seeding(home);
+        assert_eq!(tracker.count("stopped"), 1, "{signal}");
+        assert_eq!(tracker.count("completed"), 0, "{signal}");
+    }
+}
+
+#[test]
+fn a_killed_seeder_reads_as_completed_and_resumes_without_loss() {
+    let dir = tempdir();
+    let home = dir.path();
+    let tracker = Tracker::listing(None);
+    torrent(home, &tracker);
+    complete_data(&home.join("out"));
+    let mut seeder = Foreground::seed(home, &["--dest", "out", "--recheck"]);
+    let record = wait_for_seeding(home);
+    seeder.0.kill().unwrap();
+    seeder.0.wait().unwrap();
+    let state = home
+        .join(STATE_DIR)
+        .join(format!("{}.json", record["info_hash"].as_str().unwrap()));
+    let mut stale = records(home).remove(0);
+    stale["updated_at"] = "2000-01-01T00:00:00Z".into();
+    fs::write(&state, serde_json::to_vec(&stale).unwrap()).unwrap();
+
+    let table = run(home, &["status"]);
+    assert!(
+        table.contains("completed") && !table.contains("seeding"),
+        "{table}"
+    );
+
+    let _guard = StopOnDrop::new(home);
+    let text = run(
+        home,
+        &[
+            "download",
+            "sample.torrent",
+            "--dest",
+            "out",
+            "--seed",
+            "--detach",
+        ],
+    );
+    assert!(text.starts_with("Seeding"), "{text}");
+    assert!(wait_for_seeding(home)["have"] == "80");
+    assert_eq!(fs::read(home.join("out/payload.bin")).unwrap(), PAYLOAD);
+    assert_eq!(run(home, &["stop", "payload"]), "Seeding stopped\n");
+    assert_eq!(tracker.count("completed"), 0);
+}
+
+#[test]
+fn opening_a_torrent_that_is_being_seeded_says_so() {
+    let dir = tempdir();
+    let home = dir.path();
+    let tracker = Tracker::listing(None);
+    torrent(home, &tracker);
+    complete_data(&home.join("out"));
+    let config = home.join(".config/tessera");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.json"), r#"{"dest":"~/out"}"#).unwrap();
+    let _guard = StopOnDrop::new(home);
+    run(
+        home,
+        &[
+            "download",
+            "sample.torrent",
+            "--dest",
+            "out",
+            "--recheck",
+            "--seed",
+            "--detach",
+        ],
+    );
+    wait_for_seeding(home);
+
+    let text = run(home, &["open", "--", "sample.torrent"]);
+
+    assert!(text.starts_with("Already seeding"), "{text}");
+}
+
+#[test]
+fn a_seeder_on_an_ssh_host_is_started_and_stopped_from_here() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempdir();
+    let home = dir.path();
+    let remote = home.join("server");
+    let tracker = Tracker::listing(None);
+    torrent(home, &tracker);
+    complete_data(&remote);
+    symlink(env!("CARGO_BIN_EXE_tessera"), home.join("tessera")).unwrap();
+    fs::write(
+        home.join("ssh"),
+        r#"#!/bin/sh
+while [ "$1" != nas ]; do
+  [ "$#" -gt 1 ] || exit 42
+  shift
+done
+shift
+export HOME="$HOME/server"
+cd "$HOME" || exit 1
+exec /bin/sh -c "$*"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(home.join("ssh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = StopOnDrop::new(&remote);
+
+    let text = run(
+        home,
+        &[
+            "--host",
+            "nas",
+            "download",
+            "sample.torrent",
+            "--recheck",
+            "--seed",
+            "--detach",
+            "--dest",
+            ".",
+        ],
+    );
+
+    assert!(text.starts_with("Seeding payload.bin on nas"), "{text}");
+    let record = wait_for_seeding(&remote);
+    assert_eq!(
+        run(home, &["--host", "nas", "stop", "payload"]),
+        "Seeding stopped\n"
+    );
+    wait_for_worker(&remote, &record);
+    assert_finished_seeding(&remote);
+}
