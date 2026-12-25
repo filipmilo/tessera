@@ -81,6 +81,7 @@ pub struct Info {
     pub piece_length: u64,
     pub pieces: Vec<u8>,
     pub layout: Layout,
+    pub private: bool,
 }
 
 impl Info {
@@ -239,6 +240,10 @@ impl TryFrom<BencodedDictionary> for Info {
             piece_length,
             pieces,
             layout,
+            private: value
+                .get("private")
+                .and_then(|flag| flag.try_into_int().ok())
+                == Some(1),
         })
     }
 }
@@ -364,6 +369,44 @@ e4:name4:root12:piece lengthi4e6:pieces40:aaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbb
                 path: vec!["iso".into()]
             }]
         );
+    }
+
+    fn info_with(entry: &str) -> Vec<u8> {
+        format!("d6:lengthi1e4:name1:a12:piece lengthi4e6:pieces20:aaaaaaaaaaaaaaaaaaaa{entry}e")
+            .into_bytes()
+    }
+
+    #[test]
+    fn only_a_private_integer_of_one_marks_a_torrent_private() {
+        assert!(parse_info(&info_with("7:privatei1e")).unwrap().private);
+        [
+            "",
+            "7:privatei0e",
+            "7:privatei2e",
+            "7:privatei-1e",
+            "7:private1:1",
+            "7:privateli1ee",
+            "7:privatede",
+        ]
+        .iter()
+        .for_each(|entry| {
+            assert!(!parse_info(&info_with(entry)).unwrap().private, "{entry}");
+        });
+    }
+
+    #[test]
+    fn the_private_flag_leaves_the_info_bytes_as_they_were() {
+        let info = info_with("7:privatei1e");
+        let torrent = [b"d8:announce1:a4:info".as_slice(), &info, b"e"].concat();
+
+        let parsed = TorrentFile::from_dictionary(
+            Bencode::decode_dict_prefix(&torrent).unwrap().0,
+            &torrent,
+        )
+        .unwrap();
+
+        assert!(parsed.info.private);
+        assert_eq!(parsed.info_raw, info);
     }
 
     #[test]

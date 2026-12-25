@@ -191,6 +191,7 @@ mod tests {
             piece_length: length,
             pieces: Vec::new(),
             layout: Layout::Single { length },
+            private: false,
         };
         let storage = Storage::create(dir.path(), &info).unwrap();
         let hashes = [sha1(&vec![0; length as usize])];
@@ -228,6 +229,7 @@ mod tests {
                     },
                 ],
             },
+            private: false,
         };
         let storage = Storage::create(dir.path(), &info).unwrap();
         storage.write_piece(0, b"abcd").unwrap();

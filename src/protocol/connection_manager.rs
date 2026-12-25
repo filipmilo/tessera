@@ -1179,6 +1179,7 @@ mod tests {
             layout: Layout::Single {
                 length: piece_count as u64,
             },
+            private: false,
         };
         let storage = Storage::create(dir, &info).unwrap();
         let paths = StatePaths::new(dir, "ab01");
@@ -2028,6 +2029,7 @@ mod tests {
             piece_length: 1,
             pieces: Vec::new(),
             layout: Layout::Single { length: 8 },
+            private: false,
         };
         assert!(Storage::matches_checkpoint(
             dir.path(),

@@ -760,6 +760,7 @@ impl DownloadSession {
             already_have,
             total_pieces = pieces.len(),
             output = %output_path.display(),
+            private = torrent.info.private,
             "Starting download"
         );
         let _ = progress_tx.send(ProgressEvent::Started {

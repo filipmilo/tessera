@@ -178,6 +178,35 @@ mod tests {
         assert_eq!(torrent.trackers, [[SAVED_TRACKER]]);
     }
 
+    const PRIVATE_INFO: &[u8] =
+        b"d4:name1:a6:lengthi4e12:piece lengthi4e6:pieces20:aaaaaaaaaaaaaaaaaaaa7:privatei1ee";
+
+    #[test]
+    fn wrapped_metainfo_keeps_the_private_flag_and_the_info_hash() {
+        let torrent = verified(PRIVATE_INFO).unwrap();
+
+        assert!(torrent.info.private);
+        assert_eq!(torrent.info_raw, PRIVATE_INFO);
+    }
+
+    #[tokio::test]
+    async fn cached_metainfo_keeps_the_private_flag_and_the_info_hash() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cached.torrent");
+        store(&path, &wrap(PRIVATE_INFO, &[SAVED_TRACKER.into()])).unwrap();
+
+        for tracker in ["", &format!("&tr={FRESH_TRACKER}")] {
+            let magnet = magnet(PRIVATE_INFO, tracker);
+            let hit = resolve(&magnet, &path, |_, _| panic!("unexpected metadata fetch"))
+                .await
+                .unwrap();
+            let torrent = verified_metainfo(&hit, &magnet.info_hash).unwrap();
+
+            assert!(torrent.info.private);
+            assert_eq!(torrent.info_raw, PRIVATE_INFO);
+        }
+    }
+
     #[tokio::test]
     async fn explicit_trackers_replace_the_cached_trackers() {
         let directory = tempfile::tempdir().unwrap();
