@@ -404,7 +404,7 @@ impl Connection {
     ) -> std::io::Result<Self> {
         let mut stream = timed_out(
             CONNECT_TIMEOUT,
-            TcpStream::connect(peer.address()),
+            TcpStream::connect(peer.socket_address()),
             "connect",
         )
         .await?;
@@ -748,10 +748,7 @@ mod tests {
         let (conn_tx, rx) = mpsc::channel(32);
 
         let connection = Connection {
-            peer: Peer {
-                ip: "127.0.0.1".to_string(),
-                port: address.port(),
-            },
+            peer: Peer::from(address),
             stream,
             frames: FrameReader::new(layout.piece_count()),
             choked: true,
@@ -783,6 +780,40 @@ mod tests {
         assert!(progress.add_block(REQUEST_BLOCK_SIZE as u32, vec![1; REQUEST_BLOCK_SIZE]));
         assert_eq!(progress.piece.len(), 2 * REQUEST_BLOCK_SIZE);
         assert!(!progress.is_finished());
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_peer_completes_a_handshake() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        let port = address.port();
+        let peer = Peer::from(address);
+        let seed = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut handshake = [0; HANDSHAKE_LENGTH];
+            stream.read_exact(&mut handshake).await.unwrap();
+            stream.write_all(&handshake).await.unwrap();
+            stream
+        });
+        let (tx, mut manager_rx) = mpsc::channel(1);
+
+        let connection = Connection::initialize(
+            PieceLayout::new(REQUEST_BLOCK_SIZE as u64, REQUEST_BLOCK_SIZE as u64),
+            &[7; 20],
+            &[1; 20],
+            peer,
+            tx,
+        )
+        .await;
+
+        assert!(connection.is_ok(), "{:?}", connection.err());
+        assert!(matches!(
+            manager_rx.recv().await,
+            Some(ManagerMessage::Handshaking(address)) if address == format!("[::1]:{port}")
+        ));
+        seed.await.unwrap();
     }
 
     #[test]

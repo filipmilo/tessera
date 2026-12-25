@@ -53,7 +53,7 @@ impl Roster {
                 self.knows(&address) || fresh.iter().any(|held: &Peer| held.address() == address);
 
             if !seen {
-                fresh.push(peer.clone());
+                fresh.push(*peer);
             }
 
             fresh
@@ -137,6 +137,8 @@ impl Roster {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use tokio::sync::mpsc;
 
     use super::*;
@@ -145,14 +147,7 @@ mod tests {
     fn peers(addresses: &[&str]) -> Vec<Peer> {
         addresses
             .iter()
-            .map(|address| {
-                let (ip, port) = address.split_once(':').expect("ip:port");
-
-                Peer {
-                    ip: ip.to_string(),
-                    port: port.parse().expect("port"),
-                }
-            })
+            .map(|address| Peer::from(address.parse::<SocketAddr>().expect("ip:port")))
             .collect()
     }
 

@@ -11,7 +11,7 @@ use reqwest::{
 };
 use tokio::net::lookup_host;
 
-use super::tracker::{PeerInfo, TrackerError, TrackerRequest};
+use super::tracker::{Peer, PeerInfo, TrackerError, TrackerRequest};
 
 #[derive(Clone, Copy)]
 enum MagnetNetwork {
@@ -136,7 +136,7 @@ async fn announce(
         .filter(|(_, port)| *port != 0)
         .ok_or_else(|| TrackerError::Unreachable("tracker needs a host and port".into()))?;
     let addresses = tracker_addresses(host, port, network).await?;
-    let mut info = if url.scheme() == "udp" {
+    let info = if url.scheme() == "udp" {
         let address = addresses
             .into_iter()
             .find(SocketAddr::is_ipv4)
@@ -171,12 +171,17 @@ async fn announce(
             .await
             .map_err(safe_error)?
     };
-    info.peers.retain(|peer| {
-        peer.ip
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| network.allows(&(ip, peer.port).into()))
-    });
-    Ok(info)
+    Ok(PeerInfo {
+        peers: permitted_peers(info.peers, network),
+        ..info
+    })
+}
+
+fn permitted_peers(peers: Vec<Peer>, network: MagnetNetwork) -> Vec<Peer> {
+    peers
+        .into_iter()
+        .filter(|peer| network.allows(&peer.socket_address()))
+        .collect()
 }
 
 fn safe_error(error: TrackerError) -> TrackerError {
@@ -192,6 +197,8 @@ fn safe_error(error: TrackerError) -> TrackerError {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use crate::protocol::bencode::Bencode;
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -291,6 +298,53 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    fn tracker_peers(entries: &[&str]) -> Vec<Peer> {
+        let entries: String = entries
+            .iter()
+            .map(|ip| format!("d2:ip{}:{ip}4:porti6881ee", ip.len()))
+            .collect();
+        let body = format!("d8:intervali60e5:peersl{entries}ee").into_bytes();
+
+        PeerInfo::try_from(Bencode::decode_dict(body).unwrap())
+            .unwrap()
+            .peers
+    }
+
+    fn permitted_addresses(entries: &[&str], network: MagnetNetwork) -> Vec<String> {
+        permitted_peers(tracker_peers(entries), network)
+            .iter()
+            .map(Peer::address)
+            .collect()
+    }
+
+    const PRIVATE: [&str; 7] = [
+        "10.0.0.1",
+        "192.168.1.1",
+        "::1",
+        "fe80::1",
+        "fc00::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.2",
+    ];
+
+    #[test]
+    fn a_public_magnet_drops_private_tracker_peers_of_both_families() {
+        let entries = [PRIVATE.as_slice(), &["8.8.8.8", "2606:4700::1111"]].concat();
+
+        assert_eq!(
+            permitted_addresses(&entries, MagnetNetwork::Public),
+            ["8.8.8.8:6881", "[2606:4700::1111]:6881"]
+        );
+    }
+
+    #[test]
+    fn a_trusted_magnet_keeps_private_tracker_peers() {
+        assert_eq!(
+            permitted_addresses(&PRIVATE, MagnetNetwork::Trusted).len(),
+            PRIVATE.len()
+        );
     }
 
     #[tokio::test]

@@ -823,16 +823,14 @@ impl DownloadSession {
 
         match response {
             Ok(peer_info) => {
-                let ip_v4_peers = peer_info.ip_v4_peers();
-
                 let _ = progress_tx.send(ProgressEvent::TrackerPeers {
-                    count: ip_v4_peers.len(),
+                    count: peer_info.peers.len(),
                 });
 
                 let mut manager = ConnectionManager::new(
                     Swarm {
                         dialer: Dialer::new(layout, info_hash, peer_id),
-                        peers: &ip_v4_peers,
+                        peers: &peer_info.peers,
                         tracker_interval: peer_info.interval,
                         trackers: trackers.clone(),
                     },

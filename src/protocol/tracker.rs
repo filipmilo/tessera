@@ -1,11 +1,16 @@
 mod udp;
 
-use std::{error::Error, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashSet,
+    error::Error,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use reqwest::Url;
 
 use super::{
-    bencode::{Bencode, BencodedDictionary},
+    bencode::{Bencode, BencodeState, BencodedDictionary},
     constants::NUMBER_OF_WANTED_PEERS,
     discovery,
     utils::percent_encode,
@@ -41,43 +46,86 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Peer {
-    pub ip: String,
-    pub port: u16,
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Peer(SocketAddr);
 
 impl Peer {
+    pub fn socket_address(self) -> SocketAddr {
+        self.0
+    }
+
     pub fn address(&self) -> String {
-        format!("{}:{}", self.ip, self.port)
+        self.0.to_string()
+    }
+
+    fn from_dictionary_entry(entry: &BencodeState) -> Option<Self> {
+        let BencodeState::Dictionary(entry, _) = entry else {
+            return None;
+        };
+        let ip: IpAddr = entry.get("ip")?.try_into_string().ok()?.parse().ok()?;
+        let port = u16::try_from(entry.get("port")?.try_into_int().ok()?).ok()?;
+
+        Some(Self::from(SocketAddr::new(ip, port)))
     }
 }
 
-impl TryFrom<BencodedDictionary> for Peer {
-    type Error = String;
-
-    fn try_from(value: BencodedDictionary) -> Result<Self, Self::Error> {
-        if !value.contains_key("peer id")
-            || !value.contains_key("ip")
-            || !value.contains_key("port")
-        {
-            return Err(String::from("Error parsing Peer, not valid."));
-        }
-
-        Ok(Peer {
-            ip: value.get("ip").unwrap().try_into_string()?,
-            port: value.get("port").unwrap().try_into_int()? as u16,
-        })
+impl From<SocketAddr> for Peer {
+    fn from(address: SocketAddr) -> Self {
+        Self(SocketAddr::new(address.ip().to_canonical(), address.port()))
     }
 }
 
 impl From<&[u8; 6]> for Peer {
     fn from(&[a, b, c, d, high, low]: &[u8; 6]) -> Self {
-        Self {
-            ip: format!("{a}.{b}.{c}.{d}"),
-            port: u16::from_be_bytes([high, low]),
-        }
+        Self::from(SocketAddr::from((
+            [a, b, c, d],
+            u16::from_be_bytes([high, low]),
+        )))
     }
+}
+
+impl From<&[u8; 18]> for Peer {
+    fn from(entry: &[u8; 18]) -> Self {
+        let [ip @ .., high, low] = *entry;
+
+        Self::from(SocketAddr::from((ip, u16::from_be_bytes([high, low]))))
+    }
+}
+
+fn compact_peers<const N: usize>(bytes: &[u8], family: &str) -> Result<Vec<Peer>, String>
+where
+    for<'a> Peer: From<&'a [u8; N]>,
+{
+    let (entries, remainder) = bytes.as_chunks::<N>();
+    if !remainder.is_empty() {
+        return Err(format!("incomplete {family} peer address"));
+    }
+
+    Ok(entries.iter().map(Peer::from).collect())
+}
+
+fn dictionary_peers(entries: &[BencodeState]) -> Result<Vec<Peer>, String> {
+    let peers: Vec<_> = entries
+        .iter()
+        .filter_map(Peer::from_dictionary_entry)
+        .filter(|peer| peer.0.port() != 0)
+        .collect();
+    if peers.is_empty() && !entries.is_empty() {
+        return Err("no usable peer in the peer list".into());
+    }
+
+    Ok(peers)
+}
+
+fn peers_field(value: &BencodeState) -> Result<Vec<Peer>, String> {
+    match value {
+        BencodeState::List(entries) => dictionary_peers(entries),
+        _ => compact_peers::<6>(&value.try_into_string_vec()?, "IPv4"),
+    }
+}
+
+fn peers6_field(value: &BencodeState) -> Result<Vec<Peer>, String> {
+    compact_peers::<18>(&value.try_into_string_vec()?, "IPv6")
 }
 
 #[derive(Debug)]
@@ -87,24 +135,21 @@ pub struct PeerInfo {
 }
 
 impl PeerInfo {
-    fn from_compact(interval: u64, bytes: &[u8]) -> Result<Self, String> {
-        let (peers, remainder) = bytes.as_chunks::<6>();
-        if !remainder.is_empty() {
-            return Err("incomplete IPv4 peer address".into());
-        }
+    fn new(interval: u64, peers: Vec<Peer>) -> Self {
+        let mut seen = HashSet::new();
+        let (ipv4, ipv6): (Vec<_>, Vec<_>) = peers
+            .into_iter()
+            .filter(|peer| peer.0.port() != 0 && seen.insert(*peer))
+            .partition(|peer| peer.0.is_ipv4());
 
-        Ok(Self {
+        Self {
             interval,
-            peers: peers.iter().map(Peer::from).collect(),
-        })
+            peers: [ipv4, ipv6].concat(),
+        }
     }
 
-    pub fn ip_v4_peers(&self) -> Vec<Peer> {
-        self.peers
-            .iter()
-            .filter(|peer| !peer.ip.contains(":"))
-            .cloned()
-            .collect()
+    fn from_compact(interval: u64, bytes: &[u8]) -> Result<Self, String> {
+        compact_peers::<6>(bytes, "IPv4").map(|peers| Self::new(interval, peers))
     }
 }
 
@@ -112,13 +157,19 @@ impl TryFrom<BencodedDictionary> for PeerInfo {
     type Error = String;
 
     fn try_from(value: BencodedDictionary) -> Result<Self, Self::Error> {
-        if !value.contains_key("interval") || !value.contains_key("peers") {
-            return Err(String::from("Error parsing PeerInfo, not valid."));
-        }
+        let invalid = || String::from("Error parsing PeerInfo, not valid.");
+        let interval = value.get("interval").ok_or_else(invalid)?.try_into_int()?;
+        let listed = value.get("peers").map(peers_field);
+        let listed_ipv6 = value.get("peers6").map(peers6_field);
+        let peers = match (listed, listed_ipv6) {
+            (Some(Ok(peers)), Some(Ok(ipv6))) => [peers, ipv6].concat(),
+            (Some(Err(_)), Some(Ok(ipv6))) if !ipv6.is_empty() => ipv6,
+            (Some(Ok(peers)), _) | (None, Some(Ok(peers))) => peers,
+            (Some(Err(reason)), _) | (None, Some(Err(reason))) => return Err(reason),
+            (None, None) => return Err(invalid()),
+        };
 
-        let interval = value["interval"].try_into_int()?;
-        let peers = value["peers"].try_into_string_vec()?;
-        Self::from_compact(interval, &peers)
+        Ok(Self::new(interval, peers))
     }
 }
 
@@ -364,6 +415,178 @@ mod tests {
             read_http_response(reply).await,
             Err(TrackerError::InvalidResponse(reason)) if reason.starts_with("response exceeds")
         ));
+    }
+
+    async fn decode(body: &[u8]) -> Result<PeerInfo, TrackerError> {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        read_http_response([head.as_bytes(), body].concat()).await
+    }
+
+    async fn addresses(body: &[u8]) -> Vec<String> {
+        decode(body)
+            .await
+            .unwrap()
+            .peers
+            .iter()
+            .map(Peer::address)
+            .collect()
+    }
+
+    fn bytes_field(key: &str, value: &[u8]) -> Vec<u8> {
+        [
+            format!("{}:{key}{}:", key.len(), value.len()).as_bytes(),
+            value,
+        ]
+        .concat()
+    }
+
+    fn response(fields: &[Vec<u8>]) -> Vec<u8> {
+        [
+            b"d8:intervali60e".as_slice(),
+            &fields.concat(),
+            b"e".as_slice(),
+        ]
+        .concat()
+    }
+
+    fn dictionary_list(entries: &[String]) -> Vec<u8> {
+        format!("5:peersl{}e", entries.concat()).into_bytes()
+    }
+
+    fn entry(ip: &str, port: i64) -> String {
+        format!("d2:ip{}:{ip}4:porti{port}ee", ip.len())
+    }
+
+    const V4: [u8; 6] = [8, 8, 4, 4, 0x1a, 0xe1];
+    const V6: [u8; 18] = [
+        0x26, 0x06, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11, 0x1a, 0xe1,
+    ];
+    const V4_TEXT: &str = "8.8.4.4:6881";
+    const V6_TEXT: &str = "[2606:4700::1111]:6881";
+
+    #[tokio::test]
+    async fn compact_ipv6_peers_are_accepted_on_their_own_and_after_ipv4_peers() {
+        assert_eq!(
+            addresses(&response(&[bytes_field("peers6", &V6)])).await,
+            [V6_TEXT]
+        );
+        assert_eq!(
+            addresses(&response(&[
+                bytes_field("peers6", &V6),
+                bytes_field("peers", &V4)
+            ]))
+            .await,
+            [V4_TEXT, V6_TEXT]
+        );
+        assert_eq!(
+            addresses(&response(&[
+                bytes_field("peers", b""),
+                bytes_field("peers6", &V6)
+            ]))
+            .await,
+            [V6_TEXT]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dictionary_list_is_accepted_with_or_without_peer_ids() {
+        let with_id = "d2:ip7:8.8.4.47:peer id3:abc4:porti6881ee".to_string();
+        let body = response(&[dictionary_list(&[entry("2606:4700::1111", 6881), with_id])]);
+
+        assert_eq!(addresses(&body).await, [V4_TEXT, V6_TEXT]);
+    }
+
+    #[tokio::test]
+    async fn mapped_and_repeated_addresses_become_one_ipv4_peer() {
+        let body = response(&[dictionary_list(&[
+            entry("::ffff:8.8.4.4", 6881),
+            entry("8.8.4.4", 6881),
+        ])]);
+
+        assert_eq!(addresses(&body).await, [V4_TEXT]);
+    }
+
+    #[tokio::test]
+    async fn unusable_entries_are_skipped() {
+        let body = response(&[dictionary_list(&[
+            entry("localhost", 6881),
+            entry("8.8.8.8", 0),
+            entry("8.8.8.8", -1),
+            entry("8.8.8.8", 65536 + 6881),
+            "d2:ip7:8.8.8.8e".into(),
+            "d4:porti6881ee".into(),
+            "d2:ipi1e4:porti6881ee".into(),
+            "i7e".into(),
+            entry("8.8.4.4", 6881),
+        ])]);
+
+        assert_eq!(addresses(&body).await, [V4_TEXT]);
+    }
+
+    #[tokio::test]
+    async fn a_dictionary_list_without_a_usable_entry_is_invalid() {
+        let body = response(&[dictionary_list(&[entry("localhost", 6881)])]);
+
+        assert!(matches!(
+            decode(&body).await,
+            Err(TrackerError::InvalidResponse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn compact_entries_without_a_port_are_skipped() {
+        let body = response(&[
+            bytes_field("peers", &[8, 8, 4, 4, 0, 0]),
+            bytes_field("peers6", &[&V6[..16], &[0, 0]].concat()),
+        ]);
+
+        assert!(addresses(&body).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_malformed_list_does_not_hide_the_other() {
+        for body in [
+            response(&[bytes_field("peers", &V4), bytes_field("peers6", &V6[..17])]),
+            response(&[bytes_field("peers", &V4), b"6:peers6i1e".to_vec()]),
+        ] {
+            assert_eq!(addresses(&body).await, [V4_TEXT]);
+        }
+        let body = response(&[bytes_field("peers", &V4[..5]), bytes_field("peers6", &V6)]);
+        assert_eq!(addresses(&body).await, [V6_TEXT]);
+    }
+
+    #[tokio::test]
+    async fn responses_without_a_decodable_list_are_invalid() {
+        for (body, expected) in [
+            (response(&[]), "not valid"),
+            (
+                response(&[bytes_field("peers", &V4[..5])]),
+                "incomplete IPv4",
+            ),
+            (
+                response(&[bytes_field("peers6", &V6[..17])]),
+                "incomplete IPv6",
+            ),
+            (
+                response(&[
+                    bytes_field("peers", &V4[..5]),
+                    bytes_field("peers6", &V6[..17]),
+                ]),
+                "incomplete IPv4",
+            ),
+            (
+                response(&[bytes_field("peers", &V4[..5]), bytes_field("peers6", b"")]),
+                "incomplete IPv4",
+            ),
+        ] {
+            assert!(matches!(
+                decode(&body).await,
+                Err(TrackerError::InvalidResponse(reason)) if reason.contains(expected)
+            ));
+        }
     }
 
     #[test]

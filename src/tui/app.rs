@@ -18,6 +18,14 @@ use super::{EVENT_LOG_CAPACITY, PeerPhase, PeerRow, ProgressEvent};
 
 const RATE_WINDOW: Duration = Duration::from_secs(5);
 const FRAME_INTERVAL: Duration = Duration::from_millis(200);
+const MIN_ADDRESS_WIDTH: u16 = 23;
+const STATE_WIDTH: u16 = 13;
+const IN_FLIGHT_WIDTH: u16 = 10;
+const RECEIVED_WIDTH: u16 = 11;
+const HAS_MIN_WIDTH: u16 = 5;
+const COLUMN_SPACING: u16 = 1;
+const COLUMN_SPACINGS: u16 = 4 * COLUMN_SPACING;
+const BLOCK_PADDING: u16 = 1;
 
 pub struct App {
     metadata: Option<(usize, usize)>,
@@ -221,7 +229,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant) {
         frame.render_widget(piece_gauge(app), gauge_area);
         frame.render_widget(transfer_stats(app, now), stats_area);
     }
-    frame.render_widget(peer_table(app), peers_area);
+    frame.render_widget(peer_table(app, peers_area.width), peers_area);
     frame.render_widget(event_log(app), events_area);
 }
 
@@ -282,12 +290,43 @@ fn phase_style(phase: PeerPhase) -> Style {
     }
 }
 
-fn peer_table(app: &App) -> Table<'_> {
-    let rows = app.peers.iter().map(|peer| {
+fn address_column_width<'a>(addresses: impl Iterator<Item = &'a str>, table_width: u16) -> u16 {
+    let longest = addresses
+        .map(|address| address.chars().count())
+        .max()
+        .unwrap_or_default();
+    let other_columns: u16 = STATE_WIDTH + IN_FLIGHT_WIDTH + RECEIVED_WIDTH + HAS_MIN_WIDTH;
+    let limit = table_width
+        .saturating_sub(BLOCK_PADDING + COLUMN_SPACINGS + other_columns)
+        .max(MIN_ADDRESS_WIDTH);
+
+    u16::try_from(longest)
+        .unwrap_or(u16::MAX)
+        .clamp(MIN_ADDRESS_WIDTH, limit)
+}
+
+fn elide_middle(address: &str, width: usize) -> String {
+    let length = address.chars().count();
+    if length <= width {
+        return address.to_string();
+    }
+
+    let kept = width.saturating_sub(1);
+    let tail = kept / 2;
+    let head = address.chars().take(kept - tail);
+
+    head.chain(['…'])
+        .chain(address.chars().skip(length - tail))
+        .collect()
+}
+
+fn peer_table(app: &App, width: u16) -> Table<'_> {
+    let address_width = address_column_width(app.peers.iter().map(|peer| peer.ip.as_str()), width);
+    let rows = app.peers.iter().map(move |peer| {
         let dash = || "-".to_string();
 
         Row::new(vec![
-            Cell::from(peer.ip.clone()),
+            Cell::from(elide_middle(&peer.ip, usize::from(address_width))),
             Cell::from(peer.phase.label()).style(phase_style(peer.phase)),
             Cell::from(peer.in_flight.map_or_else(dash, |index| index.to_string())),
             Cell::from(peer.in_flight_bytes.map_or_else(dash, format_bytes)),
@@ -301,13 +340,14 @@ fn peer_table(app: &App) -> Table<'_> {
     Table::new(
         rows,
         [
-            Constraint::Length(23),
-            Constraint::Length(13),
-            Constraint::Length(10),
-            Constraint::Length(11),
-            Constraint::Min(5),
+            Constraint::Length(address_width),
+            Constraint::Length(STATE_WIDTH),
+            Constraint::Length(IN_FLIGHT_WIDTH),
+            Constraint::Length(RECEIVED_WIDTH),
+            Constraint::Min(HAS_MIN_WIDTH),
         ],
     )
+    .column_spacing(COLUMN_SPACING)
     .header(
         Row::new(vec!["PEER", "STATE", "IN FLIGHT", "RECEIVED", "HAS"]).style(
             Style::default()
@@ -321,7 +361,7 @@ fn peer_table(app: &App) -> Table<'_> {
                 format!("Connections ({})", app.peers.len()).bold(),
                 Span::styled(connection_tally(app), Style::default().dim()),
             ]))
-            .padding(Padding::left(1)),
+            .padding(Padding::left(BLOCK_PADDING)),
     )
 }
 
@@ -660,6 +700,56 @@ mod tests {
 
         assert!(text.contains("10.0.0.1"), "{text}");
         assert!(text.contains("10.0.0.2"), "{text}");
+    }
+
+    fn row_containing(ip: &str) -> String {
+        let (app, now) = app_showing(vec![peer(ip, PeerPhase::Handshaking)]);
+        let text = rendered_text(&app, now, 80, 30);
+        let tail = &ip[ip.len() - 6..];
+
+        assert!(text.contains("HAS"), "{text}");
+        text.lines()
+            .find(|line| line.contains(tail))
+            .unwrap_or_else(|| panic!("{text}"))
+            .to_string()
+    }
+
+    #[test]
+    fn a_long_ipv6_address_keeps_its_port_and_state_visible() {
+        let row = row_containing("[2001:db8:85a3:8d3:1319:8a2e:370:7348]:51413");
+
+        assert!(row.contains("[2001:db8:85"), "{row}");
+        assert!(row.contains("]:51413"), "{row}");
+        assert!(row.contains(PeerPhase::Handshaking.label()), "{row}");
+    }
+
+    #[test]
+    fn an_ipv4_row_at_eighty_columns_keeps_its_layout() {
+        assert_eq!(
+            row_containing("203.180.113.254:51413"),
+            "│ 203.180.113.254:51413   handshaking   -          -           -               │"
+        );
+    }
+
+    #[test]
+    fn a_long_address_loses_its_middle_and_keeps_its_port() {
+        let address = "[2001:db8:85a3:8d3:1319:8a2e:370:7348]:51413";
+
+        assert_eq!(elide_middle(address, 24), "[2001:db8:85…7348]:51413");
+        assert_eq!(elide_middle(address, 23).chars().count(), 23);
+        assert!(elide_middle(address, 23).ends_with("]:51413"));
+        assert_eq!(elide_middle(address, address.len()), address);
+    }
+
+    #[test]
+    fn the_address_column_grows_only_as_far_as_the_table_allows() {
+        let long = "[2001:db8:85a3:8d3:1319:8a2e:370:7348]:51413";
+        let width = |address, table| address_column_width([address].into_iter(), table);
+
+        assert_eq!(width("10.0.0.1:6881", 78), 23);
+        assert_eq!(width(long, 78), 34);
+        assert_eq!(width(long, 120), 44);
+        assert_eq!(width(long, 10), 23);
     }
 
     #[test]

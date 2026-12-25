@@ -170,9 +170,7 @@ impl ConnectionManager {
         let (tx, rx) = mpsc::channel::<ManagerMessage>(100);
         let (announce_tx, announce_rx) = mpsc::channel::<()>(1);
 
-        peers
-            .iter()
-            .for_each(|peer| dialer.dial(peer.clone(), tx.clone()));
+        peers.iter().for_each(|&peer| dialer.dial(peer, tx.clone()));
 
         let replenisher = tokio::spawn(Self::replenish(
             async move || trackers.announce().await,
@@ -239,7 +237,7 @@ impl ConnectionManager {
                 Ok(info) => {
                     announced_at = time::Instant::now();
                     interval = Duration::from_secs(info.interval);
-                    info.ip_v4_peers()
+                    info.peers
                 }
                 Err(reason) => {
                     announced_at = started_at;

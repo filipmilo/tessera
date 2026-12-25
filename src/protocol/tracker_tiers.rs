@@ -161,7 +161,8 @@ mod tests {
     const ACCEPTED: &str = "d8:intervali1800e5:peers6:\x7f\x00\x00\x01\x1a\x0ae";
     const EMPTY: &str = "d8:intervali1800e5:peers0:e";
     const REFUSED: &str = "d14:failure reason6:bannede";
-    const PEERS_AS_DICTIONARIES: &str = "d8:intervali1800e5:peerslee";
+    const NO_USABLE_DICTIONARY: &str = "d8:intervali1800e5:peersld2:ip9:localhost4:porti6881eeee";
+    const DICTIONARIES: &str = "d8:intervali1800e5:peersld2:ip9:127.0.0.17:peer id3:abc4:porti6881eed2:ip3:::14:porti6881eeee";
     const UDP_PEERS: &[u8] = b"\0\0\x07\x08\0\0\0\x01\0\0\0\x02\x7f\0\0\x01\x1a\xe1";
 
     async fn answer_udp(socket: &UdpSocket, action: u32, body: &[u8]) -> Vec<u8> {
@@ -389,7 +390,7 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_peer_list_falls_through_to_the_next_tier() {
         for body in [
-            PEERS_AS_DICTIONARIES,
+            NO_USABLE_DICTIONARY,
             "d8:intervali1800e5:peers1:xe",
             "d8:intervali1800e5:peers7:\x7f\x00\x00\x01\x1a\x0axe",
         ] {
@@ -404,6 +405,22 @@ mod tests {
             );
             assert_eq!(accepting.events(), [event("started")], "{body:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_dictionary_peer_list_is_accepted() {
+        let tracker = FakeTracker::start(DICTIONARIES).await;
+
+        let peers = tiers(vec![vec![&tracker.url]])
+            .announce()
+            .await
+            .unwrap()
+            .peers;
+
+        assert_eq!(
+            peers.iter().map(|peer| peer.address()).collect::<Vec<_>>(),
+            ["127.0.0.1:6881", "[::1]:6881"]
+        );
     }
 
     #[tokio::test]

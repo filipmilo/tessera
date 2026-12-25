@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
@@ -26,7 +26,7 @@ use super::{
         read_extended, write_extended,
     },
     magnet::Magnet,
-    tracker::{Event, TrackerError, TrackerRequest, tracker_url},
+    tracker::{Event, Peer, TrackerError, TrackerRequest, tracker_url},
     utils::sha1,
 };
 
@@ -212,10 +212,7 @@ async fn announce(request: TrackerRequest, url: Url) -> Result<Vec<SocketAddr>, 
     Ok(response
         .peers
         .into_iter()
-        .filter_map(|peer| {
-            let ip = peer.ip.parse::<IpAddr>().ok()?.to_canonical();
-            (peer.port != 0).then(|| SocketAddr::new(ip, peer.port))
-        })
+        .map(Peer::socket_address)
         .filter(discovery::allowed_peer)
         .collect())
 }
