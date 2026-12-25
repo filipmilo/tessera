@@ -3208,10 +3208,11 @@ mod tests {
             .unchoked()
             .await;
         seed.request(0, 0, BLOCK).await;
-        seed.settle().await;
+        let mut start = [0; LENGTH_PREFIX + PIECE_FRAME_OVERHEAD];
+        seed.peer.read_exact(&mut start).await.unwrap();
+        seed.frames.buffer.extend_from_slice(&start);
 
         seed.unchoke.send_replace(false);
-        seed.settle().await;
 
         seed.expect_block(0, 0, BLOCK).await;
         assert_eq!(seed.receive().await, Messages::Choke);
