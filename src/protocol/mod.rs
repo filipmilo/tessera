@@ -10,6 +10,7 @@ pub mod download_task;
 mod extensions;
 mod handshake;
 pub mod hub;
+mod listener;
 pub mod magnet;
 mod magnet_cache;
 mod metadata;

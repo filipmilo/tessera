@@ -1,6 +1,7 @@
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 
@@ -10,7 +11,10 @@ use crate::tui::{PeerPhase, PeerRow};
 
 use super::{
     connection::ConnectionHandle,
-    constants::{MAX_BAD_PIECES, REDIAL_BASE_DELAY, REDIAL_MAX_DELAY, UNHELPFUL_PEER_PATIENCE},
+    constants::{
+        MAX_BAD_PIECES, MAX_INCOMING_PEERS, MAX_INCOMING_PER_HOST, REDIAL_BASE_DELAY,
+        REDIAL_MAX_DELAY, TARGET_LIVE_PEERS, UNHELPFUL_PEER_PATIENCE,
+    },
     tracker::Peer,
 };
 
@@ -27,6 +31,8 @@ struct Entry {
     peer: Peer,
     address: String,
     lifecycle: Lifecycle,
+    dialable: bool,
+    inbound: bool,
     failures: u32,
     dial_at: Instant,
     helpful_at: Instant,
@@ -38,10 +44,25 @@ impl Entry {
             peer,
             address: peer.address(),
             lifecycle: Lifecycle::Waiting,
+            dialable: true,
+            inbound: false,
             failures: 0,
             dial_at: now,
             helpful_at: now,
         }
+    }
+
+    fn incoming(peer: Peer, now: Instant) -> Self {
+        Self {
+            lifecycle: Lifecycle::Live,
+            dialable: false,
+            inbound: true,
+            ..Self::new(peer, now)
+        }
+    }
+
+    fn host(&self) -> IpAddr {
+        self.peer.socket_address().ip()
     }
 
     fn is_waiting(&self) -> bool {
@@ -79,6 +100,9 @@ fn backoff(failures: u32) -> Duration {
 pub struct Roster {
     entries: Vec<Entry>,
     offences: HashMap<String, u32>,
+    host_offences: HashMap<IpAddr, u32>,
+    banned_hosts: HashSet<IpAddr>,
+    distrusted_hosts: HashSet<IpAddr>,
     dismissed: HashSet<String>,
 }
 
@@ -95,7 +119,9 @@ impl Roster {
             .filter(|&peer| seen.insert(peer))
             .filter(|peer| {
                 let address = peer.address();
-                !self.is_banned(&address) && !self.dismissed.contains(&address)
+                !self.banned_hosts.contains(&peer.socket_address().ip())
+                    && !self.is_banned(&address)
+                    && !self.dismissed.contains(&address)
             })
             .take(cap)
             .map(|peer| Entry::new(peer, now))
@@ -104,7 +130,8 @@ impl Roster {
 
         self.entries.extend(fresh);
 
-        let evicted = self.eviction_candidates(self.entries.len().saturating_sub(cap));
+        let dialable = self.entries.iter().filter(|entry| entry.dialable).count();
+        let evicted = self.eviction_candidates(dialable.saturating_sub(cap));
         let evicted_newcomers = evicted.iter().filter(|&&index| index >= known).count();
         let newcomers = self.entries.len() - known;
 
@@ -171,6 +198,13 @@ impl Roster {
     }
 
     pub fn connected(&mut self, address: &str, now: Instant) -> bool {
+        let banned_hosts = &self.banned_hosts;
+        self.entries.retain(|entry| {
+            !(entry.address == address
+                && entry.is_pending()
+                && banned_hosts.contains(&entry.host()))
+        });
+
         self.entry_mut(address)
             .filter(|entry| entry.is_pending())
             .map(|entry| {
@@ -178,6 +212,37 @@ impl Roster {
                 entry.helpful_at = now;
             })
             .is_some()
+    }
+
+    pub fn allows_incoming(&self, peer: Peer, replacing: Option<&str>) -> bool {
+        let host = peer.socket_address().ip();
+        let address = peer.address();
+        let others = || {
+            self.entries
+                .iter()
+                .filter(|entry| Some(entry.address.as_str()) != replacing && !entry.is_waiting())
+        };
+
+        !self.banned_hosts.contains(&host)
+            && !self.distrusted_hosts.contains(&host)
+            && others().all(|entry| entry.address != address)
+            && others().count() < TARGET_LIVE_PEERS
+            && others().filter(|entry| entry.inbound).count() < MAX_INCOMING_PEERS
+            && others()
+                .filter(|entry| entry.inbound && entry.host() == host)
+                .count()
+                < MAX_INCOMING_PER_HOST
+    }
+
+    pub fn admit_incoming(&mut self, peer: Peer, now: Instant) {
+        match self.entry_mut(&peer.address()) {
+            Some(entry) => {
+                entry.lifecycle = Lifecycle::Live;
+                entry.inbound = true;
+                entry.helpful_at = now;
+            }
+            None => self.entries.push(Entry::incoming(peer, now)),
+        }
     }
 
     pub fn helpful(&mut self, addresses: &HashSet<&str>, now: Instant) {
@@ -200,10 +265,20 @@ impl Roster {
     }
 
     pub fn fail(&mut self, address: &str, now: Instant) {
-        if let Some(entry) = self.entry_mut(address)
-            && !entry.is_waiting()
-        {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.address == address && !entry.is_waiting())
+        else {
+            return;
+        };
+        let entry = &mut self.entries[index];
+
+        if !entry.dialable || self.banned_hosts.contains(&entry.host()) {
+            self.entries.remove(index);
+        } else {
             entry.lifecycle = Lifecycle::Waiting;
+            entry.inbound = false;
             entry.failures = entry.failures.saturating_add(1);
             entry.dial_at = now + backoff(entry.failures);
         }
@@ -235,9 +310,35 @@ impl Roster {
 
         if banned_now {
             self.entries.retain(|entry| entry.address != address);
+            self.distrusted_hosts
+                .extend(address.parse::<SocketAddr>().map(|address| address.ip()));
         }
 
         banned_now
+    }
+
+    pub fn penalise_incoming(&mut self, address: &str) -> Vec<String> {
+        let Ok(host) = address.parse::<SocketAddr>().map(|address| address.ip()) else {
+            return Vec::new();
+        };
+        let offences = self.host_offences.entry(host).or_default();
+        *offences = offences.saturating_add(1);
+
+        if *offences != MAX_BAD_PIECES {
+            return Vec::new();
+        }
+
+        self.banned_hosts.insert(host);
+        let dropped = self
+            .entries
+            .iter()
+            .filter(|entry| entry.inbound && entry.host() == host)
+            .map(|entry| entry.address.clone())
+            .collect();
+        self.entries
+            .retain(|entry| entry.host() != host || !(entry.inbound || entry.is_waiting()));
+
+        dropped
     }
 
     pub fn is_banned(&self, address: &str) -> bool {
@@ -1201,5 +1302,69 @@ mod tests {
             known(&roster),
             vec!["1.1.1.1:6881", "3.3.3.3:6881", "4.4.4.4:6881"]
         );
+    }
+
+    fn peer(address: &str) -> Peer {
+        peers(&[address])[0]
+    }
+
+    #[test]
+    fn an_incoming_peer_reuses_a_waiting_dial_entry_and_leaves_it_dialable() {
+        let now = Instant::now();
+        let mut roster = waiting(&["1.1.1.1:6881"], now);
+
+        assert!(roster.allows_incoming(peer("1.1.1.1:6881"), None));
+        roster.admit_incoming(peer("1.1.1.1:6881"), now);
+        assert!(!roster.allows_incoming(peer("1.1.1.1:6881"), None));
+        roster.fail("1.1.1.1:6881", now);
+
+        assert_eq!(
+            claimed(&mut roster, PLENTY, now + REDIAL_BASE_DELAY),
+            vec!["1.1.1.1:6881"]
+        );
+    }
+
+    #[test]
+    fn an_address_being_dialled_is_refused_as_incoming() {
+        let roster = dialling(&["1.1.1.1:6881"]);
+
+        assert!(!roster.allows_incoming(peer("1.1.1.1:6881"), None));
+        assert!(roster.allows_incoming(peer("1.1.1.1:6882"), None));
+    }
+
+    #[test]
+    fn incoming_entries_do_not_use_up_the_roster_cap() {
+        let now = Instant::now();
+        let mut roster = Roster::default();
+        (1..=5).for_each(|port| roster.admit_incoming(peer(&format!("2.2.2.2:{port}")), now));
+
+        assert_eq!(
+            roster.absorb(&peers(&["1.1.1.1:6881", "3.3.3.3:6881"]), 2, now),
+            2
+        );
+        assert_eq!(known(&roster).len(), 7);
+    }
+
+    #[test]
+    fn the_replaced_connection_does_not_count_against_the_caps() {
+        let now = Instant::now();
+        let mut roster = Roster::default();
+        (1..=MAX_INCOMING_PER_HOST)
+            .for_each(|port| roster.admit_incoming(peer(&format!("2.2.2.2:{port}")), now));
+
+        assert!(!roster.allows_incoming(peer("2.2.2.2:9"), None));
+        assert!(roster.allows_incoming(peer("2.2.2.2:9"), Some("2.2.2.2:1")));
+    }
+
+    #[test]
+    fn a_dial_that_completes_after_its_host_was_banned_is_dropped() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        (0..MAX_BAD_PIECES).for_each(|_| {
+            roster.penalise_incoming("1.1.1.1:50000");
+        });
+
+        assert!(!roster.connected("1.1.1.1:6881", now));
+        assert!(known(&roster).is_empty());
     }
 }

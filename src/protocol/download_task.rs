@@ -8,8 +8,10 @@ use super::{
     bencode::Bencode,
     bitfield::Bitfield,
     connection_manager::{ConnectionManager, Dialer, Swarm},
+    constants::DEFAULT_LISTEN_PORT,
     control::{SocketGuard, serve},
     hub::Hub,
+    listener::Incoming,
     magnet::{Magnet, TorrentSource},
     magnet_cache,
     piece_layout::PieceLayout,
@@ -574,11 +576,29 @@ impl RunningDownload {
         let lock = Arc::new(lock);
         let shutdown = socket.download_stop.subscribe();
         let outcome = match stage {
+            DownloadStage::Ready(session) if session.is_complete() => {
+                let incoming = Incoming::closed(DEFAULT_LISTEN_PORT);
+                session
+                    .run(progress_tx.clone(), shutdown, false, incoming)
+                    .await
+            }
             DownloadStage::Ready(session) => {
-                session.run(progress_tx.clone(), shutdown, false).await
+                let incoming = listen(&progress_tx).await;
+                session
+                    .run(progress_tx.clone(), shutdown, false, incoming)
+                    .await
             }
             DownloadStage::Resolving(session) => {
-                run_magnet(*session, &paths, &progress_tx, shutdown, Arc::clone(&lock)).await
+                let incoming = listen(&progress_tx).await;
+                run_magnet(
+                    *session,
+                    &paths,
+                    &progress_tx,
+                    shutdown,
+                    Arc::clone(&lock),
+                    incoming,
+                )
+                .await
             }
         };
         if outcome == Outcome::Stopped {
@@ -590,12 +610,19 @@ impl RunningDownload {
     }
 }
 
+async fn listen(progress_tx: &UnboundedSender<ProgressEvent>) -> Incoming {
+    let (incoming, event) = Incoming::open(DEFAULT_LISTEN_PORT).await;
+    let _ = progress_tx.send(event);
+    incoming
+}
+
 async fn run_magnet(
     metadata: MetadataSession,
     paths: &StatePaths,
     progress_tx: &UnboundedSender<ProgressEvent>,
     mut shutdown: watch::Receiver<bool>,
     lock: Arc<File>,
+    incoming: Incoming,
 ) -> Outcome {
     let MetadataSession {
         magnet,
@@ -617,6 +644,7 @@ async fn run_magnet(
             resolved = magnet_cache::resolve(
                 &magnet,
                 &paths.torrent,
+                incoming.port,
                 |received, total| {
                     let _ = progress_tx.send(ProgressEvent::MetadataProgress { received, total });
                 }
@@ -654,7 +682,11 @@ async fn run_magnet(
             .await
             .and_then(|result| result);
             match session {
-                Ok(Some(session)) => session.run(progress_tx.clone(), shutdown, true).await,
+                Ok(Some(session)) => {
+                    session
+                        .run(progress_tx.clone(), shutdown, true, incoming)
+                        .await
+                }
                 Ok(None) => finish_resolution(state, paths, progress_tx, Outcome::Stopped),
                 Err(error) => finish_resolution(state, paths, progress_tx, Outcome::Failed(error)),
             }
@@ -738,11 +770,16 @@ impl DownloadSession {
         ))
     }
 
+    fn is_complete(&self) -> bool {
+        self.have.count() == self.pieces.len()
+    }
+
     async fn run(
         self,
         progress_tx: UnboundedSender<ProgressEvent>,
         shutdown: watch::Receiver<bool>,
         is_magnet: bool,
+        incoming: Incoming,
     ) -> Outcome {
         let Self {
             torrent,
@@ -789,7 +826,7 @@ impl DownloadSession {
         let peer_id = format!("-RS0001-{}", nanoid!(12));
 
         let trackers = TrackerTiers::new(
-            TrackerRequest::from(info_hash, peer_id.clone(), 6881),
+            TrackerRequest::from(info_hash, peer_id.clone(), incoming.port),
             torrent.trackers,
         );
         let trackers = if is_magnet {
@@ -814,6 +851,9 @@ impl DownloadSession {
             recorder,
             shutdown,
         );
+        if let Some(listener) = incoming.socket {
+            manager.listen(listener);
+        }
         let outcome = manager.download().await;
         let transfer = manager.transfer();
         drop(manager);
@@ -948,7 +988,8 @@ mod tests {
             let (progress_tx, events) = tokio::sync::mpsc::unbounded_channel();
             let task = tokio::spawn(async move {
                 let _lock = _lock;
-                session.run(progress_tx, shutdown, false).await
+                let incoming = Incoming::closed(DEFAULT_LISTEN_PORT);
+                session.run(progress_tx, shutdown, false, incoming).await
             });
             Self {
                 dir,
@@ -1088,6 +1129,10 @@ mod tests {
         );
         running.stop_sender().send_replace(true);
         assert_eq!(running.run(tx).await, Outcome::Stopped);
+        assert!(matches!(
+            events.recv().await,
+            Some(ProgressEvent::Listening { .. })
+        ));
         assert!(matches!(
             events.recv().await,
             Some(ProgressEvent::Resolving { .. })

@@ -21,7 +21,8 @@ fn cli(home: &Path) -> Command {
         .env("HOME", home)
         .env("PATH", home)
         .env("XDG_CONFIG_HOME", "relative")
-        .env("TOKIO_WORKER_THREADS", "2");
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("TESSERA_LISTEN_ADDRESS", "127.0.0.1");
     cmd
 }
 

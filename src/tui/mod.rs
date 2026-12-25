@@ -81,6 +81,13 @@ pub enum ProgressEvent {
         piece_length: u64,
         output_path: String,
     },
+    Listening {
+        port: u16,
+        instead_of: Option<u16>,
+    },
+    NotListening {
+        reason: String,
+    },
     TrackerQuery,
     TrackerPeers {
         count: usize,
@@ -112,6 +119,19 @@ impl ProgressEvent {
         match self {
             Self::Resolving { name } => {
                 Some(format!("Resolving metadata for {}", visible_text(name)))
+            }
+            Self::Listening {
+                port,
+                instead_of: None,
+            } => Some(format!("Listening for peers on port {port}")),
+            Self::Listening {
+                port,
+                instead_of: Some(requested),
+            } => Some(format!(
+                "Port {requested} is busy, listening for peers on port {port} instead"
+            )),
+            Self::NotListening { reason } => {
+                Some(format!("Not listening for peers: {}", visible_text(reason)))
             }
             Self::TrackerQuery => Some("Contacting tracker".to_string()),
             Self::TrackerPeers { count } => Some(format!("Tracker returned {count} peers")),
@@ -167,6 +187,32 @@ mod tests {
         .unwrap();
 
         assert_eq!((row.download_rate, row.upload_rate), (0, 0));
+    }
+
+    #[test]
+    fn listening_logs_name_the_port_and_the_one_that_was_busy() {
+        let line = |instead_of| {
+            ProgressEvent::Listening {
+                port: 6882,
+                instead_of,
+            }
+            .log_line()
+            .unwrap()
+        };
+
+        assert_eq!(line(None), "Listening for peers on port 6882");
+        assert_eq!(
+            line(Some(6881)),
+            "Port 6881 is busy, listening for peers on port 6882 instead"
+        );
+        assert_eq!(
+            ProgressEvent::NotListening {
+                reason: "no\x1b".into()
+            }
+            .log_line()
+            .as_deref(),
+            Some("Not listening for peers: no")
+        );
     }
 
     #[test]

@@ -100,6 +100,7 @@ fn fixture_command(home: &Path, program: &str) -> Command {
         .env("HOME", home)
         .env("PATH", home)
         .env("TOKIO_WORKER_THREADS", "2")
+        .env("TESSERA_LISTEN_ADDRESS", "127.0.0.1")
         .kill_on_drop(true);
     command
 }

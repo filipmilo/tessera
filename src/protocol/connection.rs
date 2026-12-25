@@ -55,6 +55,7 @@ pub struct Share {
 pub struct Source {
     pub id: u64,
     pub address: String,
+    pub inbound: bool,
 }
 
 #[cfg(test)]
@@ -63,6 +64,7 @@ impl From<&str> for Source {
         Self {
             id: 0,
             address: address.to_string(),
+            inbound: false,
         }
     }
 }
@@ -559,6 +561,7 @@ impl Traffic {
 pub struct ConnectionHandle {
     pub address: String,
     pub id: u64,
+    pub inbound: bool,
     pub remote_id: Option<[u8; 20]>,
     pub admission: Option<oneshot::Sender<()>>,
     pub choked: bool,
@@ -580,6 +583,7 @@ impl ConnectionHandle {
         Self {
             address,
             id: 0,
+            inbound: false,
             remote_id: None,
             admission: None,
             choked: true,
@@ -747,6 +751,7 @@ async fn finished_load(loading: &mut Option<Loading>) -> Loaded {
 
 pub struct Connection<S = TcpStream> {
     id: u64,
+    inbound: bool,
     admission: Option<oneshot::Receiver<()>>,
     peer: Peer,
     reader: ReadHalf<S>,
@@ -818,8 +823,43 @@ impl Connection<TcpStream> {
         tracing::info!("Peer: {} -> Success", peer.address());
 
         Ok(Self::awaiting_admission(
-            peer, stream, layout, tx, share, theirs,
+            peer, stream, layout, tx, share, theirs, false,
         ))
+    }
+
+    pub async fn accept(
+        mut stream: TcpStream,
+        layout: PieceLayout,
+        info_hash: &[u8; 20],
+        peer_id: &[u8; 20],
+        peer: Peer,
+        tx: mpsc::Sender<ManagerMessage>,
+        share: Share,
+    ) -> std::io::Result<Option<(Self, ConnectionHandle)>> {
+        let theirs = timed_out(
+            HANDSHAKE_TIMEOUT,
+            async {
+                let mut bytes = [0; HANDSHAKE_LENGTH];
+                stream.read_exact(&mut bytes).await?;
+                let theirs = Handshake::parse(&bytes, info_hash)?;
+                stream
+                    .write_all(&Handshake::plain(*info_hash, *peer_id).encode())
+                    .await?;
+                Ok(theirs)
+            },
+            "handshake",
+        )
+        .await?;
+
+        if theirs.peer_id == *peer_id {
+            return Ok(None);
+        }
+
+        stream.set_nodelay(true)?;
+
+        Ok(Some(Self::awaiting_admission(
+            peer, stream, layout, tx, share, theirs, true,
+        )))
     }
 
     fn awaiting_admission(
@@ -829,12 +869,14 @@ impl Connection<TcpStream> {
         tx: mpsc::Sender<ManagerMessage>,
         share: Share,
         theirs: Handshake,
+        inbound: bool,
     ) -> (Self, ConnectionHandle) {
         let (instructions, rx) = mpsc::channel::<ConnectionMessage>(INSTRUCTION_CAPACITY);
         let (unchoke, unchoked) = watch::channel(false);
         let (admit, admission) = oneshot::channel();
         let mut connection = Connection::over(peer, stream, layout, tx, rx, share, unchoked);
         connection.admission = Some(admission);
+        connection.inbound = inbound;
         let handle = ConnectionHandle {
             remote_id: Some(theirs.peer_id),
             admission: Some(admit),
@@ -859,6 +901,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
         Self {
             id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            inbound: false,
             admission: None,
             peer,
             reader,
@@ -896,6 +939,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     ) -> ConnectionHandle {
         ConnectionHandle {
             id: self.id,
+            inbound: self.inbound,
             choked: self.choked,
             pending_bytes: self.pending_bytes.clone(),
             receiving: self.receiving.clone(),
@@ -909,13 +953,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         Source {
             id: self.id,
             address: self.peer.address(),
+            inbound: self.inbound,
+        }
+    }
+
+    pub async fn admitted(&mut self) -> bool {
+        match self.admission.take() {
+            Some(admission) => admission.await.is_ok(),
+            None => true,
         }
     }
 
     pub async fn serve(&mut self) {
-        if let Some(admission) = self.admission.take()
-            && admission.await.is_err()
-        {
+        if !self.admitted().await {
             return;
         }
 
