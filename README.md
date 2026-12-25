@@ -422,7 +422,7 @@ When all 50 slots are taken and another address is ready to be dialled, Tessera 
 
 While seeding, Tessera disconnects peers that already have every piece and does not dial them again during that run.
 
-While fewer than 20 of the peers it dialled are connected, Tessera asks the tracker for more before the next regular announce. These requests are at least 60 seconds apart. The gap doubles towards the tracker's own interval while requests fail or list no new address, and drops back to 60 seconds when a new one appears.
+While downloading with fewer than 20 dialled peers connected, or fewer than the slots that incoming peers leave free, Tessera asks the tracker for more before the next regular announce. A seeding job announces only at the tracker's interval. These requests are at least 60 seconds apart. The gap doubles towards the tracker's own interval while requests fail or list no new address, and drops back to 60 seconds when a new one appears.
 
 HTTP trackers can return IPv4 and IPv6 peers in compact or dictionary form. Entries that give a host name instead of an IP address are skipped.
 

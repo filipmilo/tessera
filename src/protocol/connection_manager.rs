@@ -460,8 +460,17 @@ impl ConnectionManager {
             .count()
     }
 
+    fn incoming_peers(&self) -> usize {
+        self.connections
+            .values()
+            .filter(|conn| conn.is_alive() && conn.inbound)
+            .count()
+    }
+
     fn request_peers_if_short(&self) {
-        if self.dialled_peers() < PEER_FLOOR {
+        let room_for_dials = TARGET_LIVE_PEERS - self.incoming_peers().min(TARGET_LIVE_PEERS);
+
+        if !self.seeding && self.dialled_peers() < PEER_FLOOR.min(room_for_dials) {
             let _ = self.announce_tx.try_send(());
         }
     }
@@ -4071,6 +4080,48 @@ mod tests {
             .iter()
             .map(Peer::address)
             .collect()
+    }
+
+    fn asks_for_peers(manager: &mut ConnectionManager) -> bool {
+        let (announce_tx, mut announce_rx) = mpsc::channel(1);
+        manager.announce_tx = announce_tx;
+        manager.request_peers_if_short();
+        announce_rx.try_recv().is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_seeder_leaves_announcing_to_the_interval_of_the_tracker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        assert!(asks_for_peers(&mut manager));
+
+        manager.seeding = true;
+
+        assert!(!asks_for_peers(&mut manager));
+    }
+
+    #[tokio::test]
+    async fn a_download_with_every_slot_taken_is_not_short_of_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let _incoming = (0..MAX_INCOMING_PEERS)
+            .map(|host| {
+                let address = format!("198.51.100.{host}:6881");
+                arrive(&mut manager, &address, 1 + host as u8)
+            })
+            .collect::<Vec<_>>();
+        assert!(asks_for_peers(&mut manager));
+
+        let _dialled = (MAX_INCOMING_PEERS..TARGET_LIVE_PEERS)
+            .map(|host| {
+                let address = format!("198.51.100.{host}:6881");
+                dial(&mut manager, &address);
+                answered(&mut manager, &address, 1 + host as u8)
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(manager.connections.len(), TARGET_LIVE_PEERS);
+        assert!(!asks_for_peers(&mut manager));
     }
 
     #[tokio::test]
