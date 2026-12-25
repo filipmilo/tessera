@@ -66,7 +66,11 @@ The dashboard shows the piece number under `IN FLIGHT` and the bytes received fo
 
 To stop a download from another terminal, use a name or hash prefix from `status`, for example `tessera stop debian --state-dir "$STATE"`. The worker must support stop requests. Resume by repeating the download command with the same destination and state directory.
 
-Tessera accepts incoming peer connections on port 6881. If that port is busy it tries 6881 to 6889 and then any free port, and it reports the one in use. Pass `--port` to ask for a different one. Set `TESSERA_LISTEN_ADDRESS` to an IP address to listen on that address only.
+Foreground headless logs go to stdout by default. TUI and detached downloads default to `tessera.log` in the state directory. Use `--log-file` to choose a different path.
+
+If you used a development build before the rename, pass `--state-dir` with your previous state directory to reuse those checkpoints. Keep each torrent’s output separate.
+
+To resume, rerun `download` with the same torrent, destination and state directory. The client reuses compatible saved pieces, checks the files if saved progress cannot be trusted, and verifies newly downloaded pieces. Pass `--recheck` to verify existing data against the piece hashes, for example after editing or replacing files. Only one download process can hold a torrent's lock in a given state directory.
 
 ### Seed
 
@@ -88,13 +92,9 @@ The choking policy is a simple placeholder. At most four interested peers are un
 
 ### Let peers connect to you
 
+Tessera accepts incoming peer connections on port 6881. If that port is busy it tries 6881 to 6889 and then any free port, and it reports the one in use. Pass `--port` to ask for a different one. Set `TESSERA_LISTEN_ADDRESS` to an IP address to listen on that address only.
+
 Peers can only connect to you if they can reach your listening port. Behind a router, forward that TCP port to the machine running Tessera, using the same port number on both sides, and allow it through any firewall. Tessera announces the port it listens on and does not set up forwarding with UPnP or NAT-PMP. Give each download that runs at the same time its own `--port` and forwarding rule. Without forwarding, Tessera can still exchange data over the connections it opens itself.
-
-Foreground headless logs go to stdout by default. TUI and detached downloads default to `tessera.log` in the state directory. Use `--log-file` to choose a different path.
-
-If you used a development build before the rename, pass `--state-dir` with your previous state directory to reuse those checkpoints. Keep each torrent’s output separate.
-
-To resume, rerun `download` with the same torrent, destination and state directory. The client reuses compatible saved pieces, checks the files if saved progress cannot be trusted, and verifies newly downloaded pieces. Pass `--recheck` to verify existing data against the piece hashes, for example after editing or replacing files. Only one download process can hold a torrent's lock in a given state directory.
 
 ### Download from a magnet link
 
