@@ -856,7 +856,7 @@ impl DownloadSession {
                 }
                 outcome
             }
-            Err(reason) => finish(&mut recorder, Outcome::Failed(reason)),
+            Err(failure) => finish(&mut recorder, Outcome::Failed(failure.reason)),
         }
     }
 }

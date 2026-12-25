@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use reqwest::Url;
+use reqwest::{StatusCode, Url};
 
 use super::{
     bencode::{Bencode, BencodeState, BencodedDictionary},
@@ -206,6 +206,23 @@ pub enum TrackerError {
 }
 
 impl TrackerError {
+    pub(super) fn is_transient_status(status: StatusCode) -> bool {
+        status.is_server_error()
+            || matches!(
+                status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+            )
+    }
+
+    pub(super) fn from_status(status: StatusCode) -> Self {
+        let reason = format!("HTTP {status}");
+        if Self::is_transient_status(status) {
+            Self::Unreachable(reason)
+        } else {
+            Self::Refused(reason)
+        }
+    }
+
     pub fn describe(self, url: &Url) -> String {
         let host = url.host_str().unwrap_or_default();
         let port = url
@@ -317,7 +334,11 @@ impl TrackerRequest {
             return udp::announce(self, url).await;
         }
 
-        Self::read_http_response(reqwest::get(self.announce_url(url)).await?).await
+        let response = reqwest::get(self.announce_url(url)).await?;
+        if TrackerError::is_transient_status(response.status()) {
+            return Err(TrackerError::from_status(response.status()));
+        }
+        Self::read_http_response(response).await
     }
 
     pub(super) async fn fetch_udp_from(

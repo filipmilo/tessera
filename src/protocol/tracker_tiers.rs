@@ -18,6 +18,12 @@ struct Roster {
     joined: HashSet<Url>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnounceFailure {
+    pub reason: String,
+    pub is_definitive: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct TrackerTiers {
     request: TrackerRequest,
@@ -71,7 +77,11 @@ impl TrackerTiers {
         }
     }
 
-    async fn announce_to(&self, url: &Url, transfer: Transfer) -> Result<PeerInfo, String> {
+    async fn announce_to(
+        &self,
+        url: &Url,
+        transfer: Transfer,
+    ) -> Result<PeerInfo, AnnounceFailure> {
         let is_joining = self.roster().joined.insert(url.clone());
         let current = self.request.with_transfer(transfer);
         let request = if is_joining {
@@ -83,7 +93,10 @@ impl TrackerTiers {
         let result = tokio::time::timeout(TRACKER_TIMEOUT, request.fetch_peer_info(url))
             .await
             .unwrap_or_else(|_| Err(TrackerError::Unreachable("timed out".into())))
-            .map_err(|error| error.describe(url));
+            .map_err(|error| AnnounceFailure {
+                is_definitive: matches!(error, TrackerError::Refused(_)),
+                reason: error.describe(url),
+            });
 
         if is_joining && result.is_err() {
             self.roster().joined.remove(url);
@@ -92,9 +105,10 @@ impl TrackerTiers {
         result
     }
 
-    pub async fn announce(&self, transfer: Transfer) -> Result<PeerInfo, String> {
+    pub async fn announce(&self, transfer: Transfer) -> Result<PeerInfo, AnnounceFailure> {
         let candidates = self.roster().tiers.concat();
         let mut reasons = Vec::new();
+        let mut is_definitive = true;
         let mut empty_response: Option<PeerInfo> = None;
 
         for url in candidates {
@@ -111,22 +125,24 @@ impl TrackerTiers {
                     self.promote(&url);
                     return Ok(peer_info);
                 }
-                Err(reason) => {
-                    tracing::info!("Announce failed: {reason}");
-                    if !reasons.contains(&reason) {
-                        reasons.push(reason);
+                Err(failure) => {
+                    tracing::info!("Announce failed: {}", failure.reason);
+                    is_definitive &= failure.is_definitive;
+                    if !reasons.contains(&failure.reason) {
+                        reasons.push(failure.reason);
                     }
                 }
             }
         }
 
-        empty_response.ok_or_else(|| {
-            if reasons.is_empty() {
+        empty_response.ok_or_else(|| AnnounceFailure {
+            reason: if reasons.is_empty() {
                 "the torrent lists no supported tracker (HTTP, HTTPS or UDP with a port)"
                     .to_string()
             } else {
                 reasons.join("; ")
-            }
+            },
+            is_definitive,
         })
     }
 
@@ -352,7 +368,7 @@ mod tests {
         let trackers = tiers(vec![vec![&url]]);
         let server = tokio::spawn(async move { answer_udp(&socket, 3, b"denied").await });
 
-        let error = trackers.announce(FRESH).await.unwrap_err();
+        let error = trackers.announce(FRESH).await.unwrap_err().reason;
         assert!(error.contains("denied"), "{error}");
         assert!(!error.contains("secret"), "{error}");
         assert!(trackers.roster().joined.is_empty());
@@ -364,7 +380,11 @@ mod tests {
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = silent.local_addr().unwrap();
         let url = format!("udp://{address}/secret/announce");
-        let error = tiers(vec![vec![&url]]).announce(FRESH).await.unwrap_err();
+        let error = tiers(vec![vec![&url]])
+            .announce(FRESH)
+            .await
+            .unwrap_err()
+            .reason;
 
         assert!(error.contains("timed out"), "{error}");
         assert!(error.contains(&address.to_string()), "{error}");
@@ -374,7 +394,11 @@ mod tests {
     #[tokio::test]
     async fn connection_errors_include_the_endpoint_and_cause_without_secrets() {
         let url = "http://user:password@127.0.0.1:1/private-key/announce?passkey=secret";
-        let error = tiers(vec![vec![url]]).announce(FRESH).await.unwrap_err();
+        let error = tiers(vec![vec![url]])
+            .announce(FRESH)
+            .await
+            .unwrap_err()
+            .reason;
 
         assert!(error.contains("127.0.0.1:1"), "{error}");
         assert!(error.to_lowercase().contains("refused"), "{error}");
@@ -562,7 +586,11 @@ mod tests {
         let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/announce", silent.local_addr().unwrap());
 
-        let error = tiers(vec![vec![&url]]).announce(FRESH).await.unwrap_err();
+        let error = tiers(vec![vec![&url]])
+            .announce(FRESH)
+            .await
+            .unwrap_err()
+            .reason;
 
         assert!(error.contains("timed out"), "{error}");
     }
@@ -576,7 +604,7 @@ mod tests {
             vec!["http://127.0.0.1:1/announce"],
         ]);
 
-        let error = trackers.announce(FRESH).await.unwrap_err();
+        let error = trackers.announce(FRESH).await.unwrap_err().reason;
 
         assert_eq!(error.matches("banned").count(), 1, "{error}");
         assert!(error.contains("could not reach the tracker"), "{error}");
@@ -587,9 +615,41 @@ mod tests {
         let error = tiers(vec![vec!["ws://tracker:80/announce"]])
             .announce(FRESH)
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .reason;
 
         assert!(error.contains("no supported tracker"), "{error}");
+    }
+
+    async fn is_definitive(urls: Vec<&str>) -> bool {
+        tiers(vec![urls])
+            .announce(FRESH)
+            .await
+            .unwrap_err()
+            .is_definitive
+    }
+
+    #[tokio::test]
+    async fn only_refusals_from_every_tracker_are_definitive() {
+        let refusing = FakeTracker::start(REFUSED).await;
+        let also_refusing = FakeTracker::start(REFUSED).await;
+        let malformed = FakeTracker::start(NO_USABLE_DICTIONARY).await;
+        let unreachable = "http://127.0.0.1:1/announce";
+
+        assert!(is_definitive(vec![&refusing.url]).await);
+        assert!(is_definitive(vec![&refusing.url, &also_refusing.url]).await);
+        assert!(is_definitive(vec!["ws://tracker:80/announce"]).await);
+        assert!(!is_definitive(vec![&refusing.url, unreachable]).await);
+        assert!(!is_definitive(vec![unreachable, &refusing.url]).await);
+        assert!(!is_definitive(vec![&refusing.url, &malformed.url]).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_is_transient() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/announce", silent.local_addr().unwrap());
+
+        assert!(!is_definitive(vec![&url]).await);
     }
 
     #[tokio::test]

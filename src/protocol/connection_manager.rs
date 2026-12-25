@@ -30,7 +30,7 @@ use super::{
     state::{Live, STATE_WRITE_INTERVAL, StateRecorder, Status},
     storage::Storage,
     tracker::{Peer, PeerInfo, Transfer},
-    tracker_tiers::TrackerTiers,
+    tracker_tiers::{AnnounceFailure, TrackerTiers},
     utils::{hex, sha1},
 };
 
@@ -225,7 +225,7 @@ impl ConnectionManager {
     // new ones -- and never sooner than MIN_ANNOUNCE_GAP, so a burst of deaths
     // cannot become a burst of announces.
     async fn replenish(
-        announce: impl AsyncFn(Transfer) -> Result<PeerInfo, String>,
+        announce: impl AsyncFn(Transfer) -> Result<PeerInfo, AnnounceFailure>,
         transfer: watch::Receiver<Transfer>,
         mut interval: Duration,
         mut wake: mpsc::Receiver<()>,
@@ -262,10 +262,14 @@ impl ConnectionManager {
                     listed = current;
                     info.peers
                 }
-                Err(reason) => {
+                Err(failure) => {
                     announced_at = started_at;
                     gap = widened_gap(gap, interval);
-                    tracing::info!("Re-announce failed: {reason}");
+                    tracing::info!(
+                        definitive = failure.is_definitive,
+                        "Re-announce failed: {}",
+                        failure.reason
+                    );
                     continue;
                 }
             };
@@ -876,6 +880,10 @@ mod tests {
             let _ = called.send(time::Instant::now());
             reply(answered.fetch_add(1, Ordering::Relaxed))
                 .map(|peers| PeerInfo { interval, peers })
+                .map_err(|reason| AnnounceFailure {
+                    reason,
+                    is_definitive: false,
+                })
         };
         let mut previous = time::Instant::now();
         let replenisher = tokio::spawn(ConnectionManager::replenish(
