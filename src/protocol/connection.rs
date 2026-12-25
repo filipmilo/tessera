@@ -16,9 +16,10 @@ use super::{
     bitfield::Bitfield,
     connection_manager::ManagerMessage,
     constants::{
-        BLOCK_IDLE_TIMEOUT, CONNECT_TIMEOUT, HANDSHAKE_MESSAGE, HANDSHAKE_TIMEOUT,
-        INSTRUCTION_CAPACITY, KEEPALIVE_INTERVAL, MAX_OUTBOUND_REQUESTS, MAX_QUEUED_PIECES,
-        PEER_INACTIVITY_TIMEOUT, QUEUE_LOW_BLOCKS, QUEUE_TARGET_BYTES, REQUEST_BLOCK_SIZE,
+        BLOCK_IDLE_GRACE, BLOCK_IDLE_TIMEOUT, CONNECT_TIMEOUT, HANDSHAKE_MESSAGE,
+        HANDSHAKE_TIMEOUT, INSTRUCTION_CAPACITY, KEEPALIVE_INTERVAL, MAX_OUTBOUND_REQUESTS,
+        MAX_QUEUED_PIECES, PEER_INACTIVITY_TIMEOUT, QUEUE_LOW_BLOCKS, QUEUE_TARGET_BYTES,
+        REQUEST_BLOCK_SIZE,
     },
     piece_layout::PieceLayout,
     tracker::Peer,
@@ -29,6 +30,7 @@ const LENGTH_PREFIX: usize = 4;
 const PIECE_FRAME_OVERHEAD: usize = 9;
 const MINIMUM_FRAME_LIMIT: usize = 32 * 1024;
 const READ_BUFFER_CAPACITY: usize = 64 * 1024;
+const STOPPED_DELIVERING: &str = "stopped delivering requested blocks";
 
 fn invalid_data(reason: String) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
@@ -547,18 +549,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     if self.handle(message?, &mut activity).await?.is_break() {
                         return Ok(());
                     }
+                    if self.talks_without_delivering(&activity) {
+                        return Err(unresponsive(STOPPED_DELIVERING));
+                    }
                 }
                 _ = tokio::time::sleep_until(activity.last_write + KEEPALIVE_INTERVAL) => {
                     self.write_batch(&[Messages::keepalive()], &mut activity).await?;
                 }
                 _ = tokio::time::sleep_until(activity.last_progress + BLOCK_IDLE_TIMEOUT), if !self.in_flight_requests.is_empty() => {
-                    return Err(unresponsive("stopped delivering requested blocks"));
+                    return Err(unresponsive(STOPPED_DELIVERING));
                 }
                 _ = tokio::time::sleep_until(activity.last_received + PEER_INACTIVITY_TIMEOUT) => {
                     return Err(unresponsive("sent nothing for too long"));
                 }
             }
         }
+    }
+
+    fn talks_without_delivering(&self, activity: &Activity) -> bool {
+        !self.in_flight_requests.is_empty()
+            && activity.last_progress.elapsed() > BLOCK_IDLE_TIMEOUT + BLOCK_IDLE_GRACE
     }
 
     async fn report(
@@ -817,9 +827,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::poll_fn, pin::pin, task::Poll};
+    use std::{
+        future::poll_fn,
+        pin::{Pin, pin},
+        task::{Context, Poll},
+    };
 
-    use tokio::net::TcpListener;
+    use tokio::{io::ReadBuf, net::TcpListener};
 
     use super::*;
 
@@ -1883,6 +1897,66 @@ mod tests {
 
         assert_disconnected_once_after(&mut manager, requested_at, BLOCK_IDLE_TIMEOUT + seconds(5))
             .await;
+    }
+
+    struct Chatter {
+        hangs_up_at: Instant,
+    }
+
+    impl AsyncRead for Chatter {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let _ = pin!(tokio::time::advance(seconds(1))).poll(context);
+
+            if Instant::now() < self.hangs_up_at {
+                buffer.put_slice(&Messages::keepalive().to_bytes());
+            }
+
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Chatter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_never_stops_talking_still_has_to_deliver() {
+        let requested_at = Instant::now();
+        let (instructions, mut manager) = serve_over(
+            ragged(),
+            Chatter {
+                hangs_up_at: requested_at + seconds(600),
+            },
+        );
+        instructions
+            .send(ConnectionMessage::PieceRequest(0))
+            .await
+            .unwrap();
+
+        assert_disconnected_once_after(
+            &mut manager,
+            requested_at,
+            BLOCK_IDLE_TIMEOUT + BLOCK_IDLE_GRACE + seconds(1),
+        )
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
