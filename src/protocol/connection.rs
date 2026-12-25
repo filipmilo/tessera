@@ -412,7 +412,6 @@ pub struct Connection<S = TcpStream> {
     tx: mpsc::Sender<ManagerMessage>,
 
     rx: mpsc::Receiver<ConnectionMessage>,
-    conn_tx: mpsc::Sender<ConnectionMessage>,
 
     // NOTE: Should only be a chain of Messages::Request type
     download_pipeline: VecDeque<Messages>,
@@ -432,7 +431,7 @@ impl Connection<TcpStream> {
         raw_peer_id: &[u8],
         peer: Peer,
         tx: mpsc::Sender<ManagerMessage>,
-    ) -> std::io::Result<Self> {
+    ) -> std::io::Result<(Self, ConnectionHandle)> {
         let mut stream = timed_out(
             CONNECT_TIMEOUT,
             TcpStream::connect(peer.socket_address()),
@@ -465,13 +464,12 @@ impl Connection<TcpStream> {
 
         tracing::info!("Peer: {} -> Success", peer.address());
 
-        let (conn_tx, rx) = mpsc::channel::<ConnectionMessage>(INSTRUCTION_CAPACITY);
+        let (instructions, rx) = mpsc::channel::<ConnectionMessage>(INSTRUCTION_CAPACITY);
 
-        Ok(Connection {
+        let connection = Connection {
             frames: FrameReader::new(layout.piece_count()),
             layout,
             tx,
-            conn_tx,
             rx,
             stream,
             peer,
@@ -484,12 +482,15 @@ impl Connection<TcpStream> {
             receiving: ReceivingPiece::default(),
             refused: false,
             stocked: false,
-        })
+        };
+        let handle = connection.handle_sending_to(instructions);
+
+        Ok((connection, handle))
     }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
-    pub fn create_handle(&self) -> ConnectionHandle {
+    fn handle_sending_to(&self, instructions: mpsc::Sender<ConnectionMessage>) -> ConnectionHandle {
         ConnectionHandle {
             address: self.peer.address(),
             choked: self.choked,
@@ -498,7 +499,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             receiving: self.receiving.clone(),
             available_pieces: Bitfield::new(self.layout.piece_count()),
 
-            tx: self.conn_tx.clone(),
+            tx: instructions,
         }
     }
 
@@ -532,7 +533,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
             tokio::select! {
                 biased;
-                Some(instruction) = self.rx.recv() => {
+                instruction = self.rx.recv() => {
+                    let Some(instruction) = instruction else {
+                        return Ok(());
+                    };
                     self.follow(instruction, &mut activity).await?;
                 }
                 message = self.frames.next_message(&mut self.stream) => {
@@ -817,7 +821,12 @@ mod tests {
 
     use super::*;
 
-    async fn idle_connection() -> (Connection, TcpStream, mpsc::Receiver<ManagerMessage>) {
+    async fn idle_connection() -> (
+        Connection,
+        mpsc::Sender<ConnectionMessage>,
+        TcpStream,
+        mpsc::Receiver<ManagerMessage>,
+    ) {
         connection_with(PieceLayout::new(
             REQUEST_BLOCK_SIZE as u64,
             REQUEST_BLOCK_SIZE as u64,
@@ -827,24 +836,33 @@ mod tests {
 
     async fn connection_with(
         layout: PieceLayout,
-    ) -> (Connection, TcpStream, mpsc::Receiver<ManagerMessage>) {
+    ) -> (
+        Connection,
+        mpsc::Sender<ConnectionMessage>,
+        TcpStream,
+        mpsc::Receiver<ManagerMessage>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
 
         let stream = TcpStream::connect(address).await.unwrap();
         let (peer_side, _) = listener.accept().await.unwrap();
 
-        let (connection, manager_rx) = connection_over(layout, stream);
+        let (connection, instructions, manager_rx) = connection_over(layout, stream);
 
-        (connection, peer_side, manager_rx)
+        (connection, instructions, peer_side, manager_rx)
     }
 
     fn connection_over<S>(
         layout: PieceLayout,
         stream: S,
-    ) -> (Connection<S>, mpsc::Receiver<ManagerMessage>) {
+    ) -> (
+        Connection<S>,
+        mpsc::Sender<ConnectionMessage>,
+        mpsc::Receiver<ManagerMessage>,
+    ) {
         let (tx, manager_rx) = mpsc::channel(32);
-        let (conn_tx, rx) = mpsc::channel(32);
+        let (instructions, rx) = mpsc::channel(32);
 
         let connection = Connection {
             peer: Peer::from(std::net::SocketAddr::from(([127, 0, 0, 1], 6881))),
@@ -855,7 +873,6 @@ mod tests {
             layout,
             tx,
             rx,
-            conn_tx,
             download_pipeline: VecDeque::new(),
             in_flight_requests: vec![],
             in_progress: HashMap::new(),
@@ -865,7 +882,7 @@ mod tests {
             stocked: false,
         };
 
-        (connection, manager_rx)
+        (connection, instructions, manager_rx)
     }
 
     #[test]
@@ -963,9 +980,13 @@ mod tests {
         layout: PieceLayout,
         index: u32,
         bytes: usize,
-    ) -> (Vec<u8>, TcpStream, mpsc::Receiver<ManagerMessage>) {
-        let (mut connection, mut peer, manager_rx) = connection_with(layout).await;
-        let instructions = connection.conn_tx.clone();
+    ) -> (
+        Vec<u8>,
+        mpsc::Sender<ConnectionMessage>,
+        TcpStream,
+        mpsc::Receiver<ManagerMessage>,
+    ) {
+        let (mut connection, instructions, mut peer, manager_rx) = connection_with(layout).await;
 
         tokio::spawn(async move { connection.serve().await });
 
@@ -977,7 +998,7 @@ mod tests {
         let mut received = vec![0u8; bytes];
         peer.read_exact(&mut received).await.unwrap();
 
-        (received, peer, manager_rx)
+        (received, instructions, peer, manager_rx)
     }
 
     // `(index, begin, length)` of every request in a captured byte stream,
@@ -1006,7 +1027,7 @@ mod tests {
     #[tokio::test]
     async fn a_peer_can_fill_a_half_megabyte_window_before_the_first_reply() {
         let layout = PieceLayout::new(16 << 20, 16 << 20);
-        let (bytes, _peer, _rx) = tokio::time::timeout(
+        let (bytes, _instructions, _peer, _rx) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             request_and_read(layout, 0, 5 + 32 * 17),
         )
@@ -1019,7 +1040,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn outstanding_requests_expire_even_if_the_peer_sends_keepalives() {
-        let (_, mut peer, mut manager) = request_and_read(ragged(), 1, 5 + 17).await;
+        let (_, _instructions, mut peer, mut manager) = request_and_read(ragged(), 1, 5 + 17).await;
         tokio::time::advance(std::time::Duration::from_secs(55)).await;
         peer.write_all(&Messages::KeepAlive.to_bytes())
             .await
@@ -1032,8 +1053,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_completed_piece_waits_for_a_busy_manager() {
-        let (mut connection, mut peer, mut manager) = idle_connection().await;
-        let instructions = connection.conn_tx.clone();
+        let (mut connection, instructions, mut peer, mut manager) = idle_connection().await;
         for _ in 0..connection.tx.max_capacity() {
             connection
                 .tx
@@ -1067,7 +1087,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_piece_is_asked_for_in_whole_blocks() {
         // interested(5) + two requests(17 each)
-        let (bytes, _peer, _rx) = request_and_read(ragged(), 0, 5 + 17 + 17).await;
+        let (bytes, _instructions, _peer, _rx) = request_and_read(ragged(), 0, 5 + 17 + 17).await;
 
         let block = REQUEST_BLOCK_SIZE as u32;
 
@@ -1079,7 +1099,7 @@ mod tests {
     // The extra request runs past the end of the file and is never answered.
     #[tokio::test(start_paused = true)]
     async fn the_short_final_piece_is_asked_for_exactly_once_and_truncated() {
-        let (bytes, mut peer, _rx) = request_and_read(ragged(), 1, 5 + 17).await;
+        let (bytes, _instructions, mut peer, _rx) = request_and_read(ragged(), 1, 5 + 17).await;
 
         assert_eq!(requests_in(&bytes), vec![(1, 0, 8192)]);
 
@@ -1092,8 +1112,8 @@ mod tests {
 
     #[tokio::test]
     async fn only_requested_blocks_of_the_right_length_count_toward_speed() {
-        let (mut connection, mut peer, mut manager) = connection_with(ragged()).await;
-        let handle = connection.create_handle();
+        let (mut connection, instructions, mut peer, mut manager) = connection_with(ragged()).await;
+        let handle = connection.handle_sending_to(instructions);
         tokio::spawn(async move { connection.serve().await });
         handle
             .tx
@@ -1125,7 +1145,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_short_final_piece_completes_from_its_single_block() {
-        let (_bytes, mut peer, mut manager_rx) = request_and_read(ragged(), 1, 5 + 17).await;
+        let (_bytes, _instructions, mut peer, mut manager_rx) =
+            request_and_read(ragged(), 1, 5 + 17).await;
 
         peer.write_all(&Messages::Piece(1, 0, vec![0xAB; 8192]).to_bytes())
             .await
@@ -1145,7 +1166,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_peer_that_announces_pieces_is_told_we_are_interested() {
-        let (mut connection, mut peer, _manager_rx) = idle_connection().await;
+        let (mut connection, _instructions, mut peer, _manager_rx) = idle_connection().await;
 
         tokio::spawn(async move { connection.serve().await });
 
@@ -1163,7 +1184,7 @@ mod tests {
     // keep-alive arriving first proves no `interested` was written before it.
     #[tokio::test(start_paused = true)]
     async fn a_peer_holding_nothing_is_not_told_we_are_interested() {
-        let (mut connection, mut peer, _manager_rx) = idle_connection().await;
+        let (mut connection, _instructions, mut peer, _manager_rx) = idle_connection().await;
 
         tokio::spawn(async move { connection.serve().await });
 
@@ -1179,7 +1200,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_bitfield_reaches_the_manager_without_bits_beyond_the_torrent() {
-        let (mut connection, mut peer, mut manager_rx) = idle_connection().await;
+        let (mut connection, _instructions, mut peer, mut manager_rx) = idle_connection().await;
         let piece_count = connection.layout.piece_count();
 
         tokio::spawn(async move { connection.serve().await });
@@ -1199,8 +1220,7 @@ mod tests {
 
     #[tokio::test]
     async fn interest_is_declared_once_however_many_pieces_are_announced() {
-        let (mut connection, mut peer, _manager_rx) = idle_connection().await;
-        let instructions = connection.conn_tx.clone();
+        let (mut connection, instructions, mut peer, _manager_rx) = idle_connection().await;
 
         tokio::spawn(async move { connection.serve().await });
 
@@ -1228,7 +1248,7 @@ mod tests {
     // asserting a keep-alive *arrives* proves nothing. Assert when it arrives.
     #[tokio::test(start_paused = true)]
     async fn an_idle_connection_is_kept_alive_after_exactly_one_interval() {
-        let (mut connection, mut peer, _manager_rx) = idle_connection().await;
+        let (mut connection, _instructions, mut peer, _manager_rx) = idle_connection().await;
         let opened_at = Instant::now();
 
         tokio::spawn(async move { connection.serve().await });
@@ -1242,8 +1262,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_request_postpones_the_next_keep_alive_by_a_full_interval() {
-        let (mut connection, mut peer, _manager_rx) = idle_connection().await;
-        let instructions = connection.conn_tx.clone();
+        let (mut connection, instructions, mut peer, _manager_rx) = idle_connection().await;
 
         tokio::spawn(async move { connection.serve().await });
 
@@ -1287,8 +1306,7 @@ mod tests {
         mpsc::Sender<ConnectionMessage>,
         mpsc::Receiver<ManagerMessage>,
     ) {
-        let (mut connection, peer, manager_rx) = connection_with(layout).await;
-        let instructions = connection.conn_tx.clone();
+        let (mut connection, instructions, peer, manager_rx) = connection_with(layout).await;
 
         tokio::spawn(async move { connection.serve().await });
 
@@ -1353,8 +1371,7 @@ mod tests {
     async fn a_piece_request_can_interleave_with_a_fragmented_have() {
         let have = Messages::Have(0).to_bytes();
         for split in [2, 6] {
-            let (mut connection, mut peer, mut manager) = idle_connection().await;
-            let instructions = connection.conn_tx.clone();
+            let (mut connection, instructions, mut peer, mut manager) = idle_connection().await;
             peer.write_all(&have[..split]).await.unwrap();
             connection.stream.readable().await.unwrap();
 
@@ -1618,8 +1635,7 @@ mod tests {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut connection, manager_rx) = connection_over(layout, stream);
-        let instructions = connection.conn_tx.clone();
+        let (mut connection, instructions, manager_rx) = connection_over(layout, stream);
 
         tokio::spawn(async move { connection.serve().await });
 
@@ -1668,6 +1684,19 @@ mod tests {
             let block = Messages::Piece(index, begin, vec![7; REQUEST_BLOCK_SIZE]);
             peer.write_all(&block.to_bytes()).await.unwrap();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_handle_closes_the_socket_without_reporting_a_disconnect() {
+        let (stream, mut peer) = tokio::io::duplex(PIPE_CAPACITY);
+        let opened_at = Instant::now();
+        let (instructions, mut manager) = serve_over(ragged(), stream);
+
+        drop(instructions);
+
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+        assert!(manager.recv().await.is_none());
+        assert_eq!(opened_at.elapsed(), std::time::Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1774,8 +1803,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn data_waiting_behind_a_busy_manager_is_read_before_any_timeout() {
         let (stream, mut peer) = tokio::io::duplex(PIPE_CAPACITY);
-        let (mut connection, mut manager) = connection_over(two_pieces_of_two_blocks(), stream);
-        let instructions = connection.conn_tx.clone();
+        let (mut connection, instructions, mut manager) =
+            connection_over(two_pieces_of_two_blocks(), stream);
         fill_manager_queue(&connection);
         tokio::spawn(async move { connection.serve().await });
         for piece in [0, 1] {
@@ -1798,8 +1827,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_busy_manager_leaves_the_peer_a_fresh_window() {
         let (stream, mut peer) = tokio::io::duplex(PIPE_CAPACITY);
-        let (mut connection, mut manager) = connection_over(two_pieces_of_two_blocks(), stream);
-        let instructions = connection.conn_tx.clone();
+        let (mut connection, instructions, mut manager) =
+            connection_over(two_pieces_of_two_blocks(), stream);
         fill_manager_queue(&connection);
         tokio::spawn(async move { connection.serve().await });
         instructions
@@ -1820,8 +1849,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_busy_manager_only_extends_the_deadline_by_the_time_it_took() {
         let (stream, mut peer) = tokio::io::duplex(PIPE_CAPACITY);
-        let (mut connection, mut manager) = connection_over(ragged(), stream);
-        let instructions = connection.conn_tx.clone();
+        let (mut connection, instructions, mut manager) = connection_over(ragged(), stream);
         fill_manager_queue(&connection);
         tokio::spawn(async move { connection.serve().await });
         let requested_at = Instant::now();

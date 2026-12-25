@@ -10,7 +10,7 @@ use crate::tui::{PeerPhase, PeerRow};
 
 use super::{
     connection::ConnectionHandle,
-    constants::{REDIAL_BASE_DELAY, REDIAL_MAX_DELAY},
+    constants::{MAX_BAD_PIECES, REDIAL_BASE_DELAY, REDIAL_MAX_DELAY},
     tracker::Peer,
 };
 
@@ -64,6 +64,7 @@ fn backoff(failures: u32) -> Duration {
 #[derive(Debug, Default)]
 pub struct Roster {
     entries: Vec<Entry>,
+    offences: HashMap<String, u32>,
 }
 
 impl Roster {
@@ -72,7 +73,8 @@ impl Roster {
             .iter()
             .fold(Vec::new(), |mut fresh: Vec<Entry>, &peer| {
                 let address = peer.address();
-                let seen = self.entry(&address).is_some()
+                let seen = self.is_banned(&address)
+                    || self.entry(&address).is_some()
                     || fresh.iter().any(|held| held.address == address);
 
                 if !seen {
@@ -177,6 +179,25 @@ impl Roster {
         } else {
             entry.failures = 0;
         }
+    }
+
+    pub fn penalise(&mut self, address: &str) -> bool {
+        let offences = self.offences.entry(address.to_string()).or_default();
+        *offences = offences.saturating_add(1);
+
+        let banned_now = *offences == MAX_BAD_PIECES;
+
+        if banned_now {
+            self.entries.retain(|entry| entry.address != address);
+        }
+
+        banned_now
+    }
+
+    pub fn is_banned(&self, address: &str) -> bool {
+        self.offences
+            .get(address)
+            .is_some_and(|&offences| offences >= MAX_BAD_PIECES)
     }
 
     fn entry(&self, address: &str) -> Option<&Entry> {
@@ -829,6 +850,40 @@ mod tests {
 
         assert_eq!(roster.absorb(&peers(&["1.1.1.1:6881"]), 1, now), 1);
         assert_eq!(claimed(&mut roster, PLENTY, now), vec!["1.1.1.1:6881"]);
+    }
+
+    #[test]
+    fn the_third_offence_bans_an_address_exactly_once_and_forgets_it() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881"]);
+
+        let verdicts = (0..4)
+            .map(|_| roster.penalise("1.1.1.1:6881"))
+            .collect::<Vec<_>>();
+
+        assert_eq!(verdicts, vec![false, false, true, false]);
+        assert!(roster.is_banned("1.1.1.1:6881"));
+        assert!(!roster.is_banned("2.2.2.2:6881"));
+        assert_eq!(known(&roster), vec!["2.2.2.2:6881"]);
+        assert_eq!(roster.absorb(&peers(&["1.1.1.1:6881"]), PLENTY, now), 0);
+        assert_eq!(known(&roster), vec!["2.2.2.2:6881"]);
+    }
+
+    #[test]
+    fn offences_survive_redials_verified_pieces_and_eviction() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        roster.penalise("1.1.1.1:6881");
+        roster.fail("1.1.1.1:6881", now);
+        roster.claim_due(PLENTY, now + REDIAL_BASE_DELAY);
+        roster.delivered("1.1.1.1:6881", now);
+        roster.penalise("1.1.1.1:6881");
+        roster.fail("1.1.1.1:6881", now);
+        roster.absorb(&peers(&["2.2.2.2:6881"]), 1, now);
+        assert_eq!(known(&roster), vec!["2.2.2.2:6881"]);
+        assert_eq!(roster.absorb(&peers(&["1.1.1.1:6881"]), PLENTY, now), 1);
+
+        assert!(roster.penalise("1.1.1.1:6881"));
     }
 
     #[test]

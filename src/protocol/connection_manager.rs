@@ -21,7 +21,8 @@ use super::{
     connection::{Connection, ConnectionHandle, ConnectionMessage, QueuedPiece},
     constants::{
         END_GAME_BYTE_BUDGET, END_GAME_MAX_OWNERS, END_GAME_MIN_OWNERS, END_GAME_PIECE_THRESHOLD,
-        MIN_ANNOUNCE_GAP, PEER_FLOOR, REQUEST_WINDOW_BYTES, ROSTER_CAP, TARGET_LIVE_PEERS,
+        MAX_BAD_PIECES, MIN_ANNOUNCE_GAP, PEER_FLOOR, REQUEST_WINDOW_BYTES, ROSTER_CAP,
+        TARGET_LIVE_PEERS,
     },
     download_task::Outcome,
     peer_roster::Roster,
@@ -64,8 +65,8 @@ impl Dialer {
             )
             .await
             {
-                Ok(mut conn) => {
-                    let connected = ManagerMessage::Connected(address, conn.create_handle());
+                Ok((mut conn, handle)) => {
+                    let connected = ManagerMessage::Connected(address, handle);
 
                     if tx.send(connected).await.is_ok() {
                         conn.serve().await;
@@ -109,7 +110,7 @@ struct FinishedTask {
 
 enum Verdict {
     Verified(String, Vec<u8>),
-    Mismatch([u8; 20]),
+    Mismatch(String, [u8; 20]),
     Stored(u64),
     Unwritable(io::Error),
 }
@@ -396,7 +397,7 @@ impl ConnectionManager {
             let verdict = if digest == expected_hash {
                 Verdict::Verified(sender, piece)
             } else {
-                Verdict::Mismatch(digest)
+                Verdict::Mismatch(sender, digest)
             };
 
             FinishedTask { index, verdict }
@@ -450,7 +451,7 @@ impl ConnectionManager {
 
                 self.bitfield.is_completed().then_some(Outcome::Completed)
             }
-            Verdict::Mismatch(digest) => {
+            Verdict::Mismatch(sender, digest) => {
                 self.pending_pieces.remove(&index);
                 tracing::info!(
                     "Piece Hash Validation Failed -> {}: {} != {}, discarding and re-requesting",
@@ -461,6 +462,7 @@ impl ConnectionManager {
 
                 let _ = self.progress_tx.send(ProgressEvent::HashMismatch { index });
 
+                self.penalise(&sender);
                 self.release_if_unowned(index);
 
                 None
@@ -511,6 +513,10 @@ impl ConnectionManager {
                 None
             }
             ManagerMessage::Connected(peer_ip, handle) => {
+                if self.roster.is_banned(&peer_ip) {
+                    return None;
+                }
+
                 self.roster.connected(&peer_ip);
                 self.connections.insert(peer_ip, handle);
                 self.publish_peers();
@@ -648,7 +654,17 @@ impl ConnectionManager {
     // "whichever piece was announced least early".
     fn release_peer(&mut self, address: &str) {
         self.roster.fail(address, time::Instant::now());
+        self.release_connection(address);
+    }
 
+    fn penalise(&mut self, address: &str) {
+        if self.roster.penalise(address) {
+            tracing::info!("Banning peer {address}: {MAX_BAD_PIECES} pieces failed verification");
+            self.release_connection(address);
+        }
+    }
+
+    fn release_connection(&mut self, address: &str) {
         self.sample_transfer();
         let Some(conn) = self.connections.remove(address) else {
             return;
@@ -2153,6 +2169,250 @@ mod tests {
                 .claim_due(TARGET_LIVE_PEERS, start + REDIAL_BASE_DELAY),
             [peer]
         );
+    }
+
+    const BANNED: &str = "192.0.2.1:6881";
+    const HONEST: &str = "192.0.2.2:6881";
+
+    async fn verify(manager: &mut ConnectionManager, from: &str, index: u32, piece: &[u8]) {
+        manager.begin_verification(from.into(), index, piece.to_vec());
+        settle_next(manager).await;
+    }
+
+    async fn send_bad_pieces(manager: &mut ConnectionManager, from: &str, count: u32) {
+        for index in 0..count {
+            verify(manager, from, index, b"bad").await;
+        }
+    }
+
+    fn is_closed(requests: &mut mpsc::Receiver<ConnectionMessage>) -> bool {
+        while requests.try_recv().is_ok() {}
+        matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        )
+    }
+
+    fn banning_manager(dir: &Path) -> (ConnectionManager, mpsc::UnboundedReceiver<ProgressEvent>) {
+        let (_, shutdown) = watch::channel(false);
+        manager_of(dir, 8, shutdown)
+    }
+
+    #[tokio::test]
+    async fn the_third_bad_piece_bans_the_sender_and_drops_its_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let mut requests = add_peer(&mut manager, BANNED, &every_piece(8));
+
+        send_bad_pieces(&mut manager, BANNED, 2).await;
+        assert!(manager.connections.contains_key(BANNED));
+        verify(&mut manager, BANNED, 2, b"bad").await;
+
+        assert!(!manager.connections.contains_key(BANNED));
+        assert!(is_closed(&mut requests));
+        assert!(manager.piece_owners.is_empty());
+        assert_eq!(manager.requested_pieces.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn offences_survive_a_disconnect_and_a_redial() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let _first = add_peer(&mut manager, BANNED, &every_piece(8));
+        send_bad_pieces(&mut manager, BANNED, 2).await;
+        manager.handle_message(ManagerMessage::Disconnected(BANNED.into()));
+        let mut second = add_peer(&mut manager, BANNED, &every_piece(8));
+
+        verify(&mut manager, BANNED, 2, b"bad").await;
+
+        assert!(!manager.connections.contains_key(BANNED));
+        assert!(is_closed(&mut second));
+    }
+
+    #[tokio::test]
+    async fn a_verdict_arriving_after_the_sender_left_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        send_bad_pieces(&mut manager, BANNED, 3).await;
+        let (handle_tx, mut requests) = mpsc::channel(1);
+
+        manager.handle_message(ManagerMessage::Connected(
+            BANNED.into(),
+            ConnectionHandle {
+                address: BANNED.into(),
+                choked: true,
+                queue: Default::default(),
+                pending_bytes: Default::default(),
+                receiving: Default::default(),
+                available_pieces: Bitfield::new(8),
+                tx: handle_tx,
+            },
+        ));
+
+        assert!(!manager.connections.contains_key(BANNED));
+        assert!(is_closed(&mut requests));
+    }
+
+    #[tokio::test]
+    async fn a_banned_peers_pieces_move_to_another_holder_and_its_availability_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 20, shutdown);
+        let first_eight = |from: &str| {
+            ManagerMessage::BitfieldReceived(from.into(), Bitfield::from(vec![0xFF, 0, 0], 20))
+        };
+        let _bad = add_peer(&mut manager, BANNED, &[]);
+        manager.handle_message(first_eight(BANNED));
+        let sorted_queue = |manager: &ConnectionManager, address: &str| {
+            let mut pieces = queued(manager, address);
+            pieces.sort();
+            pieces
+        };
+        assert_eq!(sorted_queue(&manager, BANNED), every_piece(8));
+        let _honest = add_peer(&mut manager, HONEST, &[]);
+        manager.handle_message(first_eight(HONEST));
+
+        send_bad_pieces(&mut manager, BANNED, 2).await;
+        assert!(queued(&manager, HONEST).is_empty());
+        verify(&mut manager, BANNED, 2, b"bad").await;
+
+        assert_eq!(sorted_queue(&manager, HONEST), every_piece(8));
+        let counts = [[1; 8].as_slice(), &[0; 12]].concat();
+        assert_eq!(manager.piece_availability, availability(&counts));
+    }
+
+    #[tokio::test]
+    async fn nothing_a_banned_peer_sends_afterwards_changes_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, mut events) = banning_manager(dir.path());
+        let _bad = add_peer(&mut manager, BANNED, &every_piece(8));
+        send_bad_pieces(&mut manager, BANNED, 3).await;
+        while events.try_recv().is_ok() {}
+
+        [
+            ManagerMessage::Handshaking(BANNED.into()),
+            ManagerMessage::ConnectionFailed(BANNED.into()),
+            ManagerMessage::Disconnected(BANNED.into()),
+            piece_from(BANNED, 3, b"bad"),
+            ManagerMessage::PieceAvailable(BANNED.into(), 0),
+            ManagerMessage::BitfieldReceived(BANNED.into(), Bitfield::from(vec![0xFF], 8)),
+            ManagerMessage::PeersDiscovered(vec![Peer::from(
+                BANNED.parse::<std::net::SocketAddr>().unwrap(),
+            )]),
+        ]
+        .into_iter()
+        .for_each(|message| {
+            manager.handle_message(message);
+        });
+
+        assert!(manager.connections.is_empty());
+        assert!(manager.piece_tasks.is_empty());
+        assert_eq!(manager.piece_availability, availability(&[0; 8]));
+        assert!(!manager.dial_due_peers());
+        assert_eq!(discovered_counts(&mut events), [0]);
+    }
+
+    #[tokio::test]
+    async fn one_peers_offences_do_not_affect_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let _bad = add_peer(&mut manager, BANNED, &every_piece(8));
+        let _honest = add_peer(&mut manager, HONEST, &every_piece(8));
+
+        send_bad_pieces(&mut manager, BANNED, 2).await;
+        send_bad_pieces(&mut manager, HONEST, 2).await;
+        assert_eq!(manager.connections.len(), 2);
+        verify(&mut manager, BANNED, 2, b"bad").await;
+
+        assert_eq!(manager.connections.keys().collect::<Vec<_>>(), [HONEST]);
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_dropped_before_verification_blames_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let _bad = add_peer(&mut manager, BANNED, &every_piece(8));
+        let _honest = add_peer(&mut manager, HONEST, &every_piece(8));
+
+        for index in 0..3 {
+            manager.begin_verification(BANNED.into(), index, b"bad".to_vec());
+            manager.begin_verification(HONEST.into(), index, b"bad".to_vec());
+            settle_next(&mut manager).await;
+        }
+
+        assert_eq!(manager.connections.keys().collect::<Vec<_>>(), [HONEST]);
+    }
+
+    async fn seed(mut stream: TcpStream, piece: u8, unchoke: impl Future<Output = ()>) {
+        stream.write_all(&[0, 0, 0, 2, 5, 0xFF]).await.unwrap();
+        unchoke.await;
+        stream.write_all(&[0, 0, 0, 1, 1]).await.unwrap();
+
+        let mut prefix = [0; 4];
+        while stream.read_exact(&mut prefix).await.is_ok() {
+            let mut body = vec![0; u32::from_be_bytes(prefix) as usize];
+            if stream.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            if body.first() == Some(&6) {
+                let reply = [&[0, 0, 0, 10, 7][..], &body[1..9], &[piece]].concat();
+                if stream.write_all(&reply).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_only_sends_corrupt_data_is_banned_and_the_download_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let corrupt = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let honest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let corrupt_peer = Peer::from(corrupt.local_addr().unwrap());
+        let (manager, mut events) = manager_of_swarm(
+            dir.path(),
+            8,
+            &[corrupt_peer, Peer::from(honest.local_addr().unwrap())],
+            NO_TRACKER,
+            UNHURRIED_CHECKPOINTS,
+            shutdown,
+        );
+        let messages = manager.tx.clone();
+        let download = run(manager);
+        let corrupt_side = greet(&corrupt).await;
+        let honest_side = greet(&honest).await;
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let honest_seed = tokio::spawn(seed(honest_side, b'x', async {
+            released.await.unwrap();
+        }));
+
+        time::timeout(
+            Duration::from_secs(5),
+            seed(corrupt_side, b'y', std::future::ready(())),
+        )
+        .await
+        .expect("the corrupt peer was never disconnected");
+        messages
+            .send(ManagerMessage::PeersDiscovered(vec![corrupt_peer]))
+            .await
+            .unwrap();
+        skip(REDIAL_BASE_DELAY).await;
+        assert!(
+            time::timeout(Duration::from_millis(700), corrupt.accept())
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+
+        let outcome = time::timeout(Duration::from_secs(10), download)
+            .await
+            .expect("the download never finished")
+            .unwrap();
+        assert_eq!(outcome, Outcome::Completed);
+        assert_eq!(fs::read(dir.path().join("payload")).unwrap(), b"xxxxxxxx");
+        assert_eq!(discovered_counts(&mut events), [0]);
+        honest_seed.abort();
     }
 
     fn with_piece_length(manager: &mut ConnectionManager, piece_length: u64) {
