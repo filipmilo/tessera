@@ -1015,9 +1015,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopping_while_waiting_to_retry_is_prompt() {
-        let (tracker, url) = silent_tracker().await;
-        drop(tracker);
-        let mut running = RunningSession::start(url);
+        let mut running = RunningSession::start("http://127.0.0.1:1/announce".into());
         loop {
             match running.events.recv().await.unwrap() {
                 ProgressEvent::AnnounceFailed { retry_in_secs, .. } => {

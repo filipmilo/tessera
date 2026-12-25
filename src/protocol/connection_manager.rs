@@ -2471,7 +2471,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_swarm_asks_the_tracker_without_waiting_for_a_message() {
+    async fn an_empty_swarm_asks_the_tracker_again_after_the_shortest_gap() {
         let dir = tempfile::tempdir().unwrap();
         let (shutdown_tx, shutdown) = watch::channel(false);
         let (tracker, mut requests) = recording_tracker().await;

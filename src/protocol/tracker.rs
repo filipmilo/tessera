@@ -403,6 +403,47 @@ mod tests {
         Url::parse("http://t/announce").unwrap()
     }
 
+    async fn announce_answered_with(status: &str) -> Result<PeerInfo, TrackerError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = "d14:failure reason6:bannede";
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert_ne!(stream.read(&mut request).await.unwrap(), 0);
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let url = Url::parse(&format!("http://{address}/announce")).unwrap();
+        let result = request().fetch_peer_info(&url).await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn a_busy_tracker_is_unreachable_even_when_it_gives_a_failure_reason() {
+        for status in [
+            "503 Service Unavailable",
+            "408 Request Timeout",
+            "429 Too Many Requests",
+        ] {
+            let result = announce_answered_with(status).await;
+            assert!(
+                matches!(result, Err(TrackerError::Unreachable(_))),
+                "{status}: {result:?}"
+            );
+        }
+
+        let refused = announce_answered_with("403 Forbidden").await;
+        assert!(
+            matches!(&refused, Err(TrackerError::Refused(reason)) if reason == "banned"),
+            "{refused:?}"
+        );
+    }
+
     async fn read_http_response(reply: Vec<u8>) -> Result<PeerInfo, TrackerError> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
