@@ -2523,6 +2523,53 @@ mod tests {
         .await;
     }
 
+    struct Deaf(Chatter);
+
+    impl AsyncRead for Deaf {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(context, buffer)
+        }
+    }
+
+    impl AsyncWrite for Deaf {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_never_stops_talking_cannot_hide_a_stalled_write() {
+        let started_at = Instant::now();
+        let (instructions, mut manager) = serve_over(
+            ragged(),
+            Deaf(Chatter {
+                hangs_up_at: started_at + seconds(600),
+            }),
+        );
+        instructions
+            .send(ConnectionMessage::PieceRequest(0))
+            .await
+            .unwrap();
+
+        assert_disconnected_once_after(&mut manager, started_at, PEER_INACTIVITY_TIMEOUT).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn announcements_do_not_save_a_peer_that_owes_blocks() {
         let (stream, mut peer) = tokio::io::duplex(PIPE_CAPACITY);
@@ -3091,8 +3138,11 @@ mod tests {
     #[tokio::test]
     async fn uploading_continues_while_the_peer_never_stops_talking() {
         let layout = two_pieces_of_two_blocks();
-        let mut seed = served(layout, &[0], patterned(layout)).unchoked().await;
-        let flood = Messages::KeepAlive.to_bytes().repeat(32 * 1024);
+        let (stream, peer) = tokio::io::duplex(1024);
+        let mut seed = served_over(layout, stream, peer, &[0], patterned(layout))
+            .unchoked()
+            .await;
+        let flood = Messages::KeepAlive.to_bytes().repeat(256);
         seed.request(0, 0, BLOCK).await;
         seed.request(0, BLOCK, BLOCK).await;
         let (mut from_us, mut to_us) = tokio::io::split(seed.peer);
@@ -3119,6 +3169,30 @@ mod tests {
         }
 
         (wire, finished)
+    }
+
+    #[test]
+    fn only_a_block_that_has_not_started_can_be_dropped() {
+        let request = BlockRequest {
+            index: 0,
+            begin: 0,
+            length: 4,
+        };
+        let mut outbox = Outbox::new();
+
+        outbox.load(request, vec![9; 4]);
+        outbox.drop_unstarted_block(|loaded| loaded != request);
+        assert!(outbox.holds(request));
+        outbox.drop_unstarted_block(|loaded| loaded == request);
+        assert!(outbox.is_idle());
+
+        outbox.load(request, vec![9; 4]);
+        let mut wire = outbox.unsent()[..1].to_vec();
+        outbox.advance(1);
+        outbox.drop_unstarted_block(|loaded| loaded == request);
+        wire.extend(drain(&mut outbox).0);
+
+        assert_eq!(wire, Messages::Piece(0, 0, vec![9; 4]).to_bytes());
     }
 
     #[test]
