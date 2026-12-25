@@ -810,7 +810,7 @@ fn a_peer_cannot_grow_the_log_by_repeating_itself() {
     let port = leecher.listening_port();
     let info_hash = info_hash(&records(leecher.home())[0]);
     let connect = || {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
         stream
             .write_all(
                 &[
@@ -821,9 +821,9 @@ fn a_peer_cannot_grow_the_log_by_repeating_itself() {
                 ]
                 .concat(),
             )
-            .unwrap();
-        stream.read_exact(&mut [0; 68]).unwrap();
-        stream
+            .ok()?;
+        stream.read_exact(&mut [0; 68]).ok()?;
+        Some(stream)
     };
     let everything_with_choke_and_interest_flips = [
         &[0, 0, 0, 2, 5, 0xF0][..],
@@ -841,7 +841,7 @@ fn a_peer_cannot_grow_the_log_by_repeating_itself() {
     .concat();
     let before = fs::metadata(&log).unwrap().len();
 
-    let mut flapping = connect();
+    let mut flapping = eventually(connect);
     let mut replies = flapping.try_clone().unwrap();
     let reader = thread::spawn(move || {
         let _ = std::io::copy(&mut replies, &mut std::io::sink());
@@ -851,7 +851,7 @@ fn a_peer_cannot_grow_the_log_by_repeating_itself() {
         .unwrap();
     flapping.shutdown(std::net::Shutdown::Write).unwrap();
     reader.join().unwrap();
-    (0..50).for_each(|_| drop(connect()));
+    (0..50).for_each(|_| drop(eventually(connect)));
 
     let written = fs::read_to_string(&log).unwrap().split_off(before as usize);
     assert!(
