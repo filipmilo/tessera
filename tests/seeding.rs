@@ -732,3 +732,66 @@ fn a_seeder_whose_files_were_truncated_stops_with_the_reason() {
     assert!(log.contains("cannot read piece"), "{log}");
     wait_for_record(seeder.home(), |record| record.get("seeding").is_none());
 }
+
+#[test]
+fn a_peer_cannot_grow_the_log_by_repeating_itself() {
+    const ROUNDS: usize = 500;
+    let leecher = Member::knowing(None);
+    let log = leecher.home().join("log");
+    let _leeching = Foreground::download(
+        leecher.home(),
+        &["--dest", "out", "--port", "0", "--log-file", "log"],
+    );
+    let port = leecher.listening_port();
+    let info_hash = info_hash(&records(leecher.home())[0]);
+    let connect = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .write_all(
+                &[
+                    &b"\x13BitTorrent protocol"[..],
+                    &[0; 8],
+                    &info_hash,
+                    b"-XX0001-abcdefghijkl",
+                ]
+                .concat(),
+            )
+            .unwrap();
+        stream.read_exact(&mut [0; 68]).unwrap();
+        stream
+    };
+    let everything_with_choke_and_interest_flips = [
+        &[0, 0, 0, 2, 5, 0xF0][..],
+        &[
+            &[0, 0, 0, 1, 1][..],
+            &[0, 0, 0, 1, 0],
+            &[0, 0, 0, 1, 2],
+            &[0, 0, 0, 1, 3],
+            &[0, 0, 0, 5, 4, 0, 0, 0, 0],
+            &[0, 0, 0, 2, 20, 0],
+        ]
+        .concat()
+        .repeat(ROUNDS),
+    ]
+    .concat();
+    let before = fs::metadata(&log).unwrap().len();
+
+    let mut flapping = connect();
+    let mut replies = flapping.try_clone().unwrap();
+    let reader = thread::spawn(move || {
+        let _ = std::io::copy(&mut replies, &mut std::io::sink());
+    });
+    flapping
+        .write_all(&everything_with_choke_and_interest_flips)
+        .unwrap();
+    flapping.shutdown(std::net::Shutdown::Write).unwrap();
+    reader.join().unwrap();
+    (0..50).for_each(|_| drop(connect()));
+
+    let written = fs::read_to_string(&log).unwrap().split_off(before as usize);
+    assert!(
+        written.len() < 2_000,
+        "{} bytes: {written:.2000}",
+        written.len()
+    );
+}

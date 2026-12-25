@@ -565,6 +565,8 @@ pub struct ConnectionHandle {
     pub remote_id: Option<[u8; 20]>,
     pub admission: Option<oneshot::Sender<()>>,
     pub choked: bool,
+    pub unchoked_us_this_tick: bool,
+    pub unchoke_is_due: bool,
     pub queue: VecDeque<QueuedPiece>,
     pub pending_bytes: Arc<AtomicU64>,
     pub receiving: ReceivingPiece,
@@ -589,6 +591,8 @@ impl ConnectionHandle {
             remote_id: None,
             admission: None,
             choked: true,
+            unchoked_us_this_tick: false,
+            unchoke_is_due: false,
             queue: VecDeque::new(),
             pending_bytes: Arc::default(),
             receiving: ReceivingPiece::default(),
@@ -1201,12 +1205,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         } = loaded;
         let data = read.map_err(|error| {
             let reason = format!("cannot read piece {} to upload: {error}", request.index);
-            tracing::warn!("{reason}");
-            if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                let _ = self
-                    .tx
-                    .try_send(ManagerMessage::DataTruncated(reason.clone()));
-            }
+            let _ = self.tx.try_send(ManagerMessage::DataUnreadable {
+                reason: reason.clone(),
+                is_truncated: error.kind() == std::io::ErrorKind::UnexpectedEof,
+            });
 
             std::io::Error::new(error.kind(), reason)
         })?;
@@ -1443,7 +1445,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     fn follow(&mut self, instruction: ConnectionMessage) {
-        tracing::info!("Sending -> {:?}", instruction);
+        tracing::debug!("Sending -> {:?}", instruction);
 
         match instruction {
             ConnectionMessage::PieceRequest(_) if self.refused => {}
@@ -1453,7 +1455,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
                 let blocks = self.layout.blocks(index);
 
-                tracing::info!("Pipelining {} requests for piece {}", blocks.len(), index);
+                tracing::debug!("Pipelining {} requests for piece {}", blocks.len(), index);
 
                 self.in_progress.insert(
                     index,

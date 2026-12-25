@@ -156,7 +156,10 @@ pub enum ManagerMessage {
     DialledSelf(String),
     Incoming(Peer, ConnectionHandle),
     Disconnected(Source),
-    DataTruncated(String),
+    DataUnreadable {
+        reason: String,
+        is_truncated: bool,
+    },
     PieceRecieved(Source, u32, Vec<u8>),
     PieceAvailable(Source, u32),
     BitfieldReceived(Source, Bitfield),
@@ -215,6 +218,7 @@ pub struct ConnectionManager {
     seeding: bool,
     owes_completed: bool,
     has_announced: bool,
+    has_unreadable_data: bool,
     completed_announce: Option<tokio::task::JoinHandle<()>>,
     replenisher: tokio::task::JoinHandle<()>,
     shutdown: watch::Receiver<bool>,
@@ -295,6 +299,7 @@ impl ConnectionManager {
             seeding: false,
             owes_completed: false,
             has_announced: false,
+            has_unreadable_data: false,
             completed_announce: None,
             piece_hashes,
             write_piece: Arc::new(move |index, piece: &[u8]| storage.write_piece(index, piece)),
@@ -615,6 +620,7 @@ impl ConnectionManager {
         self.sample_transfer();
         self.refresh_peer_rates();
         self.settle_interest();
+        self.settle_unchokes();
         self.rotate_unhelpful_peer();
         self.dial_due_peers();
         self.publish_changed_peers();
@@ -666,6 +672,21 @@ impl ConnectionManager {
 
         if settled > 0 {
             self.rechoke();
+        }
+    }
+
+    fn settle_unchokes(&mut self) {
+        let settled = self
+            .connections
+            .values_mut()
+            .filter_map(|conn| {
+                conn.unchoked_us_this_tick = false;
+                std::mem::take(&mut conn.unchoke_is_due).then(|| conn.choked = false)
+            })
+            .count();
+
+        if settled > 0 {
+            self.fill_request_slots();
         }
     }
 
@@ -916,8 +937,15 @@ impl ConnectionManager {
 
                 None
             }
-            ManagerMessage::DataTruncated(reason) => {
-                self.seeding.then_some(Outcome::Failed(reason))
+            ManagerMessage::DataUnreadable {
+                reason,
+                is_truncated,
+            } => {
+                if !std::mem::replace(&mut self.has_unreadable_data, true) {
+                    tracing::warn!("{reason}");
+                }
+
+                (is_truncated && self.seeding).then_some(Outcome::Failed(reason))
             }
             ManagerMessage::Disconnected(Source {
                 address: peer_ip, ..
@@ -936,7 +964,13 @@ impl ConnectionManager {
             ) => {
                 self.sample_transfer();
                 let conn = self.connections.get_mut(&peer_ip)?;
+                let was_choked = conn.choked;
+                let must_wait = !choked && std::mem::replace(&mut conn.unchoked_us_this_tick, true);
+                conn.unchoke_is_due = must_wait && was_choked;
 
+                if must_wait || (choked && was_choked) {
+                    return None;
+                }
                 conn.choked = choked;
 
                 if choked {
@@ -3993,6 +4027,43 @@ mod tests {
 
         flip(&mut manager, true);
         assert_eq!(served_slots(&leechers), [true]);
+    }
+
+    #[tokio::test]
+    async fn a_peer_flapping_its_choke_is_given_work_once_per_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, mut events) = banning_manager(dir.path());
+        dial(&mut manager, HONEST);
+        let (tx, mut requests) = mpsc::channel(32);
+        let handle = ConnectionHandle::new(HONEST.into(), 8, tx);
+        manager.handle_message(ManagerMessage::Connected(HONEST.into(), handle));
+        manager.handle_message(ManagerMessage::PieceAvailable(HONEST.into(), 0));
+        let choke = |manager: &mut ConnectionManager, choked| {
+            manager.handle_message(ManagerMessage::ChokeState(HONEST.into(), choked));
+        };
+
+        choke(&mut manager, false);
+        assert!(requests.try_recv().is_ok());
+        choke(&mut manager, true);
+        assert!(manager.connections[HONEST].queue.is_empty());
+        while events.try_recv().is_ok() {}
+
+        for _ in 0..100 {
+            choke(&mut manager, false);
+            choke(&mut manager, true);
+        }
+        assert!(events.try_recv().is_err());
+        assert!(requests.try_recv().is_err());
+        manager.on_sample_tick();
+        assert!(requests.try_recv().is_err());
+
+        choke(&mut manager, false);
+        assert!(requests.try_recv().is_ok());
+        choke(&mut manager, true);
+        choke(&mut manager, false);
+        assert!(requests.try_recv().is_err());
+        manager.on_sample_tick();
+        assert!(requests.try_recv().is_ok());
     }
 
     async fn read_exactly<const LENGTH: usize>(stream: &mut TcpStream) -> [u8; LENGTH] {
