@@ -10,7 +10,7 @@ use crate::tui::{PeerPhase, PeerRow};
 
 use super::{
     connection::ConnectionHandle,
-    constants::{MAX_BAD_PIECES, REDIAL_BASE_DELAY, REDIAL_MAX_DELAY},
+    constants::{MAX_BAD_PIECES, REDIAL_BASE_DELAY, REDIAL_MAX_DELAY, UNHELPFUL_PEER_PATIENCE},
     tracker::Peer,
 };
 
@@ -29,6 +29,7 @@ struct Entry {
     lifecycle: Lifecycle,
     failures: u32,
     dial_at: Instant,
+    helpful_at: Instant,
 }
 
 impl Entry {
@@ -39,6 +40,7 @@ impl Entry {
             lifecycle: Lifecycle::Waiting,
             failures: 0,
             dial_at: now,
+            helpful_at: now,
         }
     }
 
@@ -52,6 +54,18 @@ impl Entry {
 
     fn is_due(&self, now: Instant) -> bool {
         self.is_waiting() && self.dial_at <= now
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            Lifecycle::Connecting | Lifecycle::Handshaking
+        )
+    }
+
+    fn has_been_unhelpful_too_long(&self, now: Instant) -> bool {
+        self.lifecycle == Lifecycle::Live
+            && now.saturating_duration_since(self.helpful_at) >= UNHELPFUL_PEER_PATIENCE
     }
 }
 
@@ -120,11 +134,7 @@ impl Roster {
     }
 
     pub fn claim_due(&mut self, limit: usize, now: Instant) -> Vec<Peer> {
-        let busy = self
-            .entries
-            .iter()
-            .filter(|entry| !entry.is_waiting())
-            .count();
+        let busy = self.busy();
         let mut due = self
             .entries
             .iter_mut()
@@ -142,6 +152,13 @@ impl Roster {
             .collect()
     }
 
+    fn busy(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.is_waiting())
+            .count()
+    }
+
     pub fn handshaking(&mut self, address: &str) {
         if let Some(entry) = self.entry_mut(address)
             && entry.lifecycle == Lifecycle::Connecting
@@ -150,12 +167,32 @@ impl Roster {
         }
     }
 
-    pub fn connected(&mut self, address: &str) {
-        if let Some(entry) = self.entry_mut(address)
-            && !entry.is_waiting()
-        {
-            entry.lifecycle = Lifecycle::Live;
-        }
+    pub fn connected(&mut self, address: &str, now: Instant) -> bool {
+        self.entry_mut(address)
+            .filter(|entry| entry.is_pending())
+            .map(|entry| {
+                entry.lifecycle = Lifecycle::Live;
+                entry.helpful_at = now;
+            })
+            .is_some()
+    }
+
+    pub fn helpful(&mut self, addresses: &HashSet<&str>, now: Instant) {
+        self.entries
+            .iter_mut()
+            .filter(|entry| addresses.contains(entry.address.as_str()))
+            .for_each(|entry| entry.helpful_at = now);
+    }
+
+    pub fn peer_to_rotate_out(&self, limit: usize, now: Instant) -> Option<String> {
+        let someone_is_kept_out =
+            self.busy() >= limit && self.entries.iter().any(|entry| entry.is_due(now));
+
+        self.entries
+            .iter()
+            .filter(|entry| someone_is_kept_out && entry.has_been_unhelpful_too_long(now))
+            .min_by_key(|entry| entry.helpful_at)
+            .map(|entry| entry.address.clone())
     }
 
     pub fn fail(&mut self, address: &str, now: Instant) {
@@ -370,7 +407,7 @@ mod tests {
             vec![PeerPhase::Handshaking]
         );
 
-        roster.connected("1.1.1.1:6881");
+        roster.connected("1.1.1.1:6881", Instant::now());
 
         let connections = live(vec![handle("1.1.1.1:6881", false, None, 42)]);
 
@@ -393,7 +430,7 @@ mod tests {
     #[test]
     fn a_live_peer_reports_its_handles_piece_data() {
         let mut roster = dialling(&["1.1.1.1:6881"]);
-        roster.connected("1.1.1.1:6881");
+        roster.connected("1.1.1.1:6881", Instant::now());
 
         let rows = roster.rows(&live(vec![handle("1.1.1.1:6881", false, Some(7), 1521)]));
 
@@ -411,8 +448,8 @@ mod tests {
         let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]);
 
         roster.handshaking("1.1.1.1:6881");
-        roster.connected("2.2.2.2:6881");
-        roster.connected("3.3.3.3:6881");
+        roster.connected("2.2.2.2:6881", Instant::now());
+        roster.connected("3.3.3.3:6881", Instant::now());
 
         let connections = live(vec![
             handle("2.2.2.2:6881", true, None, 10),
@@ -431,7 +468,9 @@ mod tests {
 
         ["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]
             .iter()
-            .for_each(|address| roster.connected(address));
+            .for_each(|address| {
+                roster.connected(address, Instant::now());
+            });
 
         let while_downloading = live(vec![
             handle("1.1.1.1:6881", false, None, 10),
@@ -457,7 +496,9 @@ mod tests {
 
         ["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]
             .iter()
-            .for_each(|address| roster.connected(address));
+            .for_each(|address| {
+                roster.connected(address, Instant::now());
+            });
 
         let rows = roster.rows(&live(vec![
             handle("1.1.1.1:6881", false, None, 10),
@@ -481,7 +522,7 @@ mod tests {
         ]);
 
         roster.fail("1.1.1.1:6881", Instant::now());
-        roster.connected("3.3.3.3:6881");
+        roster.connected("3.3.3.3:6881", Instant::now());
 
         let rows = roster.rows(&live(vec![handle("3.3.3.3:6881", false, Some(1), 5)]));
 
@@ -511,7 +552,7 @@ mod tests {
     #[test]
     fn a_live_peer_whose_connection_dropped_is_reported_as_failed() {
         let mut roster = dialling(&["1.1.1.1:6881"]);
-        roster.connected("1.1.1.1:6881");
+        roster.connected("1.1.1.1:6881", Instant::now());
 
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
@@ -533,7 +574,7 @@ mod tests {
     fn two_peers_on_one_ip_are_tracked_independently() {
         let mut roster = dialling(&["1.1.1.1:6881", "1.1.1.1:51413"]);
 
-        roster.connected("1.1.1.1:51413");
+        roster.connected("1.1.1.1:51413", Instant::now());
 
         let rows = roster.rows(&live(vec![handle("1.1.1.1:51413", false, Some(3), 8)]));
 
@@ -668,7 +709,7 @@ mod tests {
         let mut roster = dialling(&["1.1.1.1:6881"]);
         roster.fail("1.1.1.1:6881", now);
         roster.claim_due(PLENTY, now + REDIAL_BASE_DELAY);
-        roster.connected("1.1.1.1:6881");
+        roster.connected("1.1.1.1:6881", Instant::now());
 
         assert_eq!(
             redial_delay(&mut roster, "1.1.1.1:6881", now),
@@ -682,7 +723,7 @@ mod tests {
         let mut roster = dialling(&["1.1.1.1:6881"]);
         roster.fail("1.1.1.1:6881", now);
         roster.claim_due(PLENTY, now + REDIAL_BASE_DELAY);
-        roster.connected("1.1.1.1:6881");
+        roster.connected("1.1.1.1:6881", Instant::now());
 
         roster.delivered("1.1.1.1:6881", now);
 
@@ -719,7 +760,7 @@ mod tests {
 
         roster.fail("1.1.1.1:6881", now + Duration::from_secs(5));
         roster.handshaking("1.1.1.1:6881");
-        roster.connected("1.1.1.1:6881");
+        roster.connected("1.1.1.1:6881", Instant::now());
 
         assert_eq!(
             claimed(&mut roster, PLENTY, now + REDIAL_BASE_DELAY),
@@ -746,7 +787,7 @@ mod tests {
         );
         roster.claim_due(3, now);
         roster.handshaking("2.2.2.2:6881");
-        roster.connected("3.3.3.3:6881");
+        roster.connected("3.3.3.3:6881", Instant::now());
 
         assert!(claimed(&mut roster, 3, now).is_empty());
         assert_eq!(claimed(&mut roster, 4, now), vec!["4.4.4.4:6881"]);
@@ -812,7 +853,7 @@ mod tests {
         let now = Instant::now();
         let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"]);
         roster.handshaking("2.2.2.2:6881");
-        roster.connected("3.3.3.3:6881");
+        roster.connected("3.3.3.3:6881", Instant::now());
 
         let learned = roster.absorb(&peers(&["4.4.4.4:6881"]), 1, now);
 
@@ -890,13 +931,152 @@ mod tests {
     fn messages_about_an_unknown_peer_are_ignored() {
         let mut roster = dialling(&["1.1.1.1:6881"]);
 
-        roster.connected("9.9.9.9:6881");
+        roster.connected("9.9.9.9:6881", Instant::now());
         roster.fail("9.9.9.9:6881", Instant::now());
         roster.delivered("9.9.9.9:6881", Instant::now());
 
         assert_eq!(
             phases(&roster.rows(&HashMap::new())),
             vec![PeerPhase::Connecting]
+        );
+    }
+
+    const BUSY: &str = "1.1.1.1:6881";
+    const SPARE: &str = "9.9.9.9:6881";
+
+    fn crowded(addresses: &[&str], now: Instant) -> Roster {
+        let mut roster = waiting(addresses, now);
+        roster.claim_due(PLENTY, now);
+        roster.absorb(&peers(&[SPARE]), PLENTY, now);
+        roster
+    }
+
+    fn go_live(roster: &mut Roster, address: &str, at: Instant) {
+        assert!(roster.connected(address, at), "{address}");
+    }
+
+    #[test]
+    fn a_connection_is_accepted_only_for_an_address_being_dialled() {
+        let now = Instant::now();
+        let mut roster = waiting(&["1.1.1.1:6881", "2.2.2.2:6881"], now);
+        assert!(!roster.connected("1.1.1.1:6881", now));
+        assert!(!roster.connected("7.7.7.7:6881", now));
+        roster.claim_due(PLENTY, now);
+        roster.handshaking("2.2.2.2:6881");
+
+        assert!(roster.connected("1.1.1.1:6881", now));
+        assert!(roster.connected("2.2.2.2:6881", now));
+        assert!(!roster.connected("2.2.2.2:6881", now));
+    }
+
+    #[test]
+    fn the_longest_unhelpful_peer_is_rotated_out_one_at_a_time() {
+        let now = Instant::now();
+        let mut roster = crowded(&["1.1.1.1:6881", "2.2.2.2:6881", "3.3.3.3:6881"], now);
+        go_live(&mut roster, "1.1.1.1:6881", now + Duration::from_secs(2));
+        go_live(&mut roster, "2.2.2.2:6881", now);
+        go_live(&mut roster, "3.3.3.3:6881", now + Duration::from_secs(1));
+        let later = now + 2 * UNHELPFUL_PEER_PATIENCE;
+
+        assert_eq!(
+            roster.peer_to_rotate_out(3, later).as_deref(),
+            Some("2.2.2.2:6881")
+        );
+        roster.fail("2.2.2.2:6881", later);
+        assert_eq!(claimed(&mut roster, 3, later), vec![SPARE]);
+        assert_eq!(roster.peer_to_rotate_out(3, later), None);
+    }
+
+    #[test]
+    fn nobody_is_rotated_out_before_the_patience_runs_out() {
+        let now = Instant::now();
+        let mut roster = crowded(&[BUSY], now);
+        go_live(&mut roster, BUSY, now);
+        let deadline = now + UNHELPFUL_PEER_PATIENCE;
+
+        assert_eq!(
+            roster.peer_to_rotate_out(1, deadline - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(
+            roster.peer_to_rotate_out(1, deadline).as_deref(),
+            Some(BUSY)
+        );
+    }
+
+    #[test]
+    fn nobody_is_rotated_out_while_a_slot_is_free() {
+        let now = Instant::now();
+        let mut roster = crowded(&[BUSY], now);
+        go_live(&mut roster, BUSY, now);
+
+        assert_eq!(
+            roster.peer_to_rotate_out(2, now + 2 * UNHELPFUL_PEER_PATIENCE),
+            None
+        );
+    }
+
+    #[test]
+    fn nobody_is_rotated_out_unless_a_waiting_peer_is_due() {
+        let now = Instant::now();
+        let later = now + 2 * UNHELPFUL_PEER_PATIENCE;
+        let mut roster = dialling(&[BUSY]);
+        go_live(&mut roster, BUSY, now);
+        assert_eq!(roster.peer_to_rotate_out(1, later), None);
+
+        roster.absorb(&peers(&[SPARE]), PLENTY, now);
+        roster.claim_due(PLENTY, now);
+        roster.fail(SPARE, later);
+
+        assert_eq!(roster.peer_to_rotate_out(1, later), None);
+        assert_eq!(
+            roster
+                .peer_to_rotate_out(1, later + REDIAL_BASE_DELAY)
+                .as_deref(),
+            Some(BUSY)
+        );
+    }
+
+    #[test]
+    fn a_peer_still_being_dialled_is_never_rotated_out() {
+        let now = Instant::now();
+        let mut roster = crowded(&[BUSY, "2.2.2.2:6881"], now);
+        roster.handshaking("2.2.2.2:6881");
+
+        assert_eq!(
+            roster.peer_to_rotate_out(2, now + 10 * UNHELPFUL_PEER_PATIENCE),
+            None
+        );
+    }
+
+    #[test]
+    fn a_working_peer_is_kept_however_long_its_piece_takes() {
+        let now = Instant::now();
+        let mut roster = crowded(&[BUSY], now);
+        go_live(&mut roster, BUSY, now);
+        let working = HashSet::from([BUSY]);
+        let tick = Duration::from_millis(500);
+
+        let last_worked = (1..=1200).fold(now, |_, ticks| {
+            let at = now + tick * ticks;
+            roster.helpful(&working, at);
+            assert_eq!(roster.peer_to_rotate_out(1, at), None);
+            at
+        });
+
+        assert_eq!(last_worked, now + Duration::from_secs(600));
+        assert_eq!(
+            roster.peer_to_rotate_out(
+                1,
+                last_worked + UNHELPFUL_PEER_PATIENCE - Duration::from_millis(1)
+            ),
+            None
+        );
+        assert_eq!(
+            roster
+                .peer_to_rotate_out(1, last_worked + UNHELPFUL_PEER_PATIENCE)
+                .as_deref(),
+            Some(BUSY)
         );
     }
 }

@@ -277,6 +277,26 @@ impl ConnectionManager {
         }
     }
 
+    fn rotate_unhelpful_peer(&mut self) -> bool {
+        let now = time::Instant::now();
+        let working = self
+            .connections
+            .values()
+            .filter(|conn| !conn.queue.is_empty())
+            .map(|conn| conn.address.as_str())
+            .collect::<HashSet<_>>();
+
+        self.roster.helpful(&working, now);
+
+        self.roster
+            .peer_to_rotate_out(TARGET_LIVE_PEERS, now)
+            .inspect(|address| {
+                tracing::info!("Rotating out unhelpful peer {address} for a waiting one");
+                self.release_peer(address);
+            })
+            .is_some()
+    }
+
     fn dial_due_peers(&mut self) -> bool {
         let due = self
             .roster
@@ -299,8 +319,9 @@ impl ConnectionManager {
                 _ = async { let _ = self.shutdown.wait_for(|&stop| stop).await; } => break Outcome::Stopped,
                 _ = sample.tick() => {
                     let received = self.sample_transfer();
+                    let rotated = self.rotate_unhelpful_peer();
                     let dialled = self.dial_due_peers();
-                    if received || dialled {
+                    if received || rotated || dialled {
                         self.publish_peers();
                     }
                     self.request_peers_if_short();
@@ -513,13 +534,10 @@ impl ConnectionManager {
                 None
             }
             ManagerMessage::Connected(peer_ip, handle) => {
-                if self.roster.is_banned(&peer_ip) {
-                    return None;
+                if self.roster.connected(&peer_ip, time::Instant::now()) {
+                    self.connections.insert(peer_ip, handle);
+                    self.publish_peers();
                 }
-
-                self.roster.connected(&peer_ip);
-                self.connections.insert(peer_ip, handle);
-                self.publish_peers();
 
                 None
             }
@@ -807,7 +825,9 @@ impl ConnectionManager {
 mod tests {
     use super::*;
     use crate::protocol::{
-        constants::{INSTRUCTION_CAPACITY, MAX_QUEUED_PIECES, REDIAL_BASE_DELAY},
+        constants::{
+            INSTRUCTION_CAPACITY, MAX_QUEUED_PIECES, REDIAL_BASE_DELAY, UNHELPFUL_PEER_PATIENCE,
+        },
         state::{self, StatePaths, TorrentState},
         torrent_file::{Info, Layout},
         tracker::TrackerRequest,
@@ -2157,7 +2177,9 @@ mod tests {
         manager
             .roster
             .claim_due(TARGET_LIVE_PEERS, start + REDIAL_BASE_DELAY);
-        manager.roster.connected(&peer.address());
+        manager
+            .roster
+            .connected(&peer.address(), start + REDIAL_BASE_DELAY);
 
         manager.begin_verification(peer.address(), 0, b"x".to_vec());
         settle_next(&mut manager).await;
@@ -2191,6 +2213,13 @@ mod tests {
             requests.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         )
+    }
+
+    fn dial(manager: &mut ConnectionManager, address: &str) {
+        let peer = Peer::from(address.parse::<std::net::SocketAddr>().unwrap());
+        let now = time::Instant::now();
+        manager.roster.absorb(&[peer], ROSTER_CAP, now);
+        manager.roster.claim_due(TARGET_LIVE_PEERS, now);
     }
 
     fn banning_manager(dir: &Path) -> (ConnectionManager, mpsc::UnboundedReceiver<ProgressEvent>) {
@@ -2233,6 +2262,7 @@ mod tests {
     async fn a_verdict_arriving_after_the_sender_left_still_counts() {
         let dir = tempfile::tempdir().unwrap();
         let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, BANNED);
         send_bad_pieces(&mut manager, BANNED, 3).await;
         let (handle_tx, mut requests) = mpsc::channel(1);
 
@@ -2533,5 +2563,109 @@ mod tests {
                 piece.to_vec(),
             ))
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_disconnect_during_a_redial_leaves_no_uncounted_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, HONEST);
+        let (handle_tx, mut requests) = mpsc::channel(1);
+
+        manager.handle_message(ManagerMessage::Disconnected(HONEST.into()));
+        manager.handle_message(ManagerMessage::Connected(
+            HONEST.into(),
+            ConnectionHandle {
+                address: HONEST.into(),
+                choked: true,
+                queue: Default::default(),
+                pending_bytes: Default::default(),
+                receiving: Default::default(),
+                available_pieces: Bitfield::new(8),
+                tx: handle_tx,
+            },
+        ));
+
+        assert!(manager.connections.is_empty());
+        assert!(is_closed(&mut requests));
+        assert_eq!(
+            manager
+                .roster
+                .claim_due(TARGET_LIVE_PEERS, time::Instant::now() + REDIAL_BASE_DELAY),
+            [Peer::from(HONEST.parse::<std::net::SocketAddr>().unwrap())]
+        );
+    }
+
+    async fn choke_and_keep_alive(listener: TcpListener) {
+        let mut stream = greet(&listener).await;
+        stream.write_all(&[0, 0, 0, 2, 5, 0xFF]).await.unwrap();
+        while stream.write_all(&[0; 4]).await.is_ok() {
+            time::sleep(Duration::from_secs(20)).await;
+        }
+    }
+
+    async fn live_rows(events: &mut mpsc::UnboundedReceiver<ProgressEvent>, wanted: usize) {
+        time::timeout(Duration::from_secs(20), async {
+            while let Some(event) = events.recv().await {
+                if let ProgressEvent::Peers(rows) = event
+                    && rows
+                        .iter()
+                        .filter(|row| row.phase == PeerPhase::Choked && row.available_pieces == 8)
+                        .count()
+                        == wanted
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the slots never filled");
+    }
+
+    #[tokio::test]
+    async fn peers_that_never_unchoke_make_way_for_one_that_is_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let mut listeners = Vec::new();
+        for _ in 0..=TARGET_LIVE_PEERS {
+            listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
+        let peers = listeners
+            .iter()
+            .map(|listener| Peer::from(listener.local_addr().unwrap()))
+            .collect::<Vec<_>>();
+        let extra = listeners.pop().unwrap();
+        let chokers = listeners
+            .into_iter()
+            .map(|listener| tokio::spawn(choke_and_keep_alive(listener)))
+            .collect::<Vec<_>>();
+        let (manager, mut events) = manager_of_swarm(
+            dir.path(),
+            8,
+            &peers,
+            NO_TRACKER,
+            UNHURRIED_CHECKPOINTS,
+            shutdown,
+        );
+        let download = run(manager);
+        live_rows(&mut events, TARGET_LIVE_PEERS).await;
+        let filled_at = time::Instant::now();
+        let reached = tokio::spawn(async move { extra.accept().await.unwrap() });
+
+        while !reached.is_finished() && filled_at.elapsed() < 3 * UNHELPFUL_PEER_PATIENCE {
+            skip(Duration::from_secs(10)).await;
+            time::sleep(Duration::from_millis(50)).await;
+        }
+        let waited = filled_at.elapsed();
+
+        assert!(reached.is_finished(), "the extra peer was never dialled");
+        assert!(
+            waited >= UNHELPFUL_PEER_PATIENCE - Duration::from_secs(10)
+                && waited < UNHELPFUL_PEER_PATIENCE + Duration::from_secs(30),
+            "{waited:?}"
+        );
+        chokers.iter().for_each(tokio::task::JoinHandle::abort);
+        shutdown_tx.send(true).unwrap();
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
     }
 }

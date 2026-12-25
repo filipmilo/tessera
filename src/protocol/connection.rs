@@ -504,7 +504,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     pub async fn serve(&mut self) {
-        if let Err(error) = self.exchange().await {
+        if let Err(error) = self.exchange().await
+            && !self.rx.is_closed()
+        {
             tracing::info!("Peer {} disconnected: {}", self.peer.address(), error);
 
             let _ = self
@@ -1697,6 +1699,22 @@ mod tests {
         assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
         assert!(manager.recv().await.is_none());
         assert_eq!(opened_at.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_handle_keeps_a_later_socket_failure_to_itself() {
+        let (stream, peer) = tokio::io::duplex(1);
+        let (instructions, mut manager) = serve_over(ragged(), stream);
+        instructions
+            .send(ConnectionMessage::PieceRequest(0))
+            .await
+            .unwrap();
+        tokio::time::sleep(seconds(1)).await;
+
+        drop(instructions);
+        drop(peer);
+
+        assert!(manager.recv().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]
