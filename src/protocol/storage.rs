@@ -146,15 +146,26 @@ impl Storage {
     }
 
     #[cfg(test)]
-    pub fn read_piece(&mut self, index: u32) -> io::Result<Vec<u8>> {
+    pub fn read_piece(&self, index: u32) -> io::Result<Vec<u8>> {
         self.require_piece_index(index)?;
-        let size = self.layout.piece_size(index);
 
-        let mut piece = vec![0u8; size];
-        self.piece_spans(index).iter().try_for_each(|span| {
-            self.files[span.file].read_exact_at(&mut piece[span.range.clone()], span.file_offset)
-        })?;
-        Ok(piece)
+        self.read_block(index, 0, self.layout.piece_size(index) as u32)
+    }
+
+    #[cfg(test)]
+    pub fn read_block(&self, index: u32, begin: u32, length: u32) -> io::Result<Vec<u8>> {
+        self.require_piece_index(index)?;
+        self.require_block(index, begin, length)?;
+
+        let offset = self.layout.offset(index) + u64::from(begin);
+        let mut block = vec![0u8; length as usize];
+        spans(&self.lengths, offset, block.len())
+            .iter()
+            .try_for_each(|span| {
+                self.files[span.file]
+                    .read_exact_at(&mut block[span.range.clone()], span.file_offset)
+            })?;
+        Ok(block)
     }
 
     pub fn hash_piece(
@@ -216,6 +227,25 @@ impl Storage {
                 format!(
                     "piece {index} is beyond the torrent ({} pieces)",
                     self.layout.piece_count()
+                ),
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    fn require_block(&self, index: u32, begin: u32, length: u32) -> io::Result<()> {
+        let size = self.layout.piece_size(index);
+        let fits = begin
+            .checked_add(length)
+            .is_some_and(|end| end as usize <= size);
+
+        if length > 0 && fits {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "block of {length} bytes at {begin} is outside piece {index} ({size} bytes)"
                 ),
             ))
         }
@@ -526,7 +556,7 @@ mod tests {
         )
         .unwrap();
         let root = dir.path().join("root");
-        let mut owner = Storage::create(&root, &locked_info).unwrap();
+        let owner = Storage::create(&root, &locked_info).unwrap();
         owner.write_piece(0, b"abcdefgh").unwrap();
         fs::create_dir(root.join("a")).unwrap();
         fs::write(root.join("a/x.txt"), b"keep").unwrap();
@@ -538,14 +568,14 @@ mod tests {
         assert_eq!(contender.unwrap_err().kind(), io::ErrorKind::WouldBlock);
 
         drop(owner);
-        let mut resumed = Storage::create(dir.path(), &multi_info()).unwrap();
+        let resumed = Storage::create(dir.path(), &multi_info()).unwrap();
         assert_eq!(resumed.read_piece(0).unwrap(), b"keea");
     }
 
     #[test]
     fn a_piece_written_across_files_reads_back_identically() {
         let dir = tempfile::tempdir().unwrap();
-        let mut storage = Storage::create(dir.path(), &multi_info()).unwrap();
+        let storage = Storage::create(dir.path(), &multi_info()).unwrap();
         storage.write_piece(0, b"abcd").unwrap();
         storage.write_piece(1, b"efgh").unwrap();
 
@@ -553,6 +583,60 @@ mod tests {
         assert_eq!(contents(&dir, "root/y.bin"), b"defgh");
         assert_eq!(storage.read_piece(0).unwrap(), b"abcd");
         assert_eq!(storage.read_piece(1).unwrap(), b"efgh");
+    }
+
+    const RAGGED_WITH_EMPTY_FILES: &[u8] = b"d5:filesld6:lengthi3e4:pathl1:aeed6:lengthi0e4:pathl5:emptyeed6:lengthi0e4:pathl5:voidseed6:lengthi4e4:pathl1:beee4:name4:root12:piece lengthi5e6:pieces40:aaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbe";
+
+    fn ragged_storage(dir: &tempfile::TempDir) -> Storage {
+        let storage =
+            Storage::create(dir.path(), &parse_info(RAGGED_WITH_EMPTY_FILES).unwrap()).unwrap();
+        storage.write_piece(0, b"abcde").unwrap();
+        storage.write_piece(1, b"fg").unwrap();
+        storage
+    }
+
+    #[test]
+    fn a_block_is_read_across_file_boundaries_and_empty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = ragged_storage(&dir);
+
+        assert_eq!(storage.read_block(0, 1, 4).unwrap(), b"bcde");
+        assert_eq!(storage.read_block(0, 2, 2).unwrap(), b"cd");
+        assert_eq!(storage.read_block(0, 3, 1).unwrap(), b"d");
+    }
+
+    #[test]
+    fn a_block_is_read_from_the_short_final_piece() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = ragged_storage(&dir);
+
+        assert_eq!(storage.read_block(1, 0, 2).unwrap(), b"fg");
+        assert_eq!(storage.read_block(1, 1, 1).unwrap(), b"g");
+    }
+
+    #[test]
+    fn a_block_outside_its_piece_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = ragged_storage(&dir);
+
+        [
+            (2, 0, 1),
+            (u32::MAX, 0, 1),
+            (0, 0, 0),
+            (0, 0, 6),
+            (0, 5, 1),
+            (1, 1, 2),
+            (0, u32::MAX, 2),
+            (0, 1, u32::MAX),
+        ]
+        .into_iter()
+        .for_each(|(index, begin, length)| {
+            assert_eq!(
+                storage.read_block(index, begin, length).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{index} {begin} {length}"
+            );
+        });
     }
 
     #[test]
@@ -563,7 +647,7 @@ mod tests {
             .write_piece(0, b"abcd")
             .unwrap();
 
-        let mut reopened = Storage::create(dir.path(), &multi_info()).unwrap();
+        let reopened = Storage::create(dir.path(), &multi_info()).unwrap();
 
         assert_eq!(reopened.read_piece(0).unwrap(), b"abcd");
     }
@@ -629,7 +713,7 @@ mod tests {
     #[test]
     fn a_piece_index_beyond_the_torrent_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let mut storage = Storage::create(dir.path(), &multi_info()).unwrap();
+        let storage = Storage::create(dir.path(), &multi_info()).unwrap();
 
         assert_eq!(
             storage.write_piece(2, b"").unwrap_err().kind(),
@@ -648,7 +732,7 @@ mod tests {
         )
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let mut storage = Storage::create(dir.path(), &info).unwrap();
+        let storage = Storage::create(dir.path(), &info).unwrap();
 
         assert_eq!(
             storage.write_piece(5, b"").unwrap_err().kind(),
@@ -677,7 +761,7 @@ mod tests {
         )
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let mut storage = Storage::create(dir.path(), &info).unwrap();
+        let storage = Storage::create(dir.path(), &info).unwrap();
         storage.write_piece(0, b"abcd").unwrap();
         storage.write_piece(1, b"efg").unwrap();
 

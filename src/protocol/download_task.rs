@@ -1247,7 +1247,7 @@ mod tests {
             Storage::files_match(&dest, &torrent.info),
             "downloaded files are missing or have the wrong length"
         );
-        let mut storage = Storage::create(&dest, &torrent.info).unwrap();
+        let storage = Storage::create(&dest, &torrent.info).unwrap();
         torrent
             .info
             .pieces
