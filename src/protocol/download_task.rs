@@ -391,7 +391,7 @@ impl Metainfo {
         let output_path = Storage::root(&destination, &torrent.info);
         let pieces = DownloadTask::piece_hashes(&torrent.info);
         let piece_count = pieces.len();
-        let pending = paths.json.with_extension("recheck");
+        let pending = paths.recheck_marker();
         let interrupted = pending
             .try_exists()
             .map_err(|error| format!("{}: {error}", pending.display()))?;

@@ -83,6 +83,10 @@ impl StatePaths {
         }
     }
 
+    pub fn recheck_marker(&self) -> PathBuf {
+        self.json.with_extension("recheck")
+    }
+
     pub fn record_resolution(&self, state: &TorrentState) -> Result<(), String> {
         write_atomic(state, &self.resolution, &self.resolution_tmp).map_err(|error| {
             format!(
@@ -226,6 +230,13 @@ impl StateRecorder {
             paths,
             interval,
             last_write: None,
+        }
+    }
+
+    pub fn require_recheck(&self) {
+        let marker = self.paths.recheck_marker();
+        if let Err(error) = File::create(&marker) {
+            tracing::warn!(%error, path = %marker.display(), "Cannot request a recheck");
         }
     }
 

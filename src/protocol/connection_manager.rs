@@ -947,7 +947,10 @@ impl ConnectionManager {
                     tracing::warn!("{reason}");
                 }
 
-                (is_truncated && self.seeding).then_some(Outcome::Failed(reason))
+                is_truncated.then(|| {
+                    self.state.require_recheck();
+                    Outcome::Failed(reason)
+                })
             }
             ManagerMessage::Disconnected(Source {
                 address: peer_ip, ..

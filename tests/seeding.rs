@@ -218,6 +218,21 @@ impl Foreground {
     }
 }
 
+impl Foreground {
+    fn failure(&mut self) -> String {
+        let status = eventually(|| self.0.try_wait().unwrap());
+        let mut log = String::new();
+        self.0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut log)
+            .unwrap();
+        assert!(!status.success(), "{log}");
+        log
+    }
+}
+
 impl Drop for Foreground {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -625,6 +640,24 @@ impl Member {
         self.home().join("out/payload").join(path)
     }
 
+    fn resize(&self, path: &str, length: u64) {
+        fs::File::options()
+            .write(true)
+            .open(self.file(path))
+            .unwrap()
+            .set_len(length)
+            .unwrap();
+    }
+
+    fn truncate(&self, path: &str) {
+        self.resize(path, 10);
+    }
+
+    fn restore_length(&self, path: &str) {
+        let (_, length) = FILES.iter().find(|(name, _)| *name == path).unwrap();
+        self.resize(path, *length as u64);
+    }
+
     fn holding_everything(self) -> Self {
         let content = unrepeating_content();
         FILES.iter().fold(0, |offset, &(path, length)| {
@@ -711,25 +744,43 @@ fn a_leecher_downloads_everything_over_a_connection_the_seeder_opened() {
 }
 
 #[test]
+fn a_download_whose_files_were_truncated_stops_and_recovers_on_the_next_start() {
+    let healthy = Member::knowing(None).holding_everything();
+    let _healthy = healthy.seed_complete_data();
+    let healthy_port = healthy.listening_port();
+    let damaged = Member::knowing(None).holding_everything();
+    fs::write(damaged.file("last.bin"), []).unwrap();
+    let mut downloading = Foreground::download(
+        damaged.home(),
+        &["--dest", "out", "--recheck", "--port", "0"],
+    );
+    let leecher = Member::knowing(Some(damaged.listening_port()));
+    damaged.truncate("first.bin");
+
+    let _leeching = Foreground::download(leecher.home(), &["--dest", "out", "--port", "0"]);
+
+    assert!(downloading.failure().contains("cannot read piece"));
+    fs::write(
+        damaged.home().join("sample.torrent"),
+        multi_file_metainfo(&Tracker::listing(Some(healthy_port)).url),
+    )
+    .unwrap();
+    damaged.restore_length("first.bin");
+    let log = Foreground::download(damaged.home(), &["--dest", "out", "--port", "0"]).finish();
+    assert!(log.contains("already_have=1 "), "{log}");
+    damaged.assert_holds_the_payload();
+}
+
+#[test]
 fn a_seeder_whose_files_were_truncated_stops_with_the_reason() {
     let seeder = Member::knowing(None).holding_everything();
     let mut seeding = seeder.seed_complete_data();
     let leecher = Member::knowing(Some(seeder.listening_port()));
-    fs::File::options()
-        .write(true)
-        .open(seeder.file("nested/large.bin"))
-        .unwrap()
-        .set_len(10)
-        .unwrap();
+    seeder.truncate("nested/large.bin");
 
     let _leeching = Foreground::download(leecher.home(), &["--dest", "out", "--port", "0"]);
 
-    let status = eventually(|| seeding.0.try_wait().unwrap());
-    assert!(!status.success());
-    let mut log = String::new();
-    let mut stdout = seeding.0.stdout.take().unwrap();
-    stdout.read_to_string(&mut log).unwrap();
-    assert!(log.contains("cannot read piece"), "{log}");
+    assert!(seeding.failure().contains("cannot read piece"));
     wait_for_record(seeder.home(), |record| record.get("seeding").is_none());
 }
 
