@@ -2,7 +2,7 @@
 
 ## What it is
 
-A Rust BitTorrent v1 client that downloads single- and multi-file torrents from `.torrent` files and magnet links, resumes saved downloads, and shows progress in a live terminal dashboard. Downloads can also run in the foreground without a dashboard or as detached background processes. Start them on this machine or on a server over SSH, including from desktop file and link handlers.
+A Rust BitTorrent v1 client that downloads single- and multi-file torrents from `.torrent` files and magnet links, resumes saved downloads, uploads to other peers, and shows progress in a live terminal dashboard. It can keep seeding after a download completes. Downloads can also run in the foreground without a dashboard or as detached background processes. Start them on this machine or on a server over SSH, including from desktop file and link handlers.
 
 Watch Tessera download and verify a 1.6 GiB Proxmox VE ISO from local peers in this 42-second time-lapse.
 
@@ -62,13 +62,33 @@ In the attached TUI, press **S** to stop the download and save progress or **Esc
 
 Without a destination prompt, `download` uses `--dest`, then the configured destination, then the current directory. Use the same destination and state directory when resuming. The state directory is chosen from `--state-dir`, `TESSERA_STATE_DIR`, `$XDG_STATE_HOME/tessera`, then `~/.local/state/tessera`. It stores a JSON progress record, a copy of the torrent, a lock and a live Unix socket keyed by info hash. A saved download that has gone more than 15 seconds without an update appears as `interrupted` in the status table.
 
-The dashboard shows the piece number under `IN FLIGHT` and the bytes received for that piece under `RECEIVED`. Transfer speed includes incoming blocks. The piece count and saved progress advance after verification and writing to disk. A peer with outstanding requests gets 90 seconds to deliver the next valid block before Tessera disconnects and releases its requests.
+The dashboard shows the piece number under `IN FLIGHT` and the bytes received for that piece under `RECEIVED`. `DOWN` and `UP` show the transfer rate for each peer. Narrow terminals leave out `IN FLIGHT` and `RECEIVED`. Download speed includes incoming blocks. The piece count and saved progress advance after verification and writing to disk. A peer with outstanding requests gets 90 seconds to deliver the next valid block before Tessera disconnects and releases its requests.
 
 To stop a download from another terminal, use a name or hash prefix from `status`, for example `tessera stop debian --state-dir "$STATE"`. The worker must support stop requests. Resume by repeating the download command with the same destination and state directory.
 
 Tessera accepts incoming peer connections on port 6881. If that port is busy it tries 6881 to 6889 and then any free port, and it reports the one in use. Pass `--port` to ask for a different one. Set `TESSERA_LISTEN_ADDRESS` to an IP address to listen on that address only.
 
-Pass `download --seed` to keep serving the data to other peers after the download completes, or to serve data that is already complete. Add `--recheck` for complete files that Tessera has no saved state for, such as files downloaded by another client. `status` shows such a job as `seeding` with its upload rate. Stop it with `tessera stop` or Esc in a foreground dashboard. In an attached dashboard Esc only detaches.
+### Seed
+
+Tessera uploads verified pieces to interested peers while it downloads, and stops when the download completes. Pass `download --seed` to keep serving the data afterwards, or to serve data that is already complete. `open` has no seeding option.
+
+```sh
+tessera download "$TORRENT" --dest "$DEST" --seed --detach
+```
+
+Files that Tessera has no saved state for, such as files downloaded by another client, need `--recheck`. It verifies them against the piece hashes before seeding. Point `--dest` at the directory that contains the file or the torrent's top-level folder. `--recheck` resizes files whose length differs and fetches any piece that fails verification, so keep a copy of data you cannot replace.
+
+```sh
+tessera download "$TORRENT" --dest "$DEST" --recheck --seed
+```
+
+`status` shows a seeding job as `seeding` with its upload rate. Stop it with `tessera stop`, or with Esc in a foreground dashboard. In an attached dashboard Esc only detaches.
+
+The choking policy is a simple placeholder. At most four interested peers are unchoked at a time, in the order they connected, and each keeps its slot while it stays connected and interested. There is no rate-based ranking, optimistic unchoke, anti-snubbing or upload limit, so a slow or idle peer can hold a slot while others wait.
+
+### Let peers connect to you
+
+Peers can only connect to you if they can reach your listening port. Behind a router, forward that TCP port to the machine running Tessera, using the same port number on both sides, and allow it through any firewall. Tessera announces the port it listens on and does not set up forwarding with UPnP or NAT-PMP. Give each download that runs at the same time its own `--port` and forwarding rule. Without forwarding, Tessera can still exchange data over the connections it opens itself.
 
 Foreground headless logs go to stdout by default. TUI and detached downloads default to `tessera.log` in the state directory. Use `--log-file` to choose a different path.
 
@@ -375,6 +395,7 @@ There is no published container image yet. For a local Linux image, put the buil
 
 ```sh
 docker run --rm \
+  -p 6881:6881 \
   -v "$DEST:/downloads" \
   -v "$STATE:/state" \
   -v "$TORRENT:/input.torrent:ro" \
@@ -383,21 +404,25 @@ docker run --rm \
   download /input.torrent --dest /downloads --headless
 ```
 
+The `-p` option publishes the port that peers connect to. Use the same number inside and outside the container, because Tessera announces the port it listens on inside. To use another one, change both sides of `-p` and pass the same number to `--port`. If the port is busy inside the container, Tessera moves to another port that is not published. Add `--seed` to keep the container serving after the download completes.
+
 Keep both writable mounts to resume across container runs. The state mount also holds progress and any logs explicitly directed there.
 
 ## Protocol support
 
-The client downloads from peers it dials and from peers that connect to it. It does not seed after a download completes.
+The client exchanges pieces with peers it dials and with peers that connect to it. It uploads while downloading, and keeps seeding after completion only with `download --seed`.
 
-Tessera tries trackers in tier order. If a tracker fails or takes more than 15 seconds to respond, Tessera tries the next one. UDP tracker URLs need an explicit port. UDP announces go directly to the tracker, so an HTTP proxy does not carry them. Every download announce reports the bytes verified in this session and the bytes left.
+Tessera tries trackers in tier order. If a tracker fails or takes more than 15 seconds to respond, Tessera tries the next one. UDP tracker URLs need an explicit port. UDP announces go directly to the tracker, so an HTTP proxy does not carry them. Announces report the bytes uploaded and verified in this session and the bytes left.
 
 A download does not wait for the first tracker answer before it can be stopped or followed. If the first announce fails, Tessera retries after 10 seconds and doubles the wait up to 5 minutes until a tracker answers. The download fails instead if every tracker refuses the announce while no peer is connected, or if the torrent lists no supported tracker.
 
-Tessera keeps up to 50 peers connected or connecting and remembers up to 200 addresses per download. It redials a peer that fails or disconnects after 15 seconds, doubling the wait after each further failure up to five minutes. A verified piece from that peer resets the wait. A peer that sends nothing for 150 seconds, or leaves a requested block outstanding for 90 seconds without progress, is disconnected. One that keeps sending other messages in the meantime may be given 30 seconds longer. A peer that sends three pieces that fail verification is banned until Tessera exits.
+Tessera keeps up to 50 peers connected or connecting and remembers up to 200 addresses per download. It redials a peer that fails or disconnects after 15 seconds, doubling the wait after each further failure up to five minutes. A verified piece from that peer resets the wait. A peer that sends nothing for 150 seconds, or leaves a requested block outstanding for 90 seconds without progress, is disconnected. One that keeps sending other messages in the meantime may be given 30 seconds longer. A peer that sends three pieces that fail verification is banned until Tessera exits. For a peer that connected to Tessera, the ban covers its IP address. Peers that connect to Tessera can take at most 35 of the 50 slots, and at most five per IP address.
 
-When all 50 slots are taken and another address is ready to be dialled, Tessera disconnects a peer that has given it nothing to fetch for three minutes. This covers peers that keep it choked and peers with no piece it needs. It starts with the longest unhelpful peer and rotates out the next one only when no dial is in progress.
+When all 50 slots are taken and another address is ready to be dialled, Tessera disconnects a peer that has been unhelpful for three minutes. A peer is helpful while Tessera is fetching from it or uploading to it, and, during seeding, while it is interested in the data. The longest unhelpful peer goes first, and the next one only when no dial is in progress. When the slots open to incoming peers are full, a new one can take the place of an incoming peer that has been unhelpful for three minutes.
 
-While fewer than 20 peers are connected, Tessera asks the tracker for more before the next regular announce. These requests are at least 60 seconds apart. The gap doubles towards the tracker's own interval while requests fail or list no new address, and drops back to 60 seconds when a new one appears.
+While seeding, Tessera disconnects peers that already have every piece and does not dial them again during that run.
+
+While fewer than 20 of the peers it dialled are connected, Tessera asks the tracker for more before the next regular announce. These requests are at least 60 seconds apart. The gap doubles towards the tracker's own interval while requests fail or list no new address, and drops back to 60 seconds when a new one appears.
 
 HTTP trackers can return IPv4 and IPv6 peers in compact or dictionary form. Entries that give a host name instead of an IP address are skipped.
 
@@ -411,7 +436,7 @@ HTTP trackers can return IPv4 and IPv6 peers in compact or dictionary form. Entr
 | IPv6 UDP tracker announces | [15](https://www.bittorrent.org/beps/bep_0015.html) | ❌ Missing |
 | Multi-tracker `announce-list` | [12](https://www.bittorrent.org/beps/bep_0012.html) | ✅ Supported |
 | Compact and dictionary peer lists | [3](https://www.bittorrent.org/beps/bep_0003.html), [23](https://www.bittorrent.org/beps/bep_0023.html) | ✅ Supported |
-| Peer handshake and download-side messages (choke, unchoke, interested, have, bitfield, request, piece, cancel) | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
+| Peer handshake and messages (choke, unchoke, interested, have, bitfield, request, piece, cancel) | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
 | Keep-alives and inactivity timeout | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
 | Redialling lost peers with backoff | — | ✅ Supported |
 | Request pipelining | — | ✅ Supported |
@@ -421,7 +446,8 @@ HTTP trackers can return IPv4 and IPv6 peers in compact or dictionary form. Entr
 | Sparse preallocation of files | — | ✅ Supported |
 | Resume from saved progress | — | ✅ Supported |
 | Incoming connections | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
-| Uploading / seeding (peer requests are not served, no choking algorithm) | [3](https://www.bittorrent.org/beps/bep_0003.html) | ❌ Missing |
+| Uploading, and seeding with `--seed` | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
+| Choking algorithm (rate-based, optimistic unchoke, anti-snubbing) | [3](https://www.bittorrent.org/beps/bep_0003.html) | ❌ Missing, four fixed upload slots as a placeholder |
 | DHT | [5](https://www.bittorrent.org/beps/bep_0005.html) | ❌ Missing |
 | Peer exchange (PEX) | [11](https://www.bittorrent.org/beps/bep_0011.html) | ❌ Missing |
 | BitTorrent v1 magnet links and metadata exchange | [9](https://www.bittorrent.org/beps/bep_0009.html), [10](https://www.bittorrent.org/beps/bep_0010.html) | ✅ Supported with trackers or verified cached metainfo |
