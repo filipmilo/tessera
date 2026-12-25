@@ -976,7 +976,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         if let Err(error) = self.exchange().await
             && !self.rx.is_closed()
         {
-            tracing::info!("Peer {} disconnected: {}", self.peer.address(), error);
+            let address = self.peer.address();
+            if self.inbound {
+                tracing::debug!("Peer {address} disconnected: {error}");
+            } else {
+                tracing::info!("Peer {address} disconnected: {error}");
+            }
 
             let _ = self
                 .tx

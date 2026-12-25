@@ -1048,7 +1048,7 @@ impl ConnectionManager {
             self.release_peer(&existing);
         }
         self.roster.admit_incoming(peer, now);
-        tracing::info!("Peer: {address} -> Incoming");
+        tracing::debug!("Peer: {address} -> Incoming");
         self.register(address, handle);
     }
 
@@ -1137,7 +1137,7 @@ impl ConnectionManager {
                 .is_some_and(|conn| conn.available_pieces.is_completed());
 
         if is_useless {
-            tracing::info!("Dropping peer {address}: it already has every piece");
+            tracing::debug!("Dropping peer {address}: it already has every piece");
             self.roster.retire(address);
             self.release_connection(address);
         }

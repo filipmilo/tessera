@@ -657,9 +657,9 @@ impl Member {
         });
     }
 
-    fn stop_seeding(&self, seeder: Foreground) -> String {
+    fn stop_seeding(&self, seeder: Foreground) {
         assert_eq!(run(self.home(), &["stop", "payload"]), "Seeding stopped\n");
-        seeder.finish()
+        seeder.finish();
     }
 
     fn assert_uploaded_everything_without_completing(&self) {
@@ -689,8 +689,7 @@ fn a_leecher_downloads_a_multi_file_torrent_from_a_seeder_it_dials() {
 
     leecher.assert_holds_the_payload();
     assert_eq!(leecher.tracker.count("completed"), 1);
-    let log = seeder.stop_seeding(seeding);
-    assert!(log.contains("-> Incoming"), "{log}");
+    seeder.stop_seeding(seeding);
     seeder.assert_uploaded_everything_without_completing();
 }
 
@@ -705,8 +704,7 @@ fn a_leecher_downloads_everything_over_a_connection_the_seeder_opened() {
     leecher.tracker.wait_for("completed");
 
     leecher.assert_holds_the_payload();
-    let log = leecher.stop_seeding(leeching);
-    assert!(log.contains("-> Incoming"), "{log}");
+    leecher.stop_seeding(leeching);
     assert_eq!(leecher.tracker.count("completed"), 1);
     seeder.stop_seeding(seeding);
     seeder.assert_uploaded_everything_without_completing();
