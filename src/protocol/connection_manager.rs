@@ -218,6 +218,7 @@ pub struct ConnectionManager {
     seeding: bool,
     owes_completed: bool,
     has_unreadable_data: bool,
+    is_damaged: bool,
     completed_announce: Option<tokio::task::JoinHandle<()>>,
     replenisher: tokio::task::JoinHandle<()>,
     shutdown: watch::Receiver<bool>,
@@ -298,6 +299,7 @@ impl ConnectionManager {
             seeding: false,
             owes_completed: false,
             has_unreadable_data: false,
+            is_damaged: false,
             completed_announce: None,
             piece_hashes,
             write_piece: Arc::new(move |index, piece: &[u8]| storage.write_piece(index, piece)),
@@ -565,9 +567,15 @@ impl ConnectionManager {
             self.announce_completion(FAREWELL_TIMEOUT);
         }
         self.seeding = false;
+        let stays_completed = holds_everything && !self.is_damaged;
+        if let Outcome::Failed(reason) = &outcome
+            && !stays_completed
+        {
+            self.state.explain_failure(reason);
+        }
         let tx = self.progress_tx.clone();
         let outcome = outcome.finish(&tx, |status| {
-            self.record_state(if holds_everything {
+            self.record_state(if stays_completed {
                 Status::Completed
             } else {
                 status
@@ -948,6 +956,7 @@ impl ConnectionManager {
                 }
 
                 is_truncated.then(|| {
+                    self.is_damaged = true;
                     self.state.require_recheck();
                     Outcome::Failed(reason)
                 })

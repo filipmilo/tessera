@@ -928,13 +928,10 @@ impl DownloadSession {
         let transfer = manager.transfer();
         drop(manager);
         let event = match outcome {
-            Outcome::Completed => Some(Event::Completed),
-            Outcome::Stopped | Outcome::SeedingStopped => Some(Event::Stopped),
-            Outcome::Failed(_) => None,
+            Outcome::Completed => Event::Completed,
+            Outcome::Stopped | Outcome::SeedingStopped | Outcome::Failed(_) => Event::Stopped,
         };
-        if let Some(event) = event {
-            trackers.announce_terminal(event, transfer).await;
-        }
+        trackers.announce_terminal(event, transfer).await;
         outcome
     }
 }

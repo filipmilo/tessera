@@ -240,6 +240,10 @@ impl StateRecorder {
         }
     }
 
+    pub fn explain_failure(&mut self, reason: &str) {
+        self.state.error = Some(reason.to_string());
+    }
+
     pub fn state(&self) -> &TorrentState {
         &self.state
     }

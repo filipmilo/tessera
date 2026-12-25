@@ -690,6 +690,13 @@ impl Member {
         });
     }
 
+    fn assert_failed_visibly(&self) {
+        let table = run(self.home(), &["status"]);
+        assert!(table.contains("failed — cannot read piece"), "{table}");
+        assert!(records(self.home())[0].get("seeding").is_none());
+        assert_eq!(self.tracker.count("stopped"), 1);
+    }
+
     fn stop_seeding(&self, seeder: Foreground) {
         assert_eq!(run(self.home(), &["stop", "payload"]), "Seeding stopped\n");
         seeder.finish();
@@ -760,6 +767,7 @@ fn a_download_whose_files_were_truncated_stops_and_recovers_on_the_next_start() 
     let _leeching = Foreground::download(leecher.home(), &["--dest", "out", "--port", "0"]);
 
     assert!(downloading.failure().contains("cannot read piece"));
+    damaged.assert_failed_visibly();
     fs::write(
         damaged.home().join("sample.torrent"),
         multi_file_metainfo(&Tracker::listing(Some(healthy_port)).url),
@@ -772,8 +780,10 @@ fn a_download_whose_files_were_truncated_stops_and_recovers_on_the_next_start() 
 }
 
 #[test]
-fn a_seeder_whose_files_were_truncated_stops_with_the_reason() {
-    let seeder = Member::knowing(None).holding_everything();
+fn a_seeder_whose_files_were_truncated_fails_visibly_and_recovers_on_the_next_start() {
+    let healthy = Member::knowing(None).holding_everything();
+    let _healthy = healthy.seed_complete_data();
+    let seeder = Member::knowing(Some(healthy.listening_port())).holding_everything();
     let mut seeding = seeder.seed_complete_data();
     let leecher = Member::knowing(Some(seeder.listening_port()));
     seeder.truncate("nested/large.bin");
@@ -781,7 +791,11 @@ fn a_seeder_whose_files_were_truncated_stops_with_the_reason() {
     let _leeching = Foreground::download(leecher.home(), &["--dest", "out", "--port", "0"]);
 
     assert!(seeding.failure().contains("cannot read piece"));
-    wait_for_record(seeder.home(), |record| record.get("seeding").is_none());
+    seeder.assert_failed_visibly();
+    let log = Foreground::download(seeder.home(), &["--dest", "out", "--port", "0"]).finish();
+    assert!(log.contains("already_have=1 "), "{log}");
+    seeder.assert_holds_the_payload();
+    assert!(records(seeder.home())[0].get("error").is_none());
 }
 
 #[test]
