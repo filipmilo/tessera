@@ -581,26 +581,29 @@ impl RunningDownload {
         let shutdown = socket.download_stop.subscribe();
         let outcome = match stage {
             DownloadStage::Ready(session) if session.is_complete() => {
-                let incoming = Incoming::closed(port);
+                let network = Network::closed(port);
                 session
-                    .run(progress_tx.clone(), shutdown, false, incoming)
+                    .run(progress_tx.clone(), shutdown, false, network)
                     .await
             }
             DownloadStage::Ready(session) => {
-                let incoming = listen(port, &progress_tx).await;
+                let network = Network::open(port).await;
                 session
-                    .run(progress_tx.clone(), shutdown, false, incoming)
+                    .run(progress_tx.clone(), shutdown, false, network)
                     .await
             }
             DownloadStage::Resolving(session) => {
-                let incoming = listen(port, &progress_tx).await;
+                let network = Network::open(port).await;
+                if let Some(line) = network.event.as_ref().and_then(ProgressEvent::log_line) {
+                    tracing::info!("{line}");
+                }
                 run_magnet(
                     *session,
                     &paths,
                     &progress_tx,
                     shutdown,
                     Arc::clone(&lock),
-                    incoming,
+                    network,
                 )
                 .await
             }
@@ -614,10 +617,26 @@ impl RunningDownload {
     }
 }
 
-async fn listen(port: u16, progress_tx: &UnboundedSender<ProgressEvent>) -> Incoming {
-    let (incoming, event) = Incoming::open(port).await;
-    let _ = progress_tx.send(event);
-    incoming
+struct Network {
+    incoming: Incoming,
+    event: Option<ProgressEvent>,
+}
+
+impl Network {
+    fn closed(port: u16) -> Self {
+        Self {
+            incoming: Incoming::closed(port),
+            event: None,
+        }
+    }
+
+    async fn open(port: u16) -> Self {
+        let (incoming, event) = Incoming::open(port).await;
+        Self {
+            incoming,
+            event: Some(event),
+        }
+    }
 }
 
 async fn run_magnet(
@@ -626,7 +645,7 @@ async fn run_magnet(
     progress_tx: &UnboundedSender<ProgressEvent>,
     mut shutdown: watch::Receiver<bool>,
     lock: Arc<File>,
-    incoming: Incoming,
+    network: Network,
 ) -> Outcome {
     let MetadataSession {
         magnet,
@@ -648,7 +667,7 @@ async fn run_magnet(
             resolved = magnet_cache::resolve(
                 &magnet,
                 &paths.torrent,
-                incoming.port,
+                network.incoming.port,
                 |received, total| {
                     let _ = progress_tx.send(ProgressEvent::MetadataProgress { received, total });
                 }
@@ -688,7 +707,7 @@ async fn run_magnet(
             match session {
                 Ok(Some(session)) => {
                     session
-                        .run(progress_tx.clone(), shutdown, true, incoming)
+                        .run(progress_tx.clone(), shutdown, true, network)
                         .await
                 }
                 Ok(None) => finish_resolution(state, paths, progress_tx, Outcome::Stopped),
@@ -783,7 +802,7 @@ impl DownloadSession {
         progress_tx: UnboundedSender<ProgressEvent>,
         shutdown: watch::Receiver<bool>,
         is_magnet: bool,
-        incoming: Incoming,
+        network: Network,
     ) -> Outcome {
         let Self {
             torrent,
@@ -810,6 +829,10 @@ impl DownloadSession {
             output_path: output_path.display().to_string(),
             already_have,
         });
+        let Network { incoming, event } = network;
+        if let Some(event) = event {
+            let _ = progress_tx.send(event);
+        }
 
         if already_have == pieces.len() {
             return Outcome::Completed.finish(&progress_tx, |status| {
@@ -993,8 +1016,8 @@ mod tests {
             let (progress_tx, events) = tokio::sync::mpsc::unbounded_channel();
             let task = tokio::spawn(async move {
                 let _lock = _lock;
-                let incoming = Incoming::closed(DEFAULT_LISTEN_PORT);
-                session.run(progress_tx, shutdown, false, incoming).await
+                let network = Network::closed(DEFAULT_LISTEN_PORT);
+                session.run(progress_tx, shutdown, false, network).await
             });
             Self {
                 dir,
@@ -1117,6 +1140,10 @@ mod tests {
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         let download = tokio::spawn(running.run(tx));
 
+        assert!(matches!(
+            events.recv().await,
+            Some(ProgressEvent::Started { .. })
+        ));
         let Some(ProgressEvent::Listening {
             port,
             instead_of: None,
@@ -1132,6 +1159,54 @@ mod tests {
                 .await
                 .is_ok()
         );
+        stop.send_replace(true);
+        drop(request_line(&tracker).await);
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_keeps_the_listening_line_of_a_real_download() {
+        let (tracker, url) = silent_tracker().await;
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("sample.torrent");
+        let bytes = TorrentBytes {
+            announce: url,
+            ..TorrentBytes::default()
+        };
+        fs::write(&torrent, bytes.encode()).unwrap();
+        let args = DownloadArgs {
+            dest: Some(dir.path().join("out")),
+            port: Some(0),
+            ..Default::default()
+        };
+        let (_, hub_events) = tokio::sync::mpsc::unbounded_channel();
+        let running = DownloadTask::lock(&torrent, dir.path())
+            .unwrap()
+            .serve(args, Arc::new(Hub::spawn(hub_events)))
+            .await
+            .unwrap();
+        let stop = running.stop_sender();
+        let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let download = tokio::spawn(running.run(tx));
+        let _hung = request_line(&tracker).await;
+        let now = Instant::now();
+        let mut app = crate::tui::app::App::new(events, now);
+
+        app.apply_pending_events(now);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::app::render(frame, &app, now))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Listening for peers on port"), "{screen}");
         stop.send_replace(true);
         drop(request_line(&tracker).await);
         assert_eq!(download.await.unwrap(), Outcome::Stopped);
@@ -1181,10 +1256,6 @@ mod tests {
         );
         running.stop_sender().send_replace(true);
         assert_eq!(running.run(tx).await, Outcome::Stopped);
-        assert!(matches!(
-            events.recv().await,
-            Some(ProgressEvent::Listening { .. })
-        ));
         assert!(matches!(
             events.recv().await,
             Some(ProgressEvent::Resolving { .. })
