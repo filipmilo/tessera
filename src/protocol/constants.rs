@@ -39,6 +39,7 @@ pub const PEER_RATE_WINDOW: Duration = Duration::from_secs(20);
 pub const UNHELPFUL_PEER_PATIENCE: Duration = Duration::from_secs(3 * 60);
 pub const MIN_ANNOUNCE_GAP: Duration = Duration::from_secs(60);
 pub const TRACKER_TIMEOUT: Duration = Duration::from_secs(15);
+pub const FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
 pub const ANNOUNCE_RETRY_BASE_DELAY: Duration = Duration::from_secs(10);
 pub const ANNOUNCE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5 * 60);
 pub const ROSTER_CAP: usize = 2 * NUMBER_OF_WANTED_PEERS;

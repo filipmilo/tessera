@@ -1,6 +1,7 @@
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use rand::seq::SliceRandom;
@@ -8,7 +9,7 @@ use reqwest::Url;
 use tokio::task::JoinSet;
 
 use super::{
-    constants::TRACKER_TIMEOUT,
+    constants::{FAREWELL_TIMEOUT, TRACKER_TIMEOUT},
     tracker::{Event, PeerInfo, TrackerError, TrackerRequest, Transfer, tracker_url},
 };
 
@@ -16,6 +17,9 @@ use super::{
 struct Roster {
     tiers: Vec<Vec<Url>>,
     joined: HashSet<Url>,
+    answered: HashSet<Url>,
+    told_completed: HashSet<Url>,
+    finished_at: Option<Transfer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +52,9 @@ impl TrackerTiers {
             roster: Arc::new(Mutex::new(Roster {
                 tiers,
                 joined: HashSet::new(),
+                answered: HashSet::new(),
+                told_completed: HashSet::new(),
+                finished_at: None,
             })),
             prefer_peers: false,
         }
@@ -98,7 +105,9 @@ impl TrackerTiers {
                 reason: error.describe(url),
             });
 
-        if is_joining && result.is_err() {
+        if result.is_ok() {
+            self.roster().answered.insert(url.clone());
+        } else if is_joining {
             self.roster().joined.remove(url);
         }
 
@@ -146,6 +155,62 @@ impl TrackerTiers {
         })
     }
 
+    pub async fn announce_progress(&self, transfer: Transfer) -> Result<PeerInfo, AnnounceFailure> {
+        let answer = self.announce(transfer).await;
+
+        if answer.is_ok() {
+            self.announce_completed(transfer, TRACKER_TIMEOUT).await;
+        }
+
+        answer
+    }
+
+    pub fn download_finished(&self, transfer: Transfer) {
+        self.roster().finished_at.get_or_insert(transfer);
+    }
+
+    pub async fn announce_completed(&self, transfer: Transfer, limit: Duration) {
+        let Some((finished_at, untold)) = self.claim_untold_trackers() else {
+            return;
+        };
+        let transfer = Transfer {
+            uploaded: transfer.uploaded.max(finished_at.uploaded),
+            ..finished_at
+        };
+        let mut announces: JoinSet<Option<Url>> = untold
+            .into_iter()
+            .map(|url| {
+                let request = self.request.clone();
+                async move {
+                    let accepted = request
+                        .announce_event(&url, Event::Completed, transfer, limit)
+                        .await;
+                    (!accepted).then_some(url)
+                }
+            })
+            .collect();
+
+        while let Some(announced) = announces.join_next().await {
+            if let Ok(Some(url)) = announced {
+                self.roster().told_completed.remove(&url);
+            }
+        }
+    }
+
+    fn claim_untold_trackers(&self) -> Option<(Transfer, Vec<Url>)> {
+        let mut roster = self.roster();
+        let finished_at = roster.finished_at?;
+        let untold = roster
+            .answered
+            .difference(&roster.told_completed)
+            .cloned()
+            .collect::<Vec<_>>();
+
+        roster.told_completed.extend(untold.iter().cloned());
+
+        Some((finished_at, untold))
+    }
+
     pub async fn announce_terminal(&self, event: Event, transfer: Transfer) {
         let mut announces: JoinSet<()> = self
             .roster()
@@ -154,7 +219,11 @@ impl TrackerTiers {
             .cloned()
             .map(|url| {
                 let request = self.request.clone();
-                async move { request.announce_terminal(&url, event, transfer).await }
+                async move {
+                    request
+                        .announce_event(&url, event, transfer, FAREWELL_TIMEOUT)
+                        .await;
+                }
             })
             .collect();
 
@@ -165,7 +234,6 @@ impl TrackerTiers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, UdpSocket},
@@ -558,6 +626,45 @@ mod tests {
 
         assert_eq!(refusing.events(), [event("started")]);
         assert_eq!(accepting.events(), [event("started"), event("completed")]);
+    }
+
+    #[tokio::test]
+    async fn completion_is_repeated_until_the_tracker_accepts_it_and_never_again() {
+        let tracker = FakeTracker::start(ACCEPTED).await;
+        let trackers = tiers(vec![vec![&tracker.url]]);
+        trackers.announce_progress(FRESH).await.unwrap();
+        trackers.download_finished(figures(8, 0));
+
+        tracker.reply_with(REFUSED);
+        trackers.announce_completed(FRESH, FAREWELL_TIMEOUT).await;
+        tracker.reply_with(ACCEPTED);
+        trackers.announce_progress(PROGRESSED).await.unwrap();
+        trackers.announce_progress(PROGRESSED).await.unwrap();
+        trackers.announce_completed(FRESH, FAREWELL_TIMEOUT).await;
+
+        assert_eq!(
+            tracker.events(),
+            [
+                event("started"),
+                event("completed"),
+                None,
+                event("completed"),
+                None
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_waits_for_a_tracker_to_answer_and_for_the_download_to_finish() {
+        let tracker = FakeTracker::start(ACCEPTED).await;
+        let trackers = tiers(vec![vec![&tracker.url]]);
+
+        trackers.download_finished(figures(8, 0));
+        trackers.announce_completed(FRESH, FAREWELL_TIMEOUT).await;
+        assert!(tracker.events().is_empty());
+        trackers.announce_progress(FRESH).await.unwrap();
+
+        assert_eq!(tracker.events(), [event("started"), event("completed")]);
     }
 
     #[tokio::test]

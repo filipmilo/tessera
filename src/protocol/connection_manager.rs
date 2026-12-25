@@ -27,8 +27,8 @@ use super::{
     constants::{
         ANNOUNCE_RETRY_BASE_DELAY, ANNOUNCE_RETRY_MAX_DELAY, CROSSING_DIAL_WINDOW,
         END_GAME_BYTE_BUDGET, END_GAME_MAX_OWNERS, END_GAME_MIN_OWNERS, END_GAME_PIECE_THRESHOLD,
-        MAX_BAD_PIECES, MIN_ANNOUNCE_GAP, PEER_FLOOR, REQUEST_WINDOW_BYTES, ROSTER_CAP,
-        TARGET_LIVE_PEERS,
+        FAREWELL_TIMEOUT, MAX_BAD_PIECES, MIN_ANNOUNCE_GAP, PEER_FLOOR, REQUEST_WINDOW_BYTES,
+        ROSTER_CAP, TARGET_LIVE_PEERS, TRACKER_TIMEOUT,
     },
     download_task::Outcome,
     listener::accept_peers,
@@ -36,7 +36,7 @@ use super::{
     piece_layout::PieceLayout,
     state::{Live, STATE_WRITE_INTERVAL, StateRecorder, Status},
     storage::Storage,
-    tracker::{Event, Peer, PeerInfo, Transfer},
+    tracker::{Peer, PeerInfo, Transfer},
     tracker_tiers::{AnnounceFailure, TrackerTiers},
     utils::{hex, sha1},
 };
@@ -217,7 +217,6 @@ pub struct ConnectionManager {
     seed: bool,
     seeding: bool,
     owes_completed: bool,
-    has_announced: bool,
     has_unreadable_data: bool,
     completed_announce: Option<tokio::task::JoinHandle<()>>,
     replenisher: tokio::task::JoinHandle<()>,
@@ -268,7 +267,7 @@ impl ConnectionManager {
         let transfer = watch::Sender::new(transfer);
         let announcer = trackers.clone();
         let replenisher = tokio::spawn(Self::keep_announcing(
-            async move |current| announcer.announce(current).await,
+            async move |current| announcer.announce_progress(current).await,
             transfer.subscribe(),
             announce_rx,
             tx.clone(),
@@ -298,7 +297,6 @@ impl ConnectionManager {
             seed: false,
             seeding: false,
             owes_completed: false,
-            has_announced: false,
             has_unreadable_data: false,
             completed_announce: None,
             piece_hashes,
@@ -564,7 +562,7 @@ impl ConnectionManager {
         while self.checkpoints.join_next().await.is_some() {}
         let holds_everything = self.seed && self.bitfield.is_completed();
         if holds_everything {
-            self.announce_completion();
+            self.announce_completion(FAREWELL_TIMEOUT);
         }
         self.seeding = false;
         let tx = self.progress_tx.clone();
@@ -577,8 +575,12 @@ impl ConnectionManager {
         });
         self.replenisher.abort();
         let _ = (&mut self.replenisher).await;
-        if let Some(announce) = self.completed_announce.take() {
-            let _ = announce.await;
+        if let Some(mut announce) = self.completed_announce.take()
+            && time::timeout(FAREWELL_TIMEOUT, &mut announce)
+                .await
+                .is_err()
+        {
+            announce.abort();
         }
         outcome
     }
@@ -592,23 +594,27 @@ impl ConnectionManager {
         });
         self.record_state(Status::Completed)?;
         let _ = self.progress_tx.send(ProgressEvent::Seeding);
-        if self.has_announced {
-            self.announce_completion();
-        }
+        self.announce_completion(TRACKER_TIMEOUT);
         self.publish_peers();
 
         Ok(())
     }
 
-    fn announce_completion(&mut self) {
-        if !std::mem::take(&mut self.owes_completed) {
+    fn announce_completion(&mut self, limit: Duration) {
+        let is_announcing = self
+            .completed_announce
+            .as_ref()
+            .is_some_and(|announce| !announce.is_finished());
+
+        if !self.owes_completed || is_announcing {
             return;
         }
 
         let trackers = self.trackers.clone();
         let transfer = self.transfer();
+        trackers.download_finished(transfer);
         self.completed_announce = Some(tokio::spawn(async move {
-            trackers.announce_terminal(Event::Completed, transfer).await;
+            trackers.announce_completed(transfer, limit).await;
         }));
     }
 
@@ -874,10 +880,6 @@ impl ConnectionManager {
                     .send(ProgressEvent::TrackerPeers { count: peers.len() });
                 self.roster.absorb(&peers, ROSTER_CAP, time::Instant::now());
                 self.publish_peers();
-                self.has_announced = true;
-                if self.seeding {
-                    self.announce_completion();
-                }
 
                 None
             }
@@ -2887,15 +2889,13 @@ mod tests {
         holds_everything(&mut manager);
 
         manager.begin_seeding().await.unwrap();
-        assert!(manager.completed_announce.is_none());
-        let announced = manager.rx.recv().await.unwrap();
-        assert!(matches!(announced, ManagerMessage::Announced(_)));
-        manager.handle_message(announced);
         manager.completed_announce.take().unwrap().await.unwrap();
+        assert!(matches!(
+            manager.rx.recv().await,
+            Some(ManagerMessage::Announced(_))
+        ));
 
         assert_eq!(completed_announces(&mut requests), 1);
-        manager.handle_message(ManagerMessage::Announced(vec![]));
-        assert!(manager.completed_announce.is_none());
     }
 
     fn holds_everything(manager: &mut ConnectionManager) {

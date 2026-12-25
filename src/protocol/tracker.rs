@@ -305,7 +305,13 @@ impl TrackerRequest {
         }
     }
 
-    pub async fn announce_terminal(self, url: &Url, event: Event, transfer: Transfer) {
+    pub async fn announce_event(
+        self,
+        url: &Url,
+        event: Event,
+        transfer: Transfer,
+        limit: Duration,
+    ) -> bool {
         let request = self.with_transfer(transfer).with_event(event);
         tracing::info!(
             event = event.as_str(),
@@ -313,7 +319,9 @@ impl TrackerRequest {
             left = transfer.left,
             "Sending tracker announce"
         );
-        let _ = tokio::time::timeout(Duration::from_secs(2), request.fetch_peer_info(url)).await;
+        let answer = tokio::time::timeout(limit, request.fetch_peer_info(url)).await;
+
+        matches!(answer, Ok(Ok(_)))
     }
 
     pub(super) fn announce_url(&self, url: &Url) -> String {
