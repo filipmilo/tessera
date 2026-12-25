@@ -2823,12 +2823,10 @@ mod tests {
         assert_eq!(state.upload_rate, None);
         assert_eq!(completed_announces(&mut requests), 0);
         let rest = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
-        assert!(matches!(rest.last(), Some(ProgressEvent::SeedingStopped)));
-        assert!(
-            !rest
-                .iter()
-                .any(|event| matches!(event, ProgressEvent::Completed))
-        );
+        assert!(!rest.iter().any(|event| matches!(
+            event,
+            ProgressEvent::Completed | ProgressEvent::SeedingStopped
+        )));
     }
 
     #[tokio::test]

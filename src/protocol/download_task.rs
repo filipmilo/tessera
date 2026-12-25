@@ -71,8 +71,7 @@ impl Outcome {
 
         let event = match &outcome {
             Outcome::Completed => Some(ProgressEvent::Completed),
-            Outcome::Stopped => None,
-            Outcome::SeedingStopped => Some(ProgressEvent::SeedingStopped),
+            Outcome::Stopped | Outcome::SeedingStopped => None,
             Outcome::Failed(reason) => Some(ProgressEvent::Failed {
                 reason: reason.clone(),
             }),
@@ -616,8 +615,13 @@ impl RunningDownload {
                 .await
             }
         };
-        if outcome == Outcome::Stopped {
-            let _ = progress_tx.send(ProgressEvent::Stopped);
+        let stopped = match outcome {
+            Outcome::Stopped => Some(ProgressEvent::Stopped),
+            Outcome::SeedingStopped => Some(ProgressEvent::SeedingStopped),
+            Outcome::Completed | Outcome::Failed(_) => None,
+        };
+        if let Some(event) = stopped {
+            let _ = progress_tx.send(event);
         }
         drop(progress_tx);
         socket.finish().await;
