@@ -13,7 +13,7 @@ use tokio::{
 
 use crate::{
     protocol::piece_selection::PieceSelection,
-    tui::{ProgressEvent, stats::Throughput},
+    tui::{PeerRow, ProgressEvent, stats::Throughput},
 };
 
 use super::bitfield::Bitfield;
@@ -159,6 +159,7 @@ pub struct ConnectionManager {
     checkpoints: JoinSet<()>,
 
     progress_tx: mpsc::UnboundedSender<ProgressEvent>,
+    published: Vec<PeerRow>,
 
     piece_availability: PieceSelection,
     requested_pieces: Bitfield,
@@ -217,6 +218,7 @@ impl ConnectionManager {
             pending_pieces: HashSet::new(),
             checkpoints: JoinSet::new(),
             progress_tx,
+            published: Vec::new(),
             have: watch::Sender::new(have.clone()),
             read_block,
             bitfield: have,
@@ -351,7 +353,7 @@ impl ConnectionManager {
         }
     }
 
-    fn rotate_unhelpful_peer(&mut self) -> bool {
+    fn rotate_unhelpful_peer(&mut self) {
         let now = time::Instant::now();
         let working = self
             .connections
@@ -362,13 +364,10 @@ impl ConnectionManager {
 
         self.roster.helpful(&working, now);
 
-        self.roster
-            .peer_to_rotate_out(TARGET_LIVE_PEERS, now)
-            .inspect(|address| {
-                tracing::info!("Rotating out unhelpful peer {address} for a waiting one");
-                self.release_peer(address);
-            })
-            .is_some()
+        if let Some(address) = self.roster.peer_to_rotate_out(TARGET_LIVE_PEERS, now) {
+            tracing::info!("Rotating out unhelpful peer {address} for a waiting one");
+            self.release_peer(&address);
+        }
     }
 
     fn dial_due_peers(&mut self) -> bool {
@@ -397,15 +396,7 @@ impl ConnectionManager {
             tokio::select! {
                 biased;
                 _ = async { let _ = self.shutdown.wait_for(|&stop| stop).await; } => break Outcome::Stopped,
-                _ = sample.tick() => {
-                    let received = self.sample_transfer();
-                    let rotated = self.rotate_unhelpful_peer();
-                    let dialled = self.dial_due_peers();
-                    if received || rotated || dialled {
-                        self.publish_peers();
-                    }
-                    self.request_peers_if_short();
-                }
+                _ = sample.tick() => self.on_sample_tick(),
                 _ = time::sleep_until(self.state.next_write().into()), if self.checkpoints.is_empty() => {
                     self.begin_checkpoint();
                 }
@@ -442,28 +433,49 @@ impl ConnectionManager {
         *self.transfer.borrow()
     }
 
-    fn sample_transfer(&mut self) -> bool {
-        let uploaded = self
+    fn on_sample_tick(&mut self) {
+        self.sample_transfer();
+        self.refresh_peer_rates();
+        self.rotate_unhelpful_peer();
+        self.dial_due_peers();
+        self.publish_changed_peers();
+        self.request_peers_if_short();
+    }
+
+    fn sample_transfer(&mut self) {
+        let now = time::Instant::now().into_std();
+        let (received, sent) = self
             .connections
-            .values()
-            .map(|peer| peer.uploaded.swap(0, Ordering::Relaxed))
-            .sum::<u64>();
-        if uploaded > 0 {
+            .values_mut()
+            .map(|peer| {
+                let received = peer.pending_bytes.swap(0, Ordering::Relaxed);
+                let sent = peer.uploaded.swap(0, Ordering::Relaxed);
+                peer.traffic.record(now, received, sent);
+                (received, sent)
+            })
+            .fold((0, 0), |(received, sent), (more_received, more_sent)| {
+                (received + more_received, sent + more_sent)
+            });
+
+        if sent > 0 {
             self.transfer
-                .send_modify(|transfer| *transfer = transfer.after_uploading(uploaded));
+                .send_modify(|transfer| *transfer = transfer.after_uploading(sent));
+            let _ = self.progress_tx.send(ProgressEvent::BytesSent(sent));
         }
 
-        let bytes = self
-            .connections
-            .values()
-            .map(|peer| peer.pending_bytes.swap(0, Ordering::Relaxed))
-            .sum::<u64>();
-        if bytes == 0 {
-            return false;
+        if received > 0 {
+            self.throughput.record(Instant::now(), received);
+            let _ = self
+                .progress_tx
+                .send(ProgressEvent::BytesReceived(received));
         }
-        self.throughput.record(Instant::now(), bytes);
-        let _ = self.progress_tx.send(ProgressEvent::BytesReceived(bytes));
-        true
+    }
+
+    fn refresh_peer_rates(&mut self) {
+        let now = time::Instant::now().into_std();
+        self.connections
+            .values_mut()
+            .for_each(|peer| peer.traffic.refresh(now));
     }
 
     fn live(&mut self, now: Instant) -> Live {
@@ -728,10 +740,21 @@ impl ConnectionManager {
         }
     }
 
-    fn publish_peers(&self) {
-        let _ = self
-            .progress_tx
-            .send(ProgressEvent::Peers(self.roster.rows(&self.connections)));
+    fn publish_peers(&mut self) {
+        self.send_peers(self.roster.rows(&self.connections));
+    }
+
+    fn publish_changed_peers(&mut self) {
+        let rows = self.roster.rows(&self.connections);
+
+        if rows != self.published {
+            self.send_peers(rows);
+        }
+    }
+
+    fn send_peers(&mut self, rows: Vec<PeerRow>) {
+        self.published.clone_from(&rows);
+        let _ = self.progress_tx.send(ProgressEvent::Peers(rows));
     }
 
     fn record_announcement(&mut self, address: &str, pieces: impl Iterator<Item = u32>) {
@@ -954,7 +977,8 @@ mod tests {
     use super::*;
     use crate::protocol::{
         constants::{
-            INSTRUCTION_CAPACITY, MAX_QUEUED_PIECES, REDIAL_BASE_DELAY, UNHELPFUL_PEER_PATIENCE,
+            INSTRUCTION_CAPACITY, MAX_QUEUED_PIECES, PEER_RATE_WINDOW, REDIAL_BASE_DELAY,
+            UNHELPFUL_PEER_PATIENCE,
         },
         state::{self, StatePaths, TorrentState},
         torrent_file::{Info, Layout},
@@ -3033,7 +3057,7 @@ mod tests {
             .uploaded
             .store(5, Ordering::Relaxed);
 
-        assert!(!manager.sample_transfer());
+        manager.sample_transfer();
         manager.sample_transfer();
 
         assert_eq!(manager.transfer().uploaded, 5);
@@ -3045,6 +3069,56 @@ mod tests {
         manager.release_peer("leecher");
 
         assert_eq!(manager.transfer().uploaded, 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_rates_decay_on_the_tick_until_the_rows_stop_changing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, mut events) = banning_manager(dir.path());
+        dial(&mut manager, HONEST);
+        let (tx, _requests) = mpsc::channel(1);
+        let handle = ConnectionHandle::new(HONEST.into(), 8, tx);
+        let (uploaded, downloaded) = (handle.uploaded.clone(), handle.pending_bytes.clone());
+        manager.handle_message(ManagerMessage::Connected(HONEST.into(), handle));
+        published(&mut events);
+
+        time::advance(Duration::from_secs(1)).await;
+        uploaded.store(4096, Ordering::Relaxed);
+        manager.on_sample_tick();
+        assert_eq!(published(&mut events), (0, 4096, vec![(0, 4096)]));
+
+        downloaded.store(2048, Ordering::Relaxed);
+        manager.on_sample_tick();
+        assert_eq!(published(&mut events), (2048, 0, vec![(2048, 4096)]));
+
+        time::advance(Duration::from_secs(3)).await;
+        manager.on_sample_tick();
+        assert_eq!(published(&mut events), (0, 0, vec![(512, 1024)]));
+
+        time::advance(PEER_RATE_WINDOW).await;
+        manager.on_sample_tick();
+        assert_eq!(published(&mut events), (0, 0, vec![(0, 0)]));
+
+        time::advance(Duration::from_secs(1)).await;
+        manager.on_sample_tick();
+        assert_eq!(published(&mut events), (0, 0, vec![]));
+    }
+
+    fn published(
+        events: &mut mpsc::UnboundedReceiver<ProgressEvent>,
+    ) -> (u64, u64, Vec<(u64, u64)>) {
+        std::iter::from_fn(|| events.try_recv().ok()).fold(
+            (0, 0, Vec::new()),
+            |(received, sent, mut rates), event| match event {
+                ProgressEvent::BytesReceived(bytes) => (received + bytes, sent, rates),
+                ProgressEvent::BytesSent(bytes) => (received, sent + bytes, rates),
+                ProgressEvent::Peers(rows) => {
+                    rates.extend(rows.iter().map(|row| (row.download_rate, row.upload_rate)));
+                    (received, sent, rates)
+                }
+                _ => (received, sent, rates),
+            },
+        )
     }
 
     #[tokio::test]

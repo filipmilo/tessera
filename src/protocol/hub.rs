@@ -181,6 +181,8 @@ pub(super) mod tests {
             available_pieces: 8,
             in_flight: None,
             in_flight_bytes: None,
+            download_rate: 0,
+            upload_rate: 0,
         };
         snapshot.apply(&ProgressEvent::Peers(vec![peer.clone()]));
         let replay = snapshot.replay();

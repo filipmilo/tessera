@@ -11,6 +11,7 @@ pub const EVENT_LOG_CAPACITY: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PeerPhase {
     Downloading,
+    Uploading,
     Idle,
     Choked,
     Handshaking,
@@ -22,6 +23,7 @@ impl PeerPhase {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Downloading => "downloading",
+            Self::Uploading => "uploading",
             Self::Idle => "idle",
             Self::Choked => "choked",
             Self::Handshaking => "handshaking",
@@ -31,7 +33,10 @@ impl PeerPhase {
     }
 
     pub fn is_live(&self) -> bool {
-        matches!(self, Self::Downloading | Self::Idle | Self::Choked)
+        matches!(
+            self,
+            Self::Downloading | Self::Uploading | Self::Idle | Self::Choked
+        )
     }
 
     pub fn is_pending(&self) -> bool {
@@ -55,6 +60,10 @@ pub struct PeerRow {
     pub in_flight: Option<u32>,
     #[serde(default)]
     pub in_flight_bytes: Option<u64>,
+    #[serde(default)]
+    pub download_rate: u64,
+    #[serde(default)]
+    pub upload_rate: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +93,7 @@ pub enum ProgressEvent {
         count: usize,
     },
     BytesReceived(u64),
+    BytesSent(u64),
     PieceDownloaded,
     Peers(Vec<PeerRow>),
     HashMismatch {
@@ -147,6 +157,16 @@ mod tests {
             event.log_line().as_deref(),
             Some("Tracker announce failed: bad  gateway, retrying in 10s")
         );
+    }
+
+    #[test]
+    fn a_row_from_an_older_daemon_loads_without_rates() {
+        let row: PeerRow = serde_json::from_str(
+            r#"{"ip":"1.1.1.1:6881","phase":"Idle","available_pieces":1,"in_flight":null}"#,
+        )
+        .unwrap();
+
+        assert_eq!((row.download_rate, row.upload_rate), (0, 0));
     }
 
     #[test]

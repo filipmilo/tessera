@@ -19,14 +19,16 @@ use tokio::{
     time::Instant,
 };
 
+use crate::tui::stats::Throughput;
+
 use super::{
     bitfield::Bitfield,
     connection_manager::ManagerMessage,
     constants::{
         BLOCK_IDLE_GRACE, BLOCK_IDLE_TIMEOUT, CONNECT_TIMEOUT, HANDSHAKE_MESSAGE,
         HANDSHAKE_TIMEOUT, INSTRUCTION_CAPACITY, KEEPALIVE_INTERVAL, MAX_OUTBOUND_REQUESTS,
-        MAX_QUEUED_PIECES, MAX_QUEUED_UPLOADS, PEER_INACTIVITY_TIMEOUT, QUEUE_LOW_BLOCKS,
-        QUEUE_TARGET_BYTES, REQUEST_BLOCK_SIZE,
+        MAX_QUEUED_PIECES, MAX_QUEUED_UPLOADS, PEER_INACTIVITY_TIMEOUT, PEER_RATE_WINDOW,
+        QUEUE_LOW_BLOCKS, QUEUE_TARGET_BYTES, REQUEST_BLOCK_SIZE,
     },
     piece_layout::PieceLayout,
     tracker::Peer,
@@ -502,6 +504,41 @@ impl ReceivingPiece {
 }
 
 #[derive(Debug)]
+pub struct Traffic {
+    downloaded: Throughput,
+    uploaded: Throughput,
+    pub download_rate: u64,
+    pub upload_rate: u64,
+}
+
+impl Traffic {
+    fn starting(now: std::time::Instant) -> Self {
+        Self {
+            downloaded: Throughput::new(PEER_RATE_WINDOW, now),
+            uploaded: Throughput::new(PEER_RATE_WINDOW, now),
+            download_rate: 0,
+            upload_rate: 0,
+        }
+    }
+
+    pub fn record(&mut self, now: std::time::Instant, downloaded: u64, uploaded: u64) {
+        if downloaded > 0 {
+            self.downloaded.record(now, downloaded);
+        }
+        if uploaded > 0 {
+            self.uploaded.record(now, uploaded);
+        }
+    }
+
+    pub fn refresh(&mut self, now: std::time::Instant) {
+        let rate =
+            |throughput: &Throughput| throughput.bytes_per_sec(now).map_or(0, |rate| rate as u64);
+        self.download_rate = rate(&self.downloaded);
+        self.upload_rate = rate(&self.uploaded);
+    }
+}
+
+#[derive(Debug)]
 pub struct ConnectionHandle {
     pub address: String,
     pub choked: bool,
@@ -511,6 +548,7 @@ pub struct ConnectionHandle {
     pub available_pieces: Bitfield,
     pub interested: bool,
     pub uploaded: Arc<AtomicU64>,
+    pub traffic: Box<Traffic>,
     pub unchoke: watch::Sender<bool>,
 
     pub tx: mpsc::Sender<ConnectionMessage>,
@@ -527,6 +565,7 @@ impl ConnectionHandle {
             available_pieces: Bitfield::new(piece_count),
             interested: false,
             uploaded: Arc::default(),
+            traffic: Box::new(Traffic::starting(Instant::now().into_std())),
             unchoke: watch::Sender::new(false),
             tx,
         }
@@ -535,6 +574,10 @@ impl ConnectionHandle {
     pub fn set_unchoked(&self, unchoked: bool) {
         self.unchoke
             .send_if_modified(|current| std::mem::replace(current, unchoked) != unchoked);
+    }
+
+    pub fn unchoked(&self) -> bool {
+        *self.unchoke.borrow()
     }
 
     pub fn is_alive(&self) -> bool {

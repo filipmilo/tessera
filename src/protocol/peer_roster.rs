@@ -272,6 +272,8 @@ impl Roster {
                     available_pieces: handle.available_pieces.count(),
                     in_flight: in_flight.map(|(index, _)| index),
                     in_flight_bytes: in_flight.map(|(_, bytes)| bytes),
+                    download_rate: handle.traffic.download_rate,
+                    upload_rate: handle.traffic.upload_rate,
                 }
             }
             (Lifecycle::Connecting, _) => Self::pending_row(address, PeerPhase::Connecting),
@@ -281,10 +283,14 @@ impl Roster {
     }
 
     fn live_phase(handle: &ConnectionHandle) -> PeerPhase {
-        match (handle.choked, handle.queue.front()) {
-            (true, _) => PeerPhase::Choked,
-            (false, Some(_)) => PeerPhase::Downloading,
-            (false, None) => PeerPhase::Idle,
+        let downloading = !handle.choked && !handle.queue.is_empty();
+        let uploading = handle.unchoked() && handle.interested;
+
+        match (downloading, uploading, handle.choked) {
+            (true, _, _) => PeerPhase::Downloading,
+            (false, true, _) => PeerPhase::Uploading,
+            (false, false, true) => PeerPhase::Choked,
+            (false, false, false) => PeerPhase::Idle,
         }
     }
 
@@ -295,6 +301,8 @@ impl Roster {
             available_pieces: 0,
             in_flight: None,
             in_flight_bytes: None,
+            download_rate: 0,
+            upload_rate: 0,
         }
     }
 }
@@ -382,6 +390,23 @@ mod tests {
 
     fn phases(rows: &[PeerRow]) -> Vec<PeerPhase> {
         rows.iter().map(|row| row.phase).collect()
+    }
+
+    #[test]
+    fn a_peer_we_serve_shows_as_uploading_unless_we_are_downloading_from_it() {
+        let phase = |choked, piece, unchoked, interested| {
+            let mut handle = handle("1.1.1.1:6881", choked, piece, 0);
+            handle.set_unchoked(unchoked);
+            handle.interested = interested;
+            Roster::live_phase(&handle)
+        };
+
+        assert_eq!(phase(false, Some(1), true, true), PeerPhase::Downloading);
+        assert_eq!(phase(false, None, true, true), PeerPhase::Uploading);
+        assert_eq!(phase(true, None, true, true), PeerPhase::Uploading);
+        assert_eq!(phase(true, Some(1), true, true), PeerPhase::Uploading);
+        assert_eq!(phase(true, None, true, false), PeerPhase::Choked);
+        assert_eq!(phase(false, None, false, true), PeerPhase::Idle);
     }
 
     #[test]

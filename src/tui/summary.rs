@@ -24,6 +24,7 @@ pub struct Summary {
     pub downloaded_pieces: usize,
     pub total_pieces: usize,
     pub bytes: u64,
+    pub uploaded: u64,
     pub elapsed: Duration,
     pub output_path: String,
 }
@@ -43,21 +44,28 @@ impl Summary {
             return vec![headline, "Torrent metadata unavailable".into()];
         }
 
-        vec![
-            format!(
+        let uploaded =
+            (self.uploaded > 0).then(|| format!("Uploaded {}", format_bytes(self.uploaded)));
+
+        [
+            Some(format!(
                 "{headline} — {}/{} pieces ({:.1}%)",
                 self.downloaded_pieces,
                 self.total_pieces,
                 self.percentage()
-            ),
-            format!(
+            )),
+            Some(format!(
                 "Transferred {} in {} (avg {})",
                 format_bytes(self.bytes),
                 format_duration(Some(self.elapsed)),
                 format_rate(self.average_rate())
-            ),
-            format!("{destination}: {}", self.output_path),
+            )),
+            uploaded,
+            Some(format!("{destination}: {}", self.output_path)),
         ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     fn percentage(&self) -> f64 {
@@ -81,6 +89,7 @@ mod tests {
             downloaded_pieces,
             total_pieces: 100,
             bytes: downloaded_pieces as u64 * 262_144,
+            uploaded: 0,
             elapsed: Duration::from_secs(10),
             output_path: "debian-13.2.0-amd64-netinst.iso".to_string(),
         }
@@ -143,6 +152,18 @@ mod tests {
     }
 
     #[test]
+    fn reports_uploaded_bytes_only_when_there_are_some() {
+        let quiet = summary(ExitReason::Completed, 100);
+        let seeded = Summary {
+            uploaded: 3 * 1024 * 1024,
+            ..summary(ExitReason::Completed, 100)
+        };
+
+        assert!(!joined(&quiet).contains("Uploaded"));
+        assert!(joined(&seeded).contains("Uploaded 3.0 MiB"));
+    }
+
+    #[test]
     fn always_names_the_output_file() {
         for reason in [
             ExitReason::Completed,
@@ -165,6 +186,7 @@ mod tests {
             downloaded_pieces: 0,
             total_pieces: 0,
             bytes: 0,
+            uploaded: 0,
             elapsed: Duration::ZERO,
             output_path: String::new(),
         };
