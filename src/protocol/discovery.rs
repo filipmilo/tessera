@@ -404,7 +404,8 @@ mod tests {
         let (address, server) = serve_http(
             "200 OK",
             "",
-            b"d8:intervali1800e5:peers12:\x7f\0\0\x01\x1a\xe1\x08\x08\x08\x08\0\0e",
+            b"d8:intervali1800e5:peers18:\x7f\0\0\x01\x1a\xe1\x08\x08\x08\x08\0\0\xe0\0\0\x01\x1a\xe1\
+              6:peers618:\xff\x02\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x1a\xe1e",
         )
         .await;
         let url = Url::parse(&format!("http://{address}/announce")).unwrap();
