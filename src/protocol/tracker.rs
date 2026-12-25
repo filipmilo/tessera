@@ -46,6 +46,31 @@ impl Event {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transfer {
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub left: u64,
+}
+
+impl Transfer {
+    pub const fn starting(left: u64) -> Self {
+        Self {
+            uploaded: 0,
+            downloaded: 0,
+            left,
+        }
+    }
+
+    pub const fn after_storing(self, length: u64) -> Self {
+        Self {
+            downloaded: self.downloaded.saturating_add(length),
+            left: self.left.saturating_sub(length),
+            ..self
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Peer(SocketAddr);
 
@@ -216,23 +241,19 @@ pub struct TrackerRequest {
     info_hash: [u8; 20],
     peer_id: String,
     port: u16,
-    uploaded: u64,
-    downloaded: u64,
-    left: u64,
+    transfer: Transfer,
     key: u32,
     event: Option<Event>,
     public_discovery: bool,
 }
 
 impl TrackerRequest {
-    pub fn from(info_hash: [u8; 20], peer_id: String, port: u16, left: u64) -> Self {
+    pub fn from(info_hash: [u8; 20], peer_id: String, port: u16) -> Self {
         Self {
             info_hash,
             peer_id,
             port,
-            left,
-            uploaded: 0,
-            downloaded: 0,
+            transfer: Transfer::starting(0),
             key: rand::random(),
             event: None,
             public_discovery: false,
@@ -246,6 +267,13 @@ impl TrackerRequest {
         }
     }
 
+    pub fn with_transfer(&self, transfer: Transfer) -> Self {
+        Self {
+            transfer,
+            ..self.clone()
+        }
+    }
+
     pub fn with_event(&self, event: Event) -> Self {
         Self {
             event: Some(event),
@@ -253,17 +281,12 @@ impl TrackerRequest {
         }
     }
 
-    pub async fn announce_terminal(self, url: &Url, event: Event, downloaded: u64, left: u64) {
-        let request = Self {
-            downloaded,
-            left,
-            event: Some(event),
-            ..self
-        };
+    pub async fn announce_terminal(self, url: &Url, event: Event, transfer: Transfer) {
+        let request = self.with_transfer(transfer).with_event(event);
         tracing::info!(
             event = event.as_str(),
-            downloaded,
-            left,
+            downloaded = transfer.downloaded,
+            left = transfer.left,
             "Sending tracker announce"
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), request.fetch_peer_info(url)).await;
@@ -276,9 +299,9 @@ impl TrackerRequest {
             percent_encode(&self.info_hash),
             self.peer_id,
             self.port,
-            self.uploaded,
-            self.downloaded,
-            self.left,
+            self.transfer.uploaded,
+            self.transfer.downloaded,
+            self.transfer.left,
             NUMBER_OF_WANTED_PEERS,
             self.event
                 .map(|event| format!("&event={}", event.as_str()))
@@ -352,7 +375,7 @@ mod tests {
     use super::*;
 
     fn request() -> TrackerRequest {
-        TrackerRequest::from([0xab; 20], "id".into(), 6881, 8)
+        TrackerRequest::from([0xab; 20], "id".into(), 6881).with_transfer(Transfer::starting(8))
     }
 
     fn endpoint() -> Url {

@@ -20,7 +20,7 @@ use super::{
     },
     storage::{OutputMode, Storage},
     torrent_file::{Info, TorrentFile},
-    tracker::{Event, TrackerRequest},
+    tracker::{Event, TrackerRequest, Transfer},
     tracker_tiers::TrackerTiers,
     utils::{hex, sha1},
 };
@@ -791,7 +791,7 @@ impl DownloadSession {
         let peer_id = format!("-RS0001-{}", nanoid!(12));
 
         let trackers = TrackerTiers::new(
-            TrackerRequest::from(info_hash, peer_id.clone(), 6881, left),
+            TrackerRequest::from(info_hash, peer_id.clone(), 6881),
             torrent.trackers,
         );
         let trackers = if is_magnet {
@@ -801,9 +801,10 @@ impl DownloadSession {
         };
 
         let _ = progress_tx.send(ProgressEvent::TrackerQuery);
+        let starting = Transfer::starting(left);
 
         let response = {
-            let mut started = std::pin::pin!(trackers.announce());
+            let mut started = std::pin::pin!(trackers.announce(starting));
             loop {
                 tokio::select! {
                     biased;
@@ -817,7 +818,7 @@ impl DownloadSession {
         };
         let Some(response) = response else {
             let outcome = finish(&mut recorder, Outcome::Stopped);
-            trackers.announce_terminal(Event::Stopped, 0, left).await;
+            trackers.announce_terminal(Event::Stopped, starting).await;
             return outcome;
         };
 
@@ -833,6 +834,7 @@ impl DownloadSession {
                         peers: &peer_info.peers,
                         tracker_interval: peer_info.interval,
                         trackers: trackers.clone(),
+                        transfer: starting,
                     },
                     pieces,
                     storage,
@@ -842,7 +844,7 @@ impl DownloadSession {
                     shutdown,
                 );
                 let outcome = manager.download().await;
-                let downloaded = manager.downloaded_bytes();
+                let transfer = manager.transfer();
                 drop(manager);
                 let event = match outcome {
                     Outcome::Completed => Some(Event::Completed),
@@ -850,9 +852,7 @@ impl DownloadSession {
                     Outcome::Failed(_) => None,
                 };
                 if let Some(event) = event {
-                    trackers
-                        .announce_terminal(event, downloaded, left - downloaded)
-                        .await;
+                    trackers.announce_terminal(event, transfer).await;
                 }
                 outcome
             }

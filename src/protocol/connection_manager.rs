@@ -28,7 +28,7 @@ use super::{
     piece_layout::PieceLayout,
     state::{Live, STATE_WRITE_INTERVAL, StateRecorder, Status},
     storage::Storage,
-    tracker::{Peer, PeerInfo},
+    tracker::{Peer, PeerInfo, Transfer},
     tracker_tiers::TrackerTiers,
     utils::{hex, sha1},
 };
@@ -119,6 +119,7 @@ pub(super) struct Swarm<'a> {
     pub peers: &'a [Peer],
     pub tracker_interval: u64,
     pub trackers: TrackerTiers,
+    pub transfer: Transfer,
 }
 
 pub struct ConnectionManager {
@@ -126,7 +127,7 @@ pub struct ConnectionManager {
     bitfield: Bitfield,
     state: StateRecorder,
     throughput: Throughput,
-    verified_bytes: u64,
+    transfer: watch::Sender<Transfer>,
     replenisher: tokio::task::JoinHandle<()>,
     shutdown: watch::Receiver<bool>,
 
@@ -166,14 +167,17 @@ impl ConnectionManager {
             peers,
             tracker_interval,
             trackers,
+            transfer,
         } = swarm;
         let (tx, rx) = mpsc::channel::<ManagerMessage>(100);
         let (announce_tx, announce_rx) = mpsc::channel::<()>(1);
 
         peers.iter().for_each(|&peer| dialer.dial(peer, tx.clone()));
 
+        let transfer = watch::Sender::new(transfer);
         let replenisher = tokio::spawn(Self::replenish(
-            async move || trackers.announce().await,
+            async move |current| trackers.announce(current).await,
+            transfer.subscribe(),
             Duration::from_secs(tracker_interval),
             announce_rx,
             tx.clone(),
@@ -189,7 +193,7 @@ impl ConnectionManager {
             announce_tx,
             replenisher,
             throughput: Throughput::new(STATE_WRITE_INTERVAL, Instant::now()),
-            verified_bytes: 0,
+            transfer,
             piece_hashes,
             write_piece: Arc::new(move |index, piece: &[u8]| storage.write_piece(index, piece)),
             piece_tasks: JoinSet::new(),
@@ -213,7 +217,8 @@ impl ConnectionManager {
     // new ones -- and never sooner than MIN_ANNOUNCE_GAP, so a burst of deaths
     // cannot become a burst of announces.
     async fn replenish(
-        announce: impl AsyncFn() -> Result<PeerInfo, String>,
+        announce: impl AsyncFn(Transfer) -> Result<PeerInfo, String>,
+        transfer: watch::Receiver<Transfer>,
         mut interval: Duration,
         mut wake: mpsc::Receiver<()>,
         tx: mpsc::Sender<ManagerMessage>,
@@ -232,8 +237,9 @@ impl ConnectionManager {
 
             time::sleep_until(announced_at + MIN_ANNOUNCE_GAP).await;
             let started_at = time::Instant::now();
+            let current = *transfer.borrow();
 
-            let discovered = match announce().await {
+            let discovered = match announce(current).await {
                 Ok(info) => {
                     announced_at = time::Instant::now();
                     interval = Duration::from_secs(info.interval);
@@ -311,8 +317,8 @@ impl ConnectionManager {
         outcome
     }
 
-    pub fn downloaded_bytes(&self) -> u64 {
-        self.verified_bytes
+    pub fn transfer(&self) -> Transfer {
+        *self.transfer.borrow()
     }
 
     fn sample_transfer(&mut self) -> bool {
@@ -415,7 +421,8 @@ impl ConnectionManager {
             }
             Verdict::Stored(length) => {
                 self.pending_pieces.remove(&index);
-                self.verified_bytes += length;
+                self.transfer
+                    .send_modify(|transfer| *transfer = transfer.after_storing(length));
                 self.bitfield.set_downloaded(index as usize);
                 self.requested_pieces.remove(index);
                 self.piece_availability.increment_download_count();
@@ -777,13 +784,18 @@ mod tests {
         tracker::TrackerRequest,
     };
     use std::{fs, path::Path};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
 
     #[tokio::test(start_paused = true)]
     async fn slow_failover_does_not_shorten_the_next_announce_gap() {
         let (wake_tx, wake_rx) = mpsc::channel(1);
         let (tx, mut discoveries) = mpsc::channel(1);
+        let (_transfer_tx, transfer) = watch::channel(Transfer::starting(1));
         let failover_time = Duration::from_secs(75);
-        let announce = async move || {
+        let announce = async move |_| {
             time::sleep(failover_time).await;
             Ok(PeerInfo {
                 interval: 1800,
@@ -792,6 +804,7 @@ mod tests {
         };
         let replenisher = tokio::spawn(ConnectionManager::replenish(
             announce,
+            transfer,
             Duration::from_secs(1800),
             wake_rx,
             tx,
@@ -807,6 +820,81 @@ mod tests {
         replenisher.await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn figures_that_change_during_the_announce_gap_are_the_ones_announced() {
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        let (tx, mut discoveries) = mpsc::channel(1);
+        let (transfer_tx, transfer) = watch::channel(Transfer::starting(8));
+        let (seen, mut announced) = mpsc::unbounded_channel();
+        let announce = async move |current| {
+            let _ = seen.send(current);
+            Ok(PeerInfo {
+                interval: 1800,
+                peers: Vec::new(),
+            })
+        };
+        let replenisher = tokio::spawn(ConnectionManager::replenish(
+            announce,
+            transfer,
+            Duration::from_secs(1800),
+            wake_rx,
+            tx,
+        ));
+
+        discoveries.recv().await.unwrap();
+        wake_tx.send(()).await.unwrap();
+        time::sleep(MIN_ANNOUNCE_GAP / 2).await;
+        transfer_tx.send_modify(|current| *current = current.after_storing(5));
+        discoveries.recv().await.unwrap();
+
+        assert_eq!(announced.recv().await, Some(Transfer::starting(8)));
+        assert_eq!(
+            announced.recv().await,
+            Some(Transfer {
+                uploaded: 0,
+                downloaded: 5,
+                left: 3,
+            })
+        );
+        drop(wake_tx);
+        replenisher.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_pieces_that_reach_storage_count_as_transferred() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 3, shutdown);
+        manager.piece_hashes = vec![sha1(b"abcd"), sha1(b"efgh"), sha1(b"ij")];
+        manager.transfer.send_replace(Transfer::starting(10));
+        manager.write_piece = Arc::new(|_, _| Ok(()));
+        let after = |downloaded, left| Transfer {
+            uploaded: 0,
+            downloaded,
+            left,
+        };
+
+        manager.begin_verification(0, b"bad!".to_vec());
+        settle_next(&mut manager).await;
+        assert_eq!(manager.transfer(), after(0, 10));
+
+        manager.begin_verification(2, b"ij".to_vec());
+        manager.begin_verification(2, b"ij".to_vec());
+        settle_next(&mut manager).await;
+        assert_eq!(manager.transfer(), after(0, 10));
+        settle_next(&mut manager).await;
+        assert_eq!(manager.transfer(), after(2, 8));
+
+        manager.begin_verification(2, b"ij".to_vec());
+        assert!(manager.piece_tasks.is_empty());
+        assert_eq!(manager.transfer(), after(2, 8));
+
+        manager.begin_verification(0, b"abcd".to_vec());
+        settle_next(&mut manager).await;
+        settle_next(&mut manager).await;
+        assert_eq!(manager.transfer(), after(6, 4));
+    }
+
     fn manager_with_blocked_checkpoint(
         dir: &Path,
         shutdown: watch::Receiver<bool>,
@@ -818,6 +906,15 @@ mod tests {
     fn manager_of(
         dir: &Path,
         piece_count: usize,
+        shutdown: watch::Receiver<bool>,
+    ) -> (ConnectionManager, mpsc::UnboundedReceiver<ProgressEvent>) {
+        manager_announcing_to(dir, piece_count, "http://127.0.0.1:1", shutdown)
+    }
+
+    fn manager_announcing_to(
+        dir: &Path,
+        piece_count: usize,
+        tracker: &str,
         shutdown: watch::Receiver<bool>,
     ) -> (ConnectionManager, mpsc::UnboundedReceiver<ProgressEvent>) {
         let info = Info {
@@ -862,9 +959,10 @@ mod tests {
                 peers: &[],
                 tracker_interval: 3_600,
                 trackers: TrackerTiers::new(
-                    TrackerRequest::from([0; 20], "peer".into(), 6881, 1),
-                    vec![vec!["http://127.0.0.1:1".into()]],
+                    TrackerRequest::from([0; 20], "peer".into(), 6881),
+                    vec![vec![tracker.into()]],
                 ),
+                transfer: Transfer::starting(piece_count as u64),
             },
             vec![sha1(b"x"); piece_count],
             storage,
@@ -874,6 +972,52 @@ mod tests {
             shutdown,
         );
         (manager, progress_rx)
+    }
+
+    async fn recording_tracker() -> (String, mpsc::UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/announce", listener.local_addr().unwrap());
+        let (seen, requests) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let body = "d8:intervali1800e5:peers0:e";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0; 4096];
+                let length = stream.read(&mut buffer).await.unwrap();
+                let _ = seen.send(String::from_utf8_lossy(&buffer[..length]).into_owned());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (url, requests)
+    }
+
+    #[tokio::test]
+    async fn the_replenisher_announces_the_pieces_stored_since_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (tracker, mut requests) = recording_tracker().await;
+        let (mut manager, _events) = manager_announcing_to(dir.path(), 2, &tracker, shutdown);
+        manager.request_peers_if_short();
+        tokio::task::yield_now().await;
+
+        manager.begin_verification(0, b"x".to_vec());
+        settle_next(&mut manager).await;
+        settle_next(&mut manager).await;
+        time::pause();
+        time::advance(MIN_ANNOUNCE_GAP + Duration::from_millis(1)).await;
+        time::resume();
+
+        let request = time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            request.contains("uploaded=0&downloaded=1&left=1&"),
+            "{request}"
+        );
     }
 
     fn assert_checkpoint_failure(
@@ -952,7 +1096,7 @@ mod tests {
         connection.pending_bytes.store(16384, Ordering::Relaxed);
 
         manager.handle_message(ManagerMessage::Disconnected("test-peer".into()));
-        assert_eq!(manager.downloaded_bytes(), 0);
+        assert_eq!(manager.transfer(), Transfer::starting(1));
         assert_eq!(manager.bitfield.count(), 0);
         assert_eq!(manager.throughput.total_bytes(), 16384);
         assert!(matches!(

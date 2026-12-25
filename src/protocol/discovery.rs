@@ -208,9 +208,11 @@ mod tests {
     };
 
     use super::*;
+    use crate::protocol::tracker::Transfer;
 
     fn request() -> TrackerRequest {
-        TrackerRequest::from([0xab; 20], "-RS0001-123456789012".into(), 6881, 8)
+        TrackerRequest::from([0xab; 20], "-RS0001-123456789012".into(), 6881)
+            .with_transfer(Transfer::starting(8))
     }
 
     async fn serve_http(status: &str, headers: &str, body: &[u8]) -> (SocketAddr, JoinHandle<()>) {
