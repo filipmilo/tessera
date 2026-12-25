@@ -44,6 +44,8 @@ pub struct TorrentState {
     pub upload_rate: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub seeding: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,7 +182,11 @@ pub fn acquire_lock(path: &Path) -> io::Result<File> {
 }
 
 pub fn now_rfc3339() -> String {
-    humantime::format_rfc3339_nanos(SystemTime::now()).to_string()
+    rfc3339(SystemTime::now())
+}
+
+pub fn rfc3339(time: SystemTime) -> String {
+    humantime::format_rfc3339_nanos(time).to_string()
 }
 
 #[derive(Default)]
@@ -304,6 +310,12 @@ impl StateRecorder {
         self.state.have = have.to_hex();
         self.state.status = status;
         self.state.updated_at = now_rfc3339();
+        self.state.verified_at = (status == Status::Completed).then(|| {
+            self.state
+                .verified_at
+                .take()
+                .unwrap_or_else(|| self.state.updated_at.clone())
+        });
         self.state.download_rate = live.download_rate;
         self.state.peers_live = Some(live.peers_live);
         self.state.upload_rate = live.upload_rate;
@@ -359,6 +371,35 @@ mod tests {
         assert_eq!(state.pid, Some(std::process::id()));
         assert_eq!(state.download_rate, Some(4096));
         assert_eq!(state.peers_live, Some(2));
+    }
+
+    #[test]
+    fn the_verification_time_is_set_once_and_dropped_with_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path(), "ab01");
+        let path = paths.json.clone();
+        let mut recorder = StateRecorder::new(sample(), paths, STATE_WRITE_INTERVAL);
+        let have = Bitfield::new(12);
+        let mut saved = |status| {
+            recorder
+                .record(&have, status, Live::default(), Instant::now())
+                .unwrap();
+            fs::read_to_string(&path).unwrap()
+        };
+        let verified_at = |json: &str| {
+            serde_json::from_str::<TorrentState>(json)
+                .unwrap()
+                .verified_at
+        };
+
+        let first = verified_at(&saved(Status::Completed));
+        std::thread::sleep(Duration::from_millis(2));
+        let again = verified_at(&saved(Status::Completed));
+        let failed = saved(Status::Failed);
+
+        assert!(first.is_some());
+        assert_eq!(again, first);
+        assert!(!failed.contains("verified_at"), "{failed}");
     }
 
     #[test]
@@ -446,6 +487,7 @@ mod tests {
             pid: None,
             output_id: None,
             error: None,
+            verified_at: None,
         }
     }
 

@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::{
     bencode::Bencode,
@@ -18,7 +18,7 @@ use super::{
     resume::{Expected, ResumePlan, plan_resume, recheck},
     state::{
         Live, STATE_VERSION, STATE_WRITE_INTERVAL, StatePaths, StateRecorder, Status, TorrentState,
-        acquire_lock, load, now_rfc3339, save_atomic,
+        acquire_lock, load, now_rfc3339, rfc3339, save_atomic,
     },
     storage::{OutputMode, Storage},
     torrent_file::{Info, TorrentFile},
@@ -234,6 +234,7 @@ impl LockedDownload {
                     seeding: false,
                     pid: Some(std::process::id()),
                     error: None,
+                    verified_at: None,
                 };
                 DownloadStage::Resolving(Box::new(MetadataSession {
                     magnet,
@@ -396,9 +397,9 @@ impl Metainfo {
             .map_err(|error| format!("{}: {error}", pending.display()))?;
         let resumed = matches!(&saved, Ok(Some(state)) if state.info_hash == info_hash && state.destination == destination);
         let checkpoint = match &saved {
-            Ok(Some(state)) if state.status != Status::Downloading => fs::metadata(&paths.json)
-                .and_then(|file| file.modified())
-                .ok(),
+            Ok(Some(state)) if state.status != Status::Downloading => {
+                unchanged_until(state, &paths.json)
+            }
             _ => None,
         };
         let previous_id = saved
@@ -460,6 +461,11 @@ impl Metainfo {
             return Ok(None);
         }
         let rechecking = resume == ResumePlan::Recheck;
+        let verified_at = match resume {
+            ResumePlan::Recheck => Some(SystemTime::now()),
+            ResumePlan::Trust(_) => checkpoint,
+            ResumePlan::Fresh => None,
+        };
         let have = match resume {
             ResumePlan::Recheck => {
                 tracing::info!(piece_count, "Rechecking pieces on disk");
@@ -504,6 +510,7 @@ impl Metainfo {
             peers_live: None,
             upload_rate: None,
             seeding: false,
+            verified_at: verified_at.filter(|_| have.is_completed()).map(rfc3339),
             pid: None,
             error: None,
         };
@@ -553,6 +560,17 @@ impl DownloadTask {
         let (decoded_dictionary, _) = Bencode::decode_dict_prefix(file)?;
 
         TorrentFile::from_dictionary(decoded_dictionary, file)
+    }
+}
+
+fn unchanged_until(saved: &TorrentState, state_file: &Path) -> Option<SystemTime> {
+    match &saved.verified_at {
+        Some(verified_at) if saved.status == Status::Completed => {
+            Some(humantime::parse_rfc3339(verified_at).unwrap_or(UNIX_EPOCH))
+        }
+        _ => fs::metadata(state_file)
+            .and_then(|file| file.modified())
+            .ok(),
     }
 }
 
@@ -1327,6 +1345,7 @@ mod tests {
             pid: Some(std::process::id()),
             output_id: None,
             error: None,
+            verified_at: None,
         };
         paths.record_resolution(&state).unwrap();
 
@@ -1505,6 +1524,129 @@ mod tests {
         drop(interrupted);
         assert_eq!(fs::metadata(output).unwrap().len(), 40_000);
         assert_eq!(prepare().session.have.count(), 0);
+    }
+
+    fn seeding() -> Live {
+        Live {
+            seeding: true,
+            ..Live::default()
+        }
+    }
+
+    fn restart_after_seeding(
+        while_seeding: impl FnOnce(&Path),
+        before_restart: impl FnOnce(&Path),
+    ) -> (usize, Option<String>, Option<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let args = DownloadArgs {
+            torrent: dir.path().join("sample.torrent"),
+            dest: Some(dir.path().join("out")),
+            state_dir: None,
+            log_file: None,
+            recheck: false,
+            port: None,
+            seed: true,
+            headless: true,
+            detach: false,
+            origin: Default::default(),
+        };
+        fs::write(&args.torrent, TorrentBytes::default().encode()).unwrap();
+        let prepare = || {
+            DownloadTask::lock(&args.torrent, dir.path())
+                .unwrap()
+                .prepare(&args)
+                .unwrap()
+        };
+        let mut session = prepare().session;
+        let mut have = Bitfield::new(3);
+        (0..3).for_each(|index| have.set_downloaded(index));
+        session
+            .recorder
+            .record_startup(&have, Status::Completed, seeding())
+            .unwrap();
+        let first_completed = session.recorder.state().verified_at.clone();
+        while_seeding(&session.output_path);
+        session
+            .recorder
+            .record(
+                &have,
+                Status::Completed,
+                seeding(),
+                Instant::now() + STATE_WRITE_INTERVAL,
+            )
+            .unwrap();
+        session
+            .recorder
+            .record(&have, Status::Completed, Live::default(), Instant::now())
+            .unwrap();
+        drop(session);
+        let (_, info_hash) = DownloadTask::describe(&args.torrent).unwrap();
+        before_restart(&StatePaths::new(dir.path(), &info_hash).json);
+        let resumed = prepare().session;
+
+        (
+            resumed.have.count(),
+            first_completed,
+            resumed.recorder.state().verified_at.clone(),
+        )
+    }
+
+    fn let_file_timestamps_advance() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_same_size_edit_made_while_seeding_is_caught_on_restart() {
+        let (trusted, _, verified_at) = restart_after_seeding(
+            |output| {
+                let_file_timestamps_advance();
+                let file = File::options().write(true).open(output).unwrap();
+                std::os::unix::fs::FileExt::write_all_at(&file, b"edit", 100).unwrap();
+                let_file_timestamps_advance();
+            },
+            |_| {},
+        );
+
+        assert_eq!(trusted, 0);
+        assert_eq!(verified_at, None);
+    }
+
+    #[test]
+    fn an_untouched_seeded_file_is_not_rechecked() {
+        let (trusted, first_completed, verified_at) = restart_after_seeding(|_| {}, |_| {});
+
+        assert_eq!(trusted, 3);
+        assert!(first_completed.is_some());
+        assert_eq!(verified_at, first_completed);
+    }
+
+    #[test]
+    fn a_state_saved_without_a_verification_time_is_trusted_by_its_own_age() {
+        let (trusted, first_completed, verified_at) = restart_after_seeding(
+            |_| {},
+            |state_file| {
+                let mut state = load(state_file).unwrap().unwrap();
+                state.verified_at = None;
+                fs::write(state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+            },
+        );
+
+        assert_eq!(trusted, 3);
+        assert!(verified_at > first_completed);
+    }
+
+    #[test]
+    fn an_unreadable_verification_time_forces_a_recheck() {
+        let (trusted, ..) = restart_after_seeding(
+            |_| {},
+            |state_file| {
+                let mut state = load(state_file).unwrap().unwrap();
+                state.verified_at = Some("yesterday-ish".into());
+                fs::write(state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+            },
+        );
+
+        assert_eq!(trusted, 0);
     }
 
     #[test]

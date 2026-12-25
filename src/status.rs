@@ -144,6 +144,11 @@ impl StatusFiles {
                     peers_live: None,
                     upload_rate: None,
                     seeding: false,
+                    verified_at: checkpoint
+                        .state
+                        .verified_at
+                        .clone()
+                        .filter(|_| status == Status::Completed),
                     error: resolution.state.error,
                     ..checkpoint.state
                 })
@@ -353,6 +358,7 @@ mod tests {
             pid: None,
             output_id: None,
             error: None,
+            verified_at: None,
         }
     }
 

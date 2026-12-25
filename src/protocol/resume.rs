@@ -109,6 +109,7 @@ mod tests {
             pid: None,
             output_id: None,
             error: None,
+            verified_at: None,
         }
     }
 
