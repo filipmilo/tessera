@@ -1351,7 +1351,7 @@ mod tests {
         constants::{
             HANDSHAKE_TIMEOUT, INSTRUCTION_CAPACITY, MAX_INCOMING_PEERS, MAX_INCOMING_PER_HOST,
             MAX_QUEUED_PIECES, PEER_RATE_WINDOW, REDIAL_BASE_DELAY, REDIAL_MAX_DELAY,
-            UNHELPFUL_PEER_PATIENCE,
+            REQUEST_BLOCK_SIZE, UNHELPFUL_PEER_PATIENCE,
         },
         handshake::Handshake,
         state::{self, StatePaths, TorrentState},
@@ -4585,6 +4585,115 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("payload")).unwrap(), b"xxxxxxxx");
         seeding.abort();
         assert!(TcpStream::connect(peer.socket_address()).await.is_err());
+    }
+
+    const BLOCK: usize = REQUEST_BLOCK_SIZE;
+    const HELD_AND_MISSING_PIECES: u32 = 9;
+    const HOARDED_REQUESTS: u32 = 512;
+
+    fn holding_only_the_first_piece(manager: &mut ConnectionManager) {
+        let count = HELD_AND_MISSING_PIECES as usize;
+        let total = (count * BLOCK) as u64;
+        let held = holding(&[0], count);
+        manager.dialer.layout = PieceLayout::new(BLOCK as u64, total);
+        manager.piece_hashes = vec![sha1(&[7; BLOCK]); count];
+        manager.piece_availability = PieceSelection::with_downloaded(count, 1);
+        manager.requested_pieces = Bitfield::new(count);
+        manager.bitfield = held.clone();
+        manager.have.send_replace(held);
+        manager.transfer.send_replace(Transfer::starting(total));
+        manager.write_piece = Arc::new(|_, _| Ok(()));
+        manager.read_block = Arc::new(|_, _, length| Ok(vec![0; length as usize]));
+    }
+
+    async fn frame_from(stream: &mut TcpStream) -> Option<Vec<u8>> {
+        let mut prefix = [0; 4];
+        stream.read_exact(&mut prefix).await.ok()?;
+        let mut body = vec![0; u32::from_be_bytes(prefix) as usize];
+        stream.read_exact(&mut body).await.ok()?;
+        Some(body)
+    }
+
+    async fn hoard_requests(peer: Peer) -> TcpStream {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut stream = socket.connect(peer.socket_address()).await.unwrap();
+        let handshake = Handshake::plain([0; 20], *b"-TS0001-never-reads!");
+        stream.write_all(&handshake.encode()).await.unwrap();
+        stream.read_exact(&mut [0; 68]).await.unwrap();
+        assert_eq!(frame_from(&mut stream).await.unwrap()[0], 5);
+        stream.write_all(&[0, 0, 0, 1, 2]).await.unwrap();
+        assert_eq!(frame_from(&mut stream).await.unwrap(), [1]);
+        let requests = (0..HOARDED_REQUESTS)
+            .flat_map(|shortfall| {
+                [
+                    &13u32.to_be_bytes()[..],
+                    &[6],
+                    &[0; 8],
+                    &(BLOCK as u32 - shortfall).to_be_bytes(),
+                ]
+                .concat()
+            })
+            .collect::<Vec<u8>>();
+        stream.write_all(&requests).await.unwrap();
+        stream
+    }
+
+    async fn supply_missing_pieces(peer: Peer) {
+        let mut stream = TcpStream::connect(peer.socket_address()).await.unwrap();
+        let handshake = Handshake::plain([0; 20], *b"-TS0001-the-supplier");
+        stream.write_all(&handshake.encode()).await.unwrap();
+        stream.read_exact(&mut [0; 68]).await.unwrap();
+        stream
+            .write_all(&[0, 0, 0, 3, 5, 0x7F, 0x80, 0, 0, 0, 1, 1])
+            .await
+            .unwrap();
+        while let Some(body) = frame_from(&mut stream).await {
+            if body.first() == Some(&6) {
+                let length = u32::from_be_bytes(body[9..13].try_into().unwrap());
+                let reply = [
+                    &(9 + length).to_be_bytes()[..],
+                    &[7],
+                    &body[1..9],
+                    &vec![7; length as usize],
+                ]
+                .concat();
+                if stream.write_all(&reply).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_finishes_while_an_upload_to_another_peer_is_stuck() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 9, shutdown);
+        holding_only_the_first_piece(&mut manager);
+        let address = listening(&mut manager).await;
+        let mut transfer = manager.transfer.subscribe();
+        let download = run(manager);
+        let _hoarder = hoard_requests(address).await;
+        transfer.changed().await.unwrap();
+        while time::timeout(Duration::from_millis(1500), transfer.changed())
+            .await
+            .is_ok()
+        {}
+        let stuck_at = transfer.borrow().uploaded;
+
+        let supplier = tokio::spawn(supply_missing_pieces(address));
+        let outcome = time::timeout(Duration::from_secs(20), download)
+            .await
+            .expect("the stuck upload held up the download")
+            .unwrap();
+
+        assert_eq!(outcome, Outcome::Completed);
+        let requested = (0..HOARDED_REQUESTS)
+            .map(|shortfall| u64::from(BLOCK as u32 - shortfall))
+            .sum::<u64>();
+        assert!(stuck_at > 0 && stuck_at < requested, "{stuck_at}");
+        supplier.abort();
     }
 
     #[tokio::test]
