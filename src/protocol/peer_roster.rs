@@ -83,20 +83,19 @@ pub struct Roster {
 
 impl Roster {
     pub fn absorb(&mut self, peers: &[Peer], cap: usize, now: Instant) -> usize {
+        let mut seen = self
+            .entries
+            .iter()
+            .map(|entry| entry.peer)
+            .collect::<HashSet<_>>();
         let fresh = peers
             .iter()
-            .fold(Vec::new(), |mut fresh: Vec<Entry>, &peer| {
-                let address = peer.address();
-                let seen = self.is_banned(&address)
-                    || self.entry(&address).is_some()
-                    || fresh.iter().any(|held| held.address == address);
-
-                if !seen {
-                    fresh.push(Entry::new(peer, now));
-                }
-
-                fresh
-            });
+            .copied()
+            .filter(|&peer| seen.insert(peer))
+            .filter(|peer| !self.is_banned(&peer.address()))
+            .take(cap)
+            .map(|peer| Entry::new(peer, now))
+            .collect::<Vec<_>>();
         let known = self.entries.len();
 
         self.entries.extend(fresh);
@@ -237,6 +236,7 @@ impl Roster {
             .is_some_and(|&offences| offences >= MAX_BAD_PIECES)
     }
 
+    #[cfg(test)]
     fn entry(&self, address: &str) -> Option<&Entry> {
         self.entries.iter().find(|entry| entry.address == address)
     }
@@ -1077,6 +1077,64 @@ mod tests {
                 .peer_to_rotate_out(1, last_worked + UNHELPFUL_PEER_PATIENCE)
                 .as_deref(),
             Some(BUSY)
+        );
+    }
+
+    fn numbered(count: u32) -> Vec<Peer> {
+        (0..count)
+            .map(|host| {
+                let [_, b, c, d] = host.to_be_bytes();
+                Peer::from(SocketAddr::from(([10, b, c, d], 6881)))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_huge_peer_list_is_absorbed_quickly_and_fills_only_the_cap() {
+        let now = Instant::now();
+        let listed = numbered(170_000);
+        let mut roster = Roster::default();
+        let started = std::time::Instant::now();
+
+        let learned = roster.absorb(&listed, 200, now);
+        let learned_again = roster.absorb(&listed, 200, now);
+
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!((learned, learned_again), (200, 0));
+        assert_eq!(
+            roster
+                .entries
+                .iter()
+                .map(|entry| entry.peer)
+                .collect::<Vec<_>>(),
+            listed[..200]
+        );
+    }
+
+    #[test]
+    fn banned_known_and_repeated_addresses_do_not_use_up_the_cap() {
+        let now = Instant::now();
+        let mut roster = waiting(&["1.1.1.1:6881"], now);
+        (0..MAX_BAD_PIECES).for_each(|_| {
+            roster.penalise("2.2.2.2:6881");
+        });
+
+        let learned = roster.absorb(
+            &peers(&[
+                "1.1.1.1:6881",
+                "2.2.2.2:6881",
+                "3.3.3.3:6881",
+                "3.3.3.3:6881",
+                "4.4.4.4:6881",
+            ]),
+            3,
+            now,
+        );
+
+        assert_eq!(learned, 2);
+        assert_eq!(
+            known(&roster),
+            vec!["1.1.1.1:6881", "3.3.3.3:6881", "4.4.4.4:6881"]
         );
     }
 }
