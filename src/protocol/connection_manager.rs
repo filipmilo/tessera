@@ -213,6 +213,7 @@ pub struct ConnectionManager {
     seed: bool,
     seeding: bool,
     owes_completed: bool,
+    has_announced: bool,
     completed_announce: Option<tokio::task::JoinHandle<()>>,
     replenisher: tokio::task::JoinHandle<()>,
     shutdown: watch::Receiver<bool>,
@@ -292,6 +293,7 @@ impl ConnectionManager {
             seed: false,
             seeding: false,
             owes_completed: false,
+            has_announced: false,
             completed_announce: None,
             piece_hashes,
             write_piece: Arc::new(move |index, piece: &[u8]| storage.write_piece(index, piece)),
@@ -584,7 +586,9 @@ impl ConnectionManager {
         });
         self.record_state(Status::Completed)?;
         let _ = self.progress_tx.send(ProgressEvent::Seeding);
-        self.announce_completion();
+        if self.has_announced {
+            self.announce_completion();
+        }
         self.publish_peers();
 
         Ok(())
@@ -848,6 +852,10 @@ impl ConnectionManager {
                     .send(ProgressEvent::TrackerPeers { count: peers.len() });
                 self.roster.absorb(&peers, ROSTER_CAP, time::Instant::now());
                 self.publish_peers();
+                self.has_announced = true;
+                if self.seeding {
+                    self.announce_completion();
+                }
 
                 None
             }
@@ -2825,11 +2833,31 @@ mod tests {
         let (tracker, mut requests) = recording_tracker().await;
         let (mut manager, events) = manager_announcing_to(dir, 1, &tracker, shutdown);
         requests.recv().await.unwrap();
-        assert!(matches!(
-            manager.rx.recv().await,
-            Some(ManagerMessage::Announced(_))
-        ));
+        let announced = manager.rx.recv().await.unwrap();
+        assert!(matches!(announced, ManagerMessage::Announced(_)));
+        manager.handle_message(announced);
         (manager, events, requests)
+    }
+
+    #[tokio::test]
+    async fn completion_is_announced_once_a_tracker_finally_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (tracker, mut requests) = recording_tracker().await;
+        let (mut manager, _events) = manager_announcing_to(dir.path(), 1, &tracker, shutdown);
+        manager.keep_seeding();
+        holds_everything(&mut manager);
+
+        manager.begin_seeding().await.unwrap();
+        assert!(manager.completed_announce.is_none());
+        let announced = manager.rx.recv().await.unwrap();
+        assert!(matches!(announced, ManagerMessage::Announced(_)));
+        manager.handle_message(announced);
+        manager.completed_announce.take().unwrap().await.unwrap();
+
+        assert_eq!(completed_announces(&mut requests), 1);
+        manager.handle_message(ManagerMessage::Announced(vec![]));
+        assert!(manager.completed_announce.is_none());
     }
 
     fn holds_everything(manager: &mut ConnectionManager) {
