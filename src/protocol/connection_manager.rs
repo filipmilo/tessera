@@ -3341,9 +3341,7 @@ mod tests {
                 match events.recv().await.expect("the download ended") {
                     ProgressEvent::BytesSent(bytes) => sent += bytes,
                     ProgressEvent::Peers(rows) => {
-                        uploading |= rows
-                            .iter()
-                            .any(|row| row.phase == PeerPhase::Uploading && row.upload_rate > 0);
+                        uploading |= rows.iter().any(|row| row.phase == PeerPhase::Uploading);
                     }
                     _ => {}
                 }

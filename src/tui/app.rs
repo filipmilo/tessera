@@ -925,7 +925,6 @@ mod tests {
         tx.send(ProgressEvent::BytesReceived(RATE)).unwrap();
         tx.send(ProgressEvent::BytesSent(RATE)).unwrap();
         app.apply_pending_events(now);
-        app.throughput.record(now, 0);
 
         (app, now + Duration::from_millis(1))
     }
