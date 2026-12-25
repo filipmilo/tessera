@@ -3749,6 +3749,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_winning_duplicate_is_admitted_even_when_incoming_slots_are_full() {
+        let elsewhere = |host: usize| format!("198.51.100.{host}:6881");
+        let same_host = |port: usize| format!("192.0.2.9:{}", 40000 + port);
+        let crowds: [(usize, &dyn Fn(usize) -> String); 2] = [
+            (MAX_INCOMING_PEERS, &elsewhere),
+            (MAX_INCOMING_PER_HOST, &same_host),
+        ];
+
+        for (count, address) in crowds {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, _events) = banning_manager(dir.path());
+            dial(&mut manager, TWIN_DIALLED);
+            let mut dialled = answered(&mut manager, TWIN_DIALLED, LOWER_THAN_OURS);
+            let _crowd = (0..count)
+                .map(|index| arrive(&mut manager, &address(index), 1 + index as u8))
+                .collect::<Vec<_>>();
+            assert_eq!(manager.connections.len(), count + 1);
+
+            let mut incoming = arrive(&mut manager, TWIN_INCOMING, LOWER_THAN_OURS);
+
+            assert!(is_closed(&mut dialled));
+            assert!(!is_closed(&mut incoming));
+            assert_eq!(manager.connections.len(), count + 1);
+        }
+    }
+
+    #[tokio::test]
     async fn a_second_connection_in_the_same_direction_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let (mut manager, _events) = banning_manager(dir.path());

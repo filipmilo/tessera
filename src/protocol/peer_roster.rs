@@ -223,15 +223,19 @@ impl Roster {
                 .filter(|entry| Some(entry.address.as_str()) != replacing && !entry.is_waiting())
         };
 
+        let within_incoming_limits = || {
+            others().filter(|entry| entry.inbound).count() < MAX_INCOMING_PEERS
+                && others()
+                    .filter(|entry| entry.inbound && entry.host() == host)
+                    .count()
+                    < MAX_INCOMING_PER_HOST
+        };
+
         !self.banned_hosts.contains(&host)
             && !self.distrusted_hosts.contains(&host)
             && others().all(|entry| entry.address != address)
             && others().count() < TARGET_LIVE_PEERS
-            && others().filter(|entry| entry.inbound).count() < MAX_INCOMING_PEERS
-            && others()
-                .filter(|entry| entry.inbound && entry.host() == host)
-                .count()
-                < MAX_INCOMING_PER_HOST
+            && (replacing.is_some() || within_incoming_limits())
     }
 
     pub fn admit_incoming(&mut self, peer: Peer, now: Instant) {
@@ -1346,7 +1350,7 @@ mod tests {
     }
 
     #[test]
-    fn the_replaced_connection_does_not_count_against_the_caps() {
+    fn a_swap_is_not_held_to_the_incoming_caps() {
         let now = Instant::now();
         let mut roster = Roster::default();
         (1..=MAX_INCOMING_PER_HOST)
