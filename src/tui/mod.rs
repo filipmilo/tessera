@@ -76,6 +76,10 @@ pub enum ProgressEvent {
     TrackerPeers {
         count: usize,
     },
+    AnnounceFailed {
+        reason: String,
+        retry_in_secs: u64,
+    },
     PeersDiscovered {
         count: usize,
     },
@@ -101,6 +105,13 @@ impl ProgressEvent {
             }
             Self::TrackerQuery => Some("Contacting tracker".to_string()),
             Self::TrackerPeers { count } => Some(format!("Tracker returned {count} peers")),
+            Self::AnnounceFailed {
+                reason,
+                retry_in_secs,
+            } => Some(format!(
+                "Tracker announce failed: {}, retrying in {retry_in_secs}s",
+                visible_text(reason)
+            )),
             Self::PeersDiscovered { count } => Some(format!("Re-announced, {count} new peers")),
             Self::HashMismatch { index } => {
                 Some(format!("Hash mismatch on piece {index}, re-requesting"))
@@ -123,6 +134,18 @@ mod tests {
         assert_eq!(
             event.log_line().as_deref(),
             Some("Resolving metadata for Bob's \"file\"\\.bin ")
+        );
+    }
+
+    #[test]
+    fn an_announce_failure_log_names_the_reason_and_the_delay_without_controls() {
+        let event = ProgressEvent::AnnounceFailed {
+            reason: "bad\n\x1b\u{202e} gateway".into(),
+            retry_in_secs: 10,
+        };
+        assert_eq!(
+            event.log_line().as_deref(),
+            Some("Tracker announce failed: bad  gateway, retrying in 10s")
         );
     }
 

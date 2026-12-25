@@ -28,6 +28,8 @@ pub const MAX_BAD_PIECES: u32 = 3;
 pub const UNHELPFUL_PEER_PATIENCE: Duration = Duration::from_secs(3 * 60);
 pub const MIN_ANNOUNCE_GAP: Duration = Duration::from_secs(60);
 pub const TRACKER_TIMEOUT: Duration = Duration::from_secs(15);
+pub const ANNOUNCE_RETRY_BASE_DELAY: Duration = Duration::from_secs(10);
+pub const ANNOUNCE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5 * 60);
 pub const ROSTER_CAP: usize = 2 * NUMBER_OF_WANTED_PEERS;
 
 // BEP 3 puts the peer inactivity timeout at two minutes; sending at half of

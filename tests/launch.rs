@@ -455,13 +455,8 @@ fn desktop_local_starts_exclusively_and_reports_active() {
     assert!(success(open(h)).contains("Already downloading"));
     assert_eq!(records(h).as_array().unwrap().len(), 1);
     drop(listener);
-    for _ in 0..100 {
-        if records(h)[0]["status"] == "failed" {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    panic!("worker still running");
+    assert!(success(cli(h).args(["stop", "PAYLO"]).output().unwrap()).contains("stopped"));
+    assert_eq!(records(h)[0]["status"], "stopped");
 }
 
 #[test]
@@ -586,6 +581,12 @@ fn detached_nested_destination_and_absolute_tip() {
     );
     assert!(text.contains(h.join("other").to_str().unwrap()), "{text}");
     assert!(h.join("a/b/c/payload.bin").is_file());
+    success(
+        cli(h)
+            .args(["stop", "PAYLO", "--state-dir", "other"])
+            .output()
+            .unwrap(),
+    );
 }
 
 #[test]

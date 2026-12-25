@@ -20,9 +20,9 @@ use super::bitfield::Bitfield;
 use super::{
     connection::{Connection, ConnectionHandle, ConnectionMessage, QueuedPiece},
     constants::{
-        END_GAME_BYTE_BUDGET, END_GAME_MAX_OWNERS, END_GAME_MIN_OWNERS, END_GAME_PIECE_THRESHOLD,
-        MAX_BAD_PIECES, MIN_ANNOUNCE_GAP, PEER_FLOOR, REQUEST_WINDOW_BYTES, ROSTER_CAP,
-        TARGET_LIVE_PEERS,
+        ANNOUNCE_RETRY_BASE_DELAY, ANNOUNCE_RETRY_MAX_DELAY, END_GAME_BYTE_BUDGET,
+        END_GAME_MAX_OWNERS, END_GAME_MIN_OWNERS, END_GAME_PIECE_THRESHOLD, MAX_BAD_PIECES,
+        MIN_ANNOUNCE_GAP, PEER_FLOOR, REQUEST_WINDOW_BYTES, ROSTER_CAP, TARGET_LIVE_PEERS,
     },
     download_task::Outcome,
     peer_roster::Roster,
@@ -91,6 +91,11 @@ fn widened_gap(gap: Duration, interval: Duration) -> Duration {
 }
 
 pub enum ManagerMessage {
+    Announced(Vec<Peer>),
+    AnnounceFailed {
+        failure: AnnounceFailure,
+        retry_in: Duration,
+    },
     PeersDiscovered(Vec<Peer>),
     Handshaking(String),
     Connected(String, ConnectionHandle),
@@ -119,10 +124,8 @@ enum Verdict {
     Unwritable(io::Error),
 }
 
-pub(super) struct Swarm<'a> {
+pub(super) struct Swarm {
     pub dialer: Dialer,
-    pub peers: &'a [Peer],
-    pub tracker_interval: u64,
     pub trackers: TrackerTiers,
     pub transfer: Transfer,
 }
@@ -159,7 +162,7 @@ pub struct ConnectionManager {
 
 impl ConnectionManager {
     pub(super) fn new(
-        swarm: Swarm<'_>,
+        swarm: Swarm,
         piece_hashes: Vec<[u8; 20]>,
         storage: Storage,
         progress_tx: mpsc::UnboundedSender<ProgressEvent>,
@@ -169,26 +172,18 @@ impl ConnectionManager {
     ) -> Self {
         let Swarm {
             dialer,
-            peers,
-            tracker_interval,
             trackers,
             transfer,
         } = swarm;
         let (tx, rx) = mpsc::channel::<ManagerMessage>(100);
         let (announce_tx, announce_rx) = mpsc::channel::<()>(1);
 
-        let mut roster = Roster::default();
-        roster.absorb(peers, ROSTER_CAP, time::Instant::now());
-
         let transfer = watch::Sender::new(transfer);
-        let listed = peers.iter().copied().collect();
-        let replenisher = tokio::spawn(Self::replenish(
+        let replenisher = tokio::spawn(Self::keep_announcing(
             async move |current| trackers.announce(current).await,
             transfer.subscribe(),
-            Duration::from_secs(tracker_interval),
             announce_rx,
             tx.clone(),
-            listed,
         ));
 
         let piece_count = piece_hashes.len();
@@ -211,12 +206,55 @@ impl ConnectionManager {
             bitfield: have,
             state,
             shutdown,
-            roster,
+            roster: Roster::default(),
             connections: HashMap::new(),
             piece_availability,
             requested_pieces: Bitfield::new(piece_count),
             piece_owners: HashMap::new(),
             end_game: false,
+        }
+    }
+
+    async fn keep_announcing(
+        announce: impl AsyncFn(Transfer) -> Result<PeerInfo, AnnounceFailure>,
+        transfer: watch::Receiver<Transfer>,
+        wake: mpsc::Receiver<()>,
+        tx: mpsc::Sender<ManagerMessage>,
+    ) {
+        let Some(first) = Self::first_announce(&announce, &transfer, &tx).await else {
+            return;
+        };
+        let interval = Duration::from_secs(first.interval);
+        let listed = first.peers.iter().copied().collect();
+
+        if tx
+            .send(ManagerMessage::Announced(first.peers))
+            .await
+            .is_ok()
+        {
+            Self::replenish(announce, transfer, interval, wake, tx, listed).await;
+        }
+    }
+
+    async fn first_announce(
+        announce: &impl AsyncFn(Transfer) -> Result<PeerInfo, AnnounceFailure>,
+        transfer: &watch::Receiver<Transfer>,
+        tx: &mpsc::Sender<ManagerMessage>,
+    ) -> Option<PeerInfo> {
+        let mut retry_in = ANNOUNCE_RETRY_BASE_DELAY;
+
+        loop {
+            let current = *transfer.borrow();
+            let failure = match announce(current).await {
+                Ok(info) => return Some(info),
+                Err(failure) => failure,
+            };
+
+            tx.send(ManagerMessage::AnnounceFailed { failure, retry_in })
+                .await
+                .ok()?;
+            time::sleep(retry_in).await;
+            retry_in = retry_in.saturating_mul(2).min(ANNOUNCE_RETRY_MAX_DELAY);
         }
     }
 
@@ -536,6 +574,31 @@ impl ConnectionManager {
 
     fn handle_message(&mut self, message: ManagerMessage) -> Option<Outcome> {
         match message {
+            ManagerMessage::Announced(peers) => {
+                let _ = self
+                    .progress_tx
+                    .send(ProgressEvent::TrackerPeers { count: peers.len() });
+                self.roster.absorb(&peers, ROSTER_CAP, time::Instant::now());
+                self.publish_peers();
+
+                None
+            }
+            ManagerMessage::AnnounceFailed { failure, retry_in } => {
+                if failure.is_definitive && self.live_peers() == 0 {
+                    return Some(Outcome::Failed(failure.reason));
+                }
+
+                tracing::debug!(
+                    definitive = failure.is_definitive,
+                    "Announce will be retried"
+                );
+                let _ = self.progress_tx.send(ProgressEvent::AnnounceFailed {
+                    reason: failure.reason,
+                    retry_in_secs: retry_in.as_secs(),
+                });
+
+                None
+            }
             ManagerMessage::PeersDiscovered(peers) => {
                 let count = self.roster.absorb(&peers, ROSTER_CAP, time::Instant::now());
 
@@ -1141,15 +1204,13 @@ mod tests {
             state_interval,
         );
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
-        let manager = ConnectionManager::new(
+        let mut manager = ConnectionManager::new(
             Swarm {
                 dialer: Dialer::new(
                     PieceLayout::new(1, piece_count as u64),
                     [0; 20],
                     "-TS0001-000000000000".into(),
                 ),
-                peers,
-                tracker_interval: 3_600,
                 trackers: TrackerTiers::new(
                     TrackerRequest::from([0; 20], "peer".into(), 6881),
                     vec![vec![tracker.into()]],
@@ -1163,6 +1224,9 @@ mod tests {
             state,
             shutdown,
         );
+        manager
+            .roster
+            .absorb(peers, ROSTER_CAP, time::Instant::now());
         (manager, progress_rx)
     }
 
@@ -1192,6 +1256,11 @@ mod tests {
         let (_shutdown_tx, shutdown) = watch::channel(false);
         let (tracker, mut requests) = recording_tracker().await;
         let (mut manager, _events) = manager_announcing_to(dir.path(), 2, &tracker, shutdown);
+        requests.recv().await.unwrap();
+        assert!(matches!(
+            manager.rx.recv().await,
+            Some(ManagerMessage::Announced(_))
+        ));
         manager.request_peers_if_short();
         tokio::task::yield_now().await;
 
@@ -2156,6 +2225,149 @@ mod tests {
         .expect("the phase was never reported");
     }
 
+    async fn tracker_answered(events: &mut mpsc::UnboundedReceiver<ProgressEvent>) {
+        time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event, ProgressEvent::TrackerPeers { .. }) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the answer was never reported");
+    }
+
+    fn refusal(is_definitive: bool) -> AnnounceFailure {
+        AnnounceFailure {
+            reason: "unregistered torrent".into(),
+            is_definitive,
+        }
+    }
+
+    fn announce_failed(failure: AnnounceFailure) -> ManagerMessage {
+        ManagerMessage::AnnounceFailed {
+            failure,
+            retry_in: ANNOUNCE_RETRY_BASE_DELAY,
+        }
+    }
+
+    fn reported_retries(events: &mut mpsc::UnboundedReceiver<ProgressEvent>) -> Vec<u64> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                ProgressEvent::AnnounceFailed { retry_in_secs, .. } => Some(retry_in_secs),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_announce_backs_off_despite_wakes_until_it_succeeds() {
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        let (tx, mut messages) = mpsc::channel(1);
+        let (_transfer_tx, transfer) = watch::channel(Transfer::starting(1));
+        let (called, mut calls) = mpsc::unbounded_channel();
+        let answered = AtomicUsize::new(0);
+        let announce = async move |_| {
+            let _ = called.send(time::Instant::now());
+            match answered.fetch_add(1, Ordering::Relaxed) {
+                0..7 => Err(refusal(false)),
+                _ => Ok(PeerInfo {
+                    interval: 1800,
+                    peers: vec![listed_peer(1)],
+                }),
+            }
+        };
+        let started = time::Instant::now();
+        let replenisher = tokio::spawn(ConnectionManager::keep_announcing(
+            announce, transfer, wake_rx, tx,
+        ));
+        let waker = tokio::spawn(async move { while wake_tx.send(()).await.is_ok() {} });
+
+        let mut retries = Vec::new();
+        let listed = loop {
+            match messages.recv().await.unwrap() {
+                ManagerMessage::AnnounceFailed { retry_in, .. } => retries.push(retry_in.as_secs()),
+                ManagerMessage::Announced(peers) => break peers,
+                _ => panic!("unexpected message"),
+            }
+        };
+        let mut previous = started;
+        let mut gaps = Vec::new();
+        for _ in 0..9 {
+            let at = calls.recv().await.unwrap();
+            gaps.push((at - previous).as_secs());
+            previous = at;
+        }
+
+        assert_eq!(retries, [10, 20, 40, 80, 160, 300, 300]);
+        assert_eq!(listed, [listed_peer(1)]);
+        assert_eq!(gaps, [0, 10, 20, 40, 80, 160, 300, 300, 60]);
+        replenisher.abort();
+        waker.abort();
+    }
+
+    #[tokio::test]
+    async fn a_definitive_refusal_fails_a_download_without_live_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, mut events) = manager_of(dir.path(), 8, shutdown);
+
+        assert_eq!(
+            manager.handle_message(announce_failed(refusal(false))),
+            None
+        );
+        assert_eq!(reported_retries(&mut events), [10]);
+        assert_eq!(
+            manager.handle_message(announce_failed(refusal(true))),
+            Some(Outcome::Failed("unregistered torrent".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_definitive_refusal_is_retried_while_a_peer_is_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, mut events) = manager_of(dir.path(), 8, shutdown);
+        let peer = add_peer(&mut manager, "peer", &[0]);
+
+        assert_eq!(manager.handle_message(announce_failed(refusal(true))), None);
+        assert_eq!(reported_retries(&mut events), [10]);
+
+        drop(peer);
+        assert!(
+            manager
+                .handle_message(announce_failed(refusal(true)))
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_state_keeps_beating_while_the_tracker_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker = format!("http://{}/announce", silent.local_addr().unwrap());
+        let (manager, _events) = manager_of_swarm(
+            dir.path(),
+            8,
+            &[],
+            &tracker,
+            Duration::from_millis(10),
+            shutdown,
+        );
+        let state_file = StatePaths::new(dir.path(), "ab01").json;
+        let download = run(manager);
+        let _hung = silent.accept().await.unwrap();
+
+        for _ in 0..3 {
+            let _ = fs::remove_file(&state_file);
+            checkpointed(dir.path()).await;
+            assert_eq!(saved_state(dir.path()).status, Status::Downloading);
+        }
+        shutdown_tx.send(true).unwrap();
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+    }
+
     fn discovered_counts(events: &mut mpsc::UnboundedReceiver<ProgressEvent>) -> Vec<usize> {
         std::iter::from_fn(|| events.try_recv().ok())
             .filter_map(|event| match event {
@@ -2261,7 +2473,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (shutdown_tx, shutdown) = watch::channel(false);
         let (tracker, mut requests) = recording_tracker().await;
-        let (manager, _events) = manager_of_swarm(
+        let (manager, mut events) = manager_of_swarm(
             dir.path(),
             8,
             &[],
@@ -2270,13 +2482,18 @@ mod tests {
             shutdown,
         );
         let download = run(manager);
+        time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .expect("the tracker was never asked")
+            .unwrap();
+        tracker_answered(&mut events).await;
         settled().await;
 
         skip(MIN_ANNOUNCE_GAP + Duration::from_millis(1)).await;
 
         time::timeout(Duration::from_secs(5), requests.recv())
             .await
-            .expect("the tracker was never asked")
+            .expect("the tracker was not asked again")
             .unwrap();
         shutdown_tx.send(true).unwrap();
         assert_eq!(download.await.unwrap(), Outcome::Stopped);

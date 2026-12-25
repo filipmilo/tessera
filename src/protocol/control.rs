@@ -295,6 +295,10 @@ mod tests {
             },
             ProgressEvent::TrackerQuery,
             ProgressEvent::TrackerPeers { count: 2 },
+            ProgressEvent::AnnounceFailed {
+                reason: "r".into(),
+                retry_in_secs: 20,
+            },
             ProgressEvent::PeersDiscovered { count: 3 },
             ProgressEvent::BytesReceived(16384),
             ProgressEvent::PieceDownloaded,

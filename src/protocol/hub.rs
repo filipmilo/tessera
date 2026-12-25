@@ -197,6 +197,27 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn replay_keeps_announce_failures() {
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(&started(10, 0));
+        snapshot.apply(&ProgressEvent::AnnounceFailed {
+            reason: "down".into(),
+            retry_in_secs: 10,
+        });
+
+        assert!(matches!(
+            snapshot.replay().as_slice(),
+            [
+                ProgressEvent::Started { .. },
+                ProgressEvent::AnnounceFailed {
+                    retry_in_secs: 10,
+                    ..
+                }
+            ]
+        ));
+    }
+
+    #[test]
     fn a_new_viewer_starts_counting_blocks_from_attachment() {
         let mut snapshot = Snapshot::default();
         snapshot.apply(&started(10, 2));

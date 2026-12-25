@@ -741,7 +741,7 @@ impl DownloadSession {
     async fn run(
         self,
         progress_tx: UnboundedSender<ProgressEvent>,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
         is_magnet: bool,
     ) -> Outcome {
         let Self {
@@ -769,13 +769,10 @@ impl DownloadSession {
             already_have,
         });
 
-        let finish = |recorder: &mut StateRecorder, outcome: Outcome| {
-            outcome.finish(&progress_tx, |status| {
-                recorder.record(&have, status, Live::default(), Instant::now())
-            })
-        };
         if already_have == pieces.len() {
-            return finish(&mut recorder, Outcome::Completed);
+            return Outcome::Completed.finish(&progress_tx, |status| {
+                recorder.record(&have, status, Live::default(), Instant::now())
+            });
         }
 
         let _ = recorder.record(&have, Status::Downloading, Live::default(), Instant::now());
@@ -803,61 +800,31 @@ impl DownloadSession {
         let _ = progress_tx.send(ProgressEvent::TrackerQuery);
         let starting = Transfer::starting(left);
 
-        let response = {
-            let mut started = std::pin::pin!(trackers.announce(starting));
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.wait_for(|&stop| stop) => break None,
-                    response = &mut started => break Some(response),
-                    _ = tokio::time::sleep_until(recorder.next_write().into()) => {
-                        let _ = recorder.record(&have, Status::Downloading, Live::default(), Instant::now());
-                    }
-                }
-            }
+        let mut manager = ConnectionManager::new(
+            Swarm {
+                dialer: Dialer::new(layout, info_hash, peer_id),
+                trackers: trackers.clone(),
+                transfer: starting,
+            },
+            pieces,
+            storage,
+            progress_tx,
+            have,
+            recorder,
+            shutdown,
+        );
+        let outcome = manager.download().await;
+        let transfer = manager.transfer();
+        drop(manager);
+        let event = match outcome {
+            Outcome::Completed => Some(Event::Completed),
+            Outcome::Stopped => Some(Event::Stopped),
+            Outcome::Failed(_) => None,
         };
-        let Some(response) = response else {
-            let outcome = finish(&mut recorder, Outcome::Stopped);
-            trackers.announce_terminal(Event::Stopped, starting).await;
-            return outcome;
-        };
-
-        match response {
-            Ok(peer_info) => {
-                let _ = progress_tx.send(ProgressEvent::TrackerPeers {
-                    count: peer_info.peers.len(),
-                });
-
-                let mut manager = ConnectionManager::new(
-                    Swarm {
-                        dialer: Dialer::new(layout, info_hash, peer_id),
-                        peers: &peer_info.peers,
-                        tracker_interval: peer_info.interval,
-                        trackers: trackers.clone(),
-                        transfer: starting,
-                    },
-                    pieces,
-                    storage,
-                    progress_tx,
-                    have,
-                    recorder,
-                    shutdown,
-                );
-                let outcome = manager.download().await;
-                let transfer = manager.transfer();
-                drop(manager);
-                let event = match outcome {
-                    Outcome::Completed => Some(Event::Completed),
-                    Outcome::Stopped => Some(Event::Stopped),
-                    Outcome::Failed(_) => None,
-                };
-                if let Some(event) = event {
-                    trackers.announce_terminal(event, transfer).await;
-                }
-                outcome
-            }
-            Err(failure) => finish(&mut recorder, Outcome::Failed(failure.reason)),
+        if let Some(event) = event {
+            trackers.announce_terminal(event, transfer).await;
         }
+        outcome
     }
 }
 
@@ -868,6 +835,7 @@ mod tests {
     const PIECE_LENGTH: u64 = 16_384;
 
     struct TorrentBytes {
+        announce: String,
         name: &'static str,
         piece_length: u64,
         length: Option<u64>,
@@ -878,6 +846,7 @@ mod tests {
     impl Default for TorrentBytes {
         fn default() -> Self {
             Self {
+                announce: "url".into(),
                 name: "payload.bin",
                 piece_length: PIECE_LENGTH,
                 length: Some(40_000),
@@ -899,7 +868,9 @@ mod tests {
                 ""
             };
             let head = format!(
-                "d8:announce3:url4:infod{files}{length}4:name{}:{}12:piece lengthi{}e6:pieces{}:",
+                "d8:announce{}:{}4:infod{files}{length}4:name{}:{}12:piece lengthi{}e6:pieces{}:",
+                self.announce.len(),
+                self.announce,
                 self.name.len(),
                 self.name,
                 self.piece_length,
@@ -917,6 +888,14 @@ mod tests {
 
     fn prepare_paths(torrent: &Path, dest: &Path) -> Result<PreparedDownload, String> {
         let state_dir = tempfile::tempdir().unwrap();
+        prepare_with_state(torrent, dest, state_dir.path())
+    }
+
+    fn prepare_with_state(
+        torrent: &Path,
+        dest: &Path,
+        state_dir: &Path,
+    ) -> Result<PreparedDownload, String> {
         let args = DownloadArgs {
             torrent: torrent.into(),
             dest: Some(dest.into()),
@@ -927,7 +906,7 @@ mod tests {
             detach: false,
             origin: Default::default(),
         };
-        DownloadTask::lock(torrent, state_dir.path())
+        DownloadTask::lock(torrent, state_dir)
             .map_err(|e| e.to_string())?
             .prepare(&args)
     }
@@ -944,6 +923,127 @@ mod tests {
     fn rejection(torrent: TorrentBytes) -> String {
         let (_dir, result) = prepare(torrent);
         result.unwrap_err()
+    }
+
+    struct RunningSession {
+        dir: tempfile::TempDir,
+        stop: watch::Sender<bool>,
+        events: tokio::sync::mpsc::UnboundedReceiver<ProgressEvent>,
+        task: tokio::task::JoinHandle<Outcome>,
+    }
+
+    impl RunningSession {
+        fn start(announce: String) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let torrent = dir.path().join("sample.torrent");
+            let bytes = TorrentBytes {
+                announce,
+                ..TorrentBytes::default()
+            };
+            fs::write(&torrent, bytes.encode()).unwrap();
+            let PreparedDownload { session, _lock } =
+                prepare_with_state(&torrent, &dir.path().join("out"), dir.path()).unwrap();
+            let (stop, shutdown) = watch::channel(false);
+            let (progress_tx, events) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::spawn(async move {
+                let _lock = _lock;
+                session.run(progress_tx, shutdown, false).await
+            });
+            Self {
+                dir,
+                stop,
+                events,
+                task,
+            }
+        }
+
+        fn saved_status(&self) -> Status {
+            let (_, info_hash) =
+                DownloadTask::describe(&self.dir.path().join("sample.torrent")).unwrap();
+            load(&StatePaths::new(self.dir.path(), &info_hash).json)
+                .unwrap()
+                .unwrap()
+                .status
+        }
+
+        async fn finish(&mut self) -> Outcome {
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.task)
+                .await
+                .expect("the download did not end promptly")
+                .unwrap()
+        }
+    }
+
+    async fn silent_tracker() -> (tokio::net::TcpListener, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/announce", listener.local_addr().unwrap());
+        (listener, url)
+    }
+
+    async fn request_line(listener: &tokio::net::TcpListener) -> (String, tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+
+        let (mut stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .expect("the tracker was not asked")
+                .unwrap();
+        let mut buffer = [0; 4096];
+        let length = stream.read(&mut buffer).await.unwrap();
+        (
+            String::from_utf8_lossy(&buffer[..length]).into_owned(),
+            stream,
+        )
+    }
+
+    #[tokio::test]
+    async fn stopping_a_hung_first_announce_records_stopped_and_tells_the_tracker() {
+        let (tracker, url) = silent_tracker().await;
+        let mut running = RunningSession::start(url);
+        let (first, _hung) = request_line(&tracker).await;
+        assert!(first.contains("event=started"), "{first}");
+
+        running.stop.send_replace(true);
+        let (last, stream) = request_line(&tracker).await;
+        drop(stream);
+
+        assert!(last.contains("event=stopped"), "{last}");
+        assert_eq!(running.finish().await, Outcome::Stopped);
+        assert_eq!(running.saved_status(), Status::Stopped);
+    }
+
+    #[tokio::test]
+    async fn stopping_while_waiting_to_retry_is_prompt() {
+        let (tracker, url) = silent_tracker().await;
+        drop(tracker);
+        let mut running = RunningSession::start(url);
+        loop {
+            match running.events.recv().await.unwrap() {
+                ProgressEvent::AnnounceFailed { retry_in_secs, .. } => {
+                    assert_eq!(retry_in_secs, 10);
+                    break;
+                }
+                ProgressEvent::Failed { reason } => panic!("{reason}"),
+                _ => {}
+            }
+        }
+
+        running.stop.send_replace(true);
+
+        assert_eq!(running.finish().await, Outcome::Stopped);
+        assert_eq!(running.saved_status(), Status::Stopped);
+    }
+
+    #[tokio::test]
+    async fn a_torrent_without_a_supported_tracker_fails() {
+        let mut running = RunningSession::start("ws://tracker/announce".into());
+
+        let outcome = running.finish().await;
+
+        assert!(
+            matches!(&outcome, Outcome::Failed(reason) if reason.contains("no supported tracker")),
+            "{outcome:?}"
+        );
     }
 
     #[tokio::test]
