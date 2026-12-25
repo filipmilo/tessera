@@ -67,7 +67,7 @@ impl Summary {
     fn average_rate(&self) -> Option<f64> {
         let elapsed = self.elapsed.as_secs_f64();
 
-        (elapsed > 0.0).then(|| self.bytes as f64 / elapsed)
+        (elapsed > 0.0).then_some(self.bytes as f64 / elapsed)
     }
 }
 
