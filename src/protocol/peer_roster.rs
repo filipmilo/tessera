@@ -184,8 +184,9 @@ impl Roster {
     }
 
     pub fn peer_to_rotate_out(&self, limit: usize, now: Instant) -> Option<String> {
-        let someone_is_kept_out =
-            self.busy() >= limit && self.entries.iter().any(|entry| entry.is_due(now));
+        let someone_is_kept_out = self.busy() >= limit
+            && !self.entries.iter().any(Entry::is_pending)
+            && self.entries.iter().any(|entry| entry.is_due(now));
 
         self.entries
             .iter()
@@ -985,6 +986,29 @@ mod tests {
         roster.fail("2.2.2.2:6881", later);
         assert_eq!(claimed(&mut roster, 3, later), vec![SPARE]);
         assert_eq!(roster.peer_to_rotate_out(3, later), None);
+    }
+
+    #[test]
+    fn nobody_else_is_rotated_out_until_the_replacement_dial_has_finished() {
+        let now = Instant::now();
+        let later = now + 2 * UNHELPFUL_PEER_PATIENCE;
+        let mut roster = crowded(&["1.1.1.1:6881", "2.2.2.2:6881"], now);
+        roster.absorb(&peers(&["8.8.8.8:6881"]), PLENTY, now);
+        go_live(&mut roster, "1.1.1.1:6881", now);
+        go_live(&mut roster, "2.2.2.2:6881", now);
+        let first = roster.peer_to_rotate_out(2, later).unwrap();
+        roster.fail(&first, later);
+        assert_eq!(claimed(&mut roster, 2, later), vec![SPARE]);
+
+        assert_eq!(roster.peer_to_rotate_out(2, later), None);
+        roster.handshaking(SPARE);
+        assert_eq!(roster.peer_to_rotate_out(2, later), None);
+        go_live(&mut roster, SPARE, later);
+
+        assert_eq!(
+            roster.peer_to_rotate_out(2, later).as_deref(),
+            Some("2.2.2.2:6881")
+        );
     }
 
     #[test]
