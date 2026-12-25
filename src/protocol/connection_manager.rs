@@ -2989,7 +2989,11 @@ mod tests {
             holds_everything(&mut manager);
             let download = run(manager);
             for _ in 0..connects_before_the_stop {
-                while requests.recv().await.unwrap() != "connect" {}
+                time::timeout(Duration::from_secs(5), async {
+                    while requests.recv().await.unwrap() != "connect" {}
+                })
+                .await
+                .expect("the tracker was not contacted");
             }
 
             shutdown_tx.send(true).unwrap();
@@ -4391,7 +4395,34 @@ mod tests {
         manager.handle_message(ManagerMessage::Disconnected(TWIN_INCOMING.into()));
         assert!(!manager.dial_due_peers());
         time::advance(REDIAL_BASE_DELAY).await;
-        assert_eq!(redialled(&mut manager), [TWIN_DIALLED]);
+        assert_eq!(due_now(&mut manager), [TWIN_DIALLED]);
+    }
+
+    fn due_now(manager: &mut ConnectionManager) -> Vec<String> {
+        manager
+            .roster
+            .claim_due(TARGET_LIVE_PEERS, time::Instant::now())
+            .iter()
+            .map(Peer::address)
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_connection_that_ends_doubles_the_wait_of_the_address_it_stood_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, TWIN_DIALLED);
+
+        for wait in [REDIAL_BASE_DELAY, REDIAL_BASE_DELAY * 2] {
+            let _incoming = arrive(&mut manager, TWIN_INCOMING, LOWER_THAN_OURS);
+            let _refused = answered(&mut manager, TWIN_DIALLED, LOWER_THAN_OURS);
+            manager.handle_message(ManagerMessage::Disconnected(TWIN_INCOMING.into()));
+
+            time::advance(wait - Duration::from_millis(1)).await;
+            assert!(due_now(&mut manager).is_empty());
+            time::advance(Duration::from_millis(1)).await;
+            assert_eq!(due_now(&mut manager), [TWIN_DIALLED]);
+        }
     }
 
     #[tokio::test]
