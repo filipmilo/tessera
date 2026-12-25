@@ -113,6 +113,9 @@ fn detached_argv(
         argv.extend(["--dest".into(), cwd.join(dest).into_os_string()]);
     }
     argv.extend(args.recheck.then(|| OsString::from("--recheck")));
+    if let Some(port) = args.port {
+        argv.extend(["--port".into(), port.to_string().into()]);
+    }
     argv
 }
 
@@ -306,6 +309,7 @@ mod tests {
             state_dir: None,
             log_file: None,
             recheck: true,
+            port: Some(0),
             headless: false,
             detach: true,
             origin: Default::default(),
@@ -327,7 +331,9 @@ mod tests {
                 "--headless",
                 "--dest",
                 "/work/.",
-                "--recheck"
+                "--recheck",
+                "--port",
+                "0"
             ]
             .map(OsString::from)
             .to_vec()

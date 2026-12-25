@@ -389,6 +389,22 @@ mod tests {
     }
 
     #[test]
+    fn the_listen_port_is_sent_only_when_it_was_chosen() {
+        let sent = json!(DownloadArgs::default());
+        let chosen = json!(DownloadArgs {
+            port: Some(51413),
+            ..Default::default()
+        });
+
+        assert!(sent.get("port").is_none());
+        assert_eq!(chosen["port"], 51413);
+        assert_eq!(
+            serde_json::from_value::<DownloadArgs>(chosen).unwrap().port,
+            Some(51413)
+        );
+    }
+
+    #[test]
     fn rejects_wrong_version_or_unbounded_magnet_before_reading_the_body() {
         let header = |version, length| {
             json!({

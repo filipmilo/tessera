@@ -107,6 +107,7 @@ pub struct RunningDownload {
     started: Started,
     paths: StatePaths,
     lock: File,
+    port: u16,
 }
 
 enum DownloadStage {
@@ -202,6 +203,7 @@ impl LockedDownload {
             lock,
         } = self;
         let socket_path = &paths.sock;
+        let port = args.port.unwrap_or(DEFAULT_LISTEN_PORT);
         let stage = match source {
             LockedSource::File(meta) => {
                 DownloadStage::Ready(Box::new(meta.prepare(&args, &info_hash, &paths)?))
@@ -254,6 +256,7 @@ impl LockedDownload {
             started,
             paths,
             lock,
+            port,
         })
     }
 
@@ -571,25 +574,26 @@ impl RunningDownload {
             stage,
             paths,
             lock,
+            port,
             ..
         } = self;
         let lock = Arc::new(lock);
         let shutdown = socket.download_stop.subscribe();
         let outcome = match stage {
             DownloadStage::Ready(session) if session.is_complete() => {
-                let incoming = Incoming::closed(DEFAULT_LISTEN_PORT);
+                let incoming = Incoming::closed(port);
                 session
                     .run(progress_tx.clone(), shutdown, false, incoming)
                     .await
             }
             DownloadStage::Ready(session) => {
-                let incoming = listen(&progress_tx).await;
+                let incoming = listen(port, &progress_tx).await;
                 session
                     .run(progress_tx.clone(), shutdown, false, incoming)
                     .await
             }
             DownloadStage::Resolving(session) => {
-                let incoming = listen(&progress_tx).await;
+                let incoming = listen(port, &progress_tx).await;
                 run_magnet(
                     *session,
                     &paths,
@@ -610,8 +614,8 @@ impl RunningDownload {
     }
 }
 
-async fn listen(progress_tx: &UnboundedSender<ProgressEvent>) -> Incoming {
-    let (incoming, event) = Incoming::open(DEFAULT_LISTEN_PORT).await;
+async fn listen(port: u16, progress_tx: &UnboundedSender<ProgressEvent>) -> Incoming {
+    let (incoming, event) = Incoming::open(port).await;
     let _ = progress_tx.send(event);
     incoming
 }
@@ -943,6 +947,7 @@ mod tests {
             state_dir: None,
             log_file: None,
             recheck: false,
+            port: None,
             headless: false,
             detach: false,
             origin: Default::default(),
@@ -1087,6 +1092,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_tracker_is_told_the_port_that_is_really_listening() {
+        let (tracker, url) = silent_tracker().await;
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("sample.torrent");
+        let bytes = TorrentBytes {
+            announce: url,
+            ..TorrentBytes::default()
+        };
+        fs::write(&torrent, bytes.encode()).unwrap();
+        let args = DownloadArgs {
+            dest: Some(dir.path().join("out")),
+            port: Some(0),
+            ..Default::default()
+        };
+        let (_, hub_events) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Arc::new(Hub::spawn(hub_events));
+        let running = DownloadTask::lock(&torrent, dir.path())
+            .unwrap()
+            .serve(args, hub)
+            .await
+            .unwrap();
+        let stop = running.stop_sender();
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let download = tokio::spawn(running.run(tx));
+
+        let Some(ProgressEvent::Listening {
+            port,
+            instead_of: None,
+        }) = events.recv().await
+        else {
+            panic!("expected to be listening");
+        };
+        let (request, _stream) = request_line(&tracker).await;
+
+        assert!(request.contains(&format!("&port={port}&")), "{request}");
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+        );
+        stop.send_replace(true);
+        drop(request_line(&tracker).await);
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+    }
+
+    #[tokio::test]
     async fn stopping_resolution_preserves_the_checkpoint_and_uses_the_shared_lock() {
         let dir = tempfile::tempdir().unwrap();
         let torrent_path = dir.path().join("sample.torrent");
@@ -1099,6 +1150,7 @@ mod tests {
             state_dir: None,
             log_file: None,
             recheck: false,
+            port: None,
             headless: true,
             detach: false,
             origin: Default::default(),
@@ -1235,6 +1287,7 @@ mod tests {
             state_dir: None,
             log_file: None,
             recheck: true,
+            port: None,
             headless: true,
             detach: false,
             origin: Default::default(),
@@ -1273,6 +1326,7 @@ mod tests {
             .unwrap()
             .prepare(&DownloadArgs {
                 recheck: false,
+                port: None,
                 ..args
             })
             .unwrap();
@@ -1321,6 +1375,7 @@ mod tests {
             state_dir: None,
             log_file: None,
             recheck: false,
+            port: None,
             headless: true,
             detach: false,
             origin: Default::default(),

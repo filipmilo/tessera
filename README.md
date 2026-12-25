@@ -66,6 +66,8 @@ The dashboard shows the piece number under `IN FLIGHT` and the bytes received fo
 
 To stop a download from another terminal, use a name or hash prefix from `status`, for example `tessera stop debian --state-dir "$STATE"`. The worker must support stop requests. Resume by repeating the download command with the same destination and state directory.
 
+Tessera accepts incoming peer connections on port 6881. If that port is busy it tries 6881 to 6889 and then any free port, and it reports the one in use. Pass `--port` to ask for a different one. Set `TESSERA_LISTEN_ADDRESS` to an IP address to listen on that address only.
+
 Foreground headless logs go to stdout by default. TUI and detached downloads default to `tessera.log` in the state directory. Use `--log-file` to choose a different path.
 
 If you used a development build before the rename, pass `--state-dir` with your previous state directory to reuse those checkpoints. Keep each torrent’s output separate.
@@ -285,6 +287,7 @@ Options:
       --state-dir <DIR>  Directory for state and logs [default: $TESSERA_STATE_DIR, else $XDG_STATE_HOME/tessera, else ~/.local/state/tessera]
       --log-file <PATH>  Log file path [default: stdout in headless mode, <state-dir>/tessera.log otherwise]
       --recheck          Verify existing pieces against the torrent before downloading
+      --port <PORT>      Port to accept peers on, 0 for any free port [default: 6881]
       --headless         Run in the foreground without the TUI
       --detach           Start a background download
   -h, --help             Print help
@@ -381,7 +384,7 @@ Keep both writable mounts to resume across container runs. The state mount also 
 
 ## Protocol support
 
-The client is leech-only. It connects to peers to download and has no incoming peer listener or upload support.
+The client downloads from peers it dials and from peers that connect to it. It does not seed after a download completes.
 
 Tessera tries trackers in tier order. If a tracker fails or takes more than 15 seconds to respond, Tessera tries the next one. UDP tracker URLs need an explicit port. UDP announces go directly to the tracker, so an HTTP proxy does not carry them. Every download announce reports the bytes verified in this session and the bytes left.
 
@@ -414,7 +417,7 @@ HTTP trackers can return IPv4 and IPv6 peers in compact or dictionary form. Entr
 | SHA-1 piece verification with retry on mismatch and bans for repeat offenders | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
 | Sparse preallocation of files | — | ✅ Supported |
 | Resume from saved progress | — | ✅ Supported |
-| Incoming connections (nothing listens on the announced port) | [3](https://www.bittorrent.org/beps/bep_0003.html) | ❌ Missing |
+| Incoming connections | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
 | Uploading / seeding (peer requests are not served, no choking algorithm) | [3](https://www.bittorrent.org/beps/bep_0003.html) | ❌ Missing |
 | DHT | [5](https://www.bittorrent.org/beps/bep_0005.html) | ❌ Missing |
 | Peer exchange (PEX) | [11](https://www.bittorrent.org/beps/bep_0011.html) | ❌ Missing |
