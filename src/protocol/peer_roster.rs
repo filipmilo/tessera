@@ -363,16 +363,13 @@ mod tests {
         Box::leak(Box::new(rx));
 
         ConnectionHandle {
-            address: address.to_string(),
             choked,
             queue: current_piece
                 .into_iter()
                 .map(|index| QueuedPiece { index, size: 1 })
                 .collect(),
-            pending_bytes: Default::default(),
-            receiving: Default::default(),
             available_pieces: Bitfield::from(vec![0xFF; has.div_ceil(8)], has),
-            tx,
+            ..ConnectionHandle::new(address.to_string(), has, tx)
         }
     }
 
@@ -559,13 +556,8 @@ mod tests {
         drop(rx);
 
         let connections = live(vec![ConnectionHandle {
-            address: "1.1.1.1:6881".to_string(),
             choked: false,
-            queue: Default::default(),
-            pending_bytes: Default::default(),
-            receiving: Default::default(),
-            available_pieces: Bitfield::new(0),
-            tx,
+            ..ConnectionHandle::new("1.1.1.1:6881".to_string(), 0, tx)
         }]);
 
         assert_eq!(phases(&roster.rows(&connections)), vec![PeerPhase::Failed]);

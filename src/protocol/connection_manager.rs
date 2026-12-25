@@ -18,7 +18,9 @@ use crate::{
 
 use super::bitfield::Bitfield;
 use super::{
-    connection::{Connection, ConnectionHandle, ConnectionMessage, QueuedPiece},
+    connection::{
+        BlockReader, Connection, ConnectionHandle, ConnectionMessage, QueuedPiece, Share,
+    },
     constants::{
         ANNOUNCE_RETRY_BASE_DELAY, ANNOUNCE_RETRY_MAX_DELAY, END_GAME_BYTE_BUDGET,
         END_GAME_MAX_OWNERS, END_GAME_MIN_OWNERS, END_GAME_PIECE_THRESHOLD, MAX_BAD_PIECES,
@@ -50,7 +52,7 @@ impl Dialer {
         }
     }
 
-    fn dial(&self, peer: Peer, tx: mpsc::Sender<ManagerMessage>) {
+    fn dial(&self, peer: Peer, tx: mpsc::Sender<ManagerMessage>, share: Share) {
         let dialer = self.clone();
 
         tokio::spawn(async move {
@@ -62,6 +64,7 @@ impl Dialer {
                 dialer.peer_id.as_bytes(),
                 peer,
                 tx.clone(),
+                share,
             )
             .await
             {
@@ -105,6 +108,7 @@ pub enum ManagerMessage {
     PieceAvailable(String, u32),
     BitfieldReceived(String, Bitfield),
     ChokeState(String, bool),
+    InterestChanged(String, bool),
     QueueRunningLow,
 }
 
@@ -133,6 +137,8 @@ pub(super) struct Swarm {
 pub struct ConnectionManager {
     piece_hashes: Vec<[u8; 20]>,
     bitfield: Bitfield,
+    have: watch::Sender<Bitfield>,
+    read_block: BlockReader,
     state: StateRecorder,
     throughput: Throughput,
     transfer: watch::Sender<Transfer>,
@@ -188,6 +194,14 @@ impl ConnectionManager {
 
         let piece_count = piece_hashes.len();
         let piece_availability = PieceSelection::with_downloaded(piece_count, have.count());
+        let storage = Arc::new(storage);
+        let readable = Arc::downgrade(&storage);
+        let read_block: BlockReader = Arc::new(move |index, begin, length| {
+            readable
+                .upgrade()
+                .ok_or_else(|| io::Error::other("storage is closed"))?
+                .read_block(index, begin, length)
+        });
 
         ConnectionManager {
             rx,
@@ -203,6 +217,8 @@ impl ConnectionManager {
             pending_pieces: HashSet::new(),
             checkpoints: JoinSet::new(),
             progress_tx,
+            have: watch::Sender::new(have.clone()),
+            read_block,
             bitfield: have,
             state,
             shutdown,
@@ -360,8 +376,14 @@ impl ConnectionManager {
             .roster
             .claim_due(TARGET_LIVE_PEERS, time::Instant::now());
 
-        due.iter()
-            .for_each(|&peer| self.dialer.dial(peer, self.tx.clone()));
+        due.iter().for_each(|&peer| {
+            let share = Share {
+                have: self.have.subscribe(),
+                read_block: self.read_block.clone(),
+            };
+
+            self.dialer.dial(peer, self.tx.clone(), share);
+        });
 
         !due.is_empty()
     }
@@ -421,6 +443,16 @@ impl ConnectionManager {
     }
 
     fn sample_transfer(&mut self) -> bool {
+        let uploaded = self
+            .connections
+            .values()
+            .map(|peer| peer.uploaded.swap(0, Ordering::Relaxed))
+            .sum::<u64>();
+        if uploaded > 0 {
+            self.transfer
+                .send_modify(|transfer| *transfer = transfer.after_uploading(uploaded));
+        }
+
         let bytes = self
             .connections
             .values()
@@ -524,6 +556,8 @@ impl ConnectionManager {
                 self.transfer
                     .send_modify(|transfer| *transfer = transfer.after_storing(length));
                 self.bitfield.set_downloaded(index as usize);
+                self.have
+                    .send_modify(|have| have.set_downloaded(index as usize));
                 self.requested_pieces.remove(index);
                 self.piece_availability.increment_download_count();
                 let _ = self.progress_tx.send(ProgressEvent::PieceDownloaded);
@@ -618,6 +652,7 @@ impl ConnectionManager {
             }
             ManagerMessage::Connected(peer_ip, handle) => {
                 if self.roster.connected(&peer_ip, time::Instant::now()) {
+                    handle.set_unchoked(false);
                     self.connections.insert(peer_ip, handle);
                     self.publish_peers();
                 }
@@ -650,6 +685,14 @@ impl ConnectionManager {
 
                 self.fill_request_slots();
                 self.publish_peers();
+
+                None
+            }
+            ManagerMessage::InterestChanged(peer_ip, interested) => {
+                let conn = self.connections.get_mut(&peer_ip)?;
+
+                conn.interested = interested;
+                tracing::debug!("Peer {peer_ip} interested: {}", conn.interested);
 
                 None
             }
@@ -1409,13 +1452,9 @@ mod tests {
         manager.connections.insert(
             address.clone(),
             ConnectionHandle {
-                address: address.clone(),
                 choked: false,
-                queue: Default::default(),
-                pending_bytes: Default::default(),
-                receiving: Default::default(),
                 available_pieces: Bitfield::from(vec![0x80], manager.piece_hashes.len()),
-                tx,
+                ..ConnectionHandle::new(address.clone(), manager.piece_hashes.len(), tx)
             },
         );
         rx
@@ -1455,13 +1494,9 @@ mod tests {
         manager.connections.insert(
             address.to_string(),
             ConnectionHandle {
-                address: address.to_string(),
                 choked: false,
-                queue: Default::default(),
-                pending_bytes: Default::default(),
-                receiving: Default::default(),
                 available_pieces: holding(pieces, manager.piece_hashes.len()),
-                tx,
+                ..ConnectionHandle::new(address.to_string(), manager.piece_hashes.len(), tx)
             },
         );
         rx
@@ -1824,15 +1859,7 @@ mod tests {
         let (tx, _) = mpsc::channel(1);
         manager.connections.insert(
             address.to_string(),
-            ConnectionHandle {
-                address: address.to_string(),
-                choked: true,
-                queue: Default::default(),
-                pending_bytes: Default::default(),
-                receiving: Default::default(),
-                available_pieces: Bitfield::new(manager.piece_hashes.len()),
-                tx,
-            },
+            ConnectionHandle::new(address.to_string(), manager.piece_hashes.len(), tx),
         );
     }
 
@@ -2611,15 +2638,7 @@ mod tests {
 
         manager.handle_message(ManagerMessage::Connected(
             BANNED.into(),
-            ConnectionHandle {
-                address: BANNED.into(),
-                choked: true,
-                queue: Default::default(),
-                pending_bytes: Default::default(),
-                receiving: Default::default(),
-                available_pieces: Bitfield::new(8),
-                tx: handle_tx,
-            },
+            ConnectionHandle::new(BANNED.into(), 8, handle_tx),
         ));
 
         assert!(!manager.connections.contains_key(BANNED));
@@ -2918,15 +2937,7 @@ mod tests {
         manager.handle_message(ManagerMessage::Disconnected(HONEST.into()));
         manager.handle_message(ManagerMessage::Connected(
             HONEST.into(),
-            ConnectionHandle {
-                address: HONEST.into(),
-                choked: true,
-                queue: Default::default(),
-                pending_bytes: Default::default(),
-                receiving: Default::default(),
-                available_pieces: Bitfield::new(8),
-                tx: handle_tx,
-            },
+            ConnectionHandle::new(HONEST.into(), 8, handle_tx),
         ));
 
         assert!(manager.connections.is_empty());
@@ -3010,5 +3021,86 @@ mod tests {
         chokers.iter().for_each(tokio::task::JoinHandle::abort);
         shutdown_tx.send(true).unwrap();
         assert_eq!(download.await.unwrap(), Outcome::Stopped);
+    }
+
+    #[tokio::test]
+    async fn uploads_are_counted_even_when_nothing_was_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 3, shutdown);
+        let _requests = add_peer(&mut manager, "leecher", &[]);
+        manager.connections["leecher"]
+            .uploaded
+            .store(5, Ordering::Relaxed);
+
+        assert!(!manager.sample_transfer());
+        manager.sample_transfer();
+
+        assert_eq!(manager.transfer().uploaded, 5);
+        assert_eq!(manager.transfer().downloaded, 0);
+
+        manager.connections["leecher"]
+            .uploaded
+            .store(2, Ordering::Relaxed);
+        manager.release_peer("leecher");
+
+        assert_eq!(manager.transfer().uploaded, 7);
+    }
+
+    #[tokio::test]
+    async fn connections_learn_of_a_piece_only_once_it_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 2, shutdown);
+        manager.piece_hashes = vec![sha1(b"a"), sha1(b"b")];
+        let have = manager.have.subscribe();
+
+        manager.begin_verification("peer".into(), 0, b"z".to_vec());
+        settle_next(&mut manager).await;
+        manager.begin_verification("peer".into(), 1, b"b".to_vec());
+        settle_next(&mut manager).await;
+        assert!(!have.has_changed().unwrap());
+
+        settle_next(&mut manager).await;
+
+        assert_eq!(have.borrow().get_available_pieces(), [1]);
+        assert_eq!((manager.read_block)(1, 0, 1).unwrap(), b"b");
+    }
+
+    #[tokio::test]
+    async fn connections_that_outlive_the_manager_do_not_keep_the_outputs_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (manager, _events) = manager_of(dir.path(), 1, shutdown);
+        let read_block = manager.read_block.clone();
+        assert!(read_block(0, 0, 1).is_ok());
+
+        drop(manager);
+
+        assert!(read_block(0, 0, 1).is_err());
+        let info = Info {
+            name: "payload".into(),
+            piece_length: 1,
+            pieces: Vec::new(),
+            layout: Layout::Single { length: 1 },
+            private: false,
+        };
+        assert!(Storage::create(dir.path(), &info).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_is_left_choked_and_its_interest_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, HONEST);
+        let (tx, _requests) = mpsc::channel(1);
+        let handle = ConnectionHandle::new(HONEST.into(), 8, tx);
+        let unchoked = handle.unchoke.subscribe();
+
+        manager.handle_message(ManagerMessage::Connected(HONEST.into(), handle));
+        manager.handle_message(ManagerMessage::InterestChanged(HONEST.into(), true));
+
+        assert!(manager.connections[HONEST].interested);
+        assert!(!*unchoked.borrow());
     }
 }

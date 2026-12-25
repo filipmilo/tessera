@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::pending;
 use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::{
@@ -10,7 +11,11 @@ use std::time::Duration;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
     net::TcpStream,
-    sync::mpsc::{self, error::TrySendError},
+    sync::{
+        mpsc::{self, error::TrySendError},
+        watch,
+    },
+    task::JoinHandle,
     time::Instant,
 };
 
@@ -20,8 +25,8 @@ use super::{
     constants::{
         BLOCK_IDLE_GRACE, BLOCK_IDLE_TIMEOUT, CONNECT_TIMEOUT, HANDSHAKE_MESSAGE,
         HANDSHAKE_TIMEOUT, INSTRUCTION_CAPACITY, KEEPALIVE_INTERVAL, MAX_OUTBOUND_REQUESTS,
-        MAX_QUEUED_PIECES, PEER_INACTIVITY_TIMEOUT, QUEUE_LOW_BLOCKS, QUEUE_TARGET_BYTES,
-        REQUEST_BLOCK_SIZE,
+        MAX_QUEUED_PIECES, MAX_QUEUED_UPLOADS, PEER_INACTIVITY_TIMEOUT, QUEUE_LOW_BLOCKS,
+        QUEUE_TARGET_BYTES, REQUEST_BLOCK_SIZE,
     },
     piece_layout::PieceLayout,
     tracker::Peer,
@@ -34,6 +39,14 @@ const MINIMUM_FRAME_LIMIT: usize = 32 * 1024;
 const READ_BUFFER_CAPACITY: usize = 64 * 1024;
 const STOPPED_DELIVERING: &str = "stopped delivering requested blocks";
 const WRITE_TIMED_OUT: &str = "write timed out";
+
+pub type BlockReader = Arc<dyn Fn(u32, u32, u32) -> std::io::Result<Vec<u8>> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Share {
+    pub have: watch::Receiver<Bitfield>,
+    pub read_block: BlockReader,
+}
 
 fn invalid_data(reason: String) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
@@ -224,10 +237,25 @@ impl Messages {
 }
 
 #[derive(Debug)]
+struct LoadedBlock {
+    request: BlockRequest,
+    frame: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finished {
+    Control,
+    Block(u32),
+}
+
+#[derive(Debug)]
 struct Outbox {
     queued: VecDeque<Messages>,
     chunk: Vec<u8>,
     written: usize,
+    block: Option<LoadedBlock>,
+    block_written: usize,
+    block_is_due: bool,
     progressed_at: Instant,
 }
 
@@ -237,20 +265,73 @@ impl Outbox {
             queued: VecDeque::new(),
             chunk: Vec::new(),
             written: 0,
+            block: None,
+            block_written: 0,
+            block_is_due: false,
             progressed_at: Instant::now(),
         }
     }
 
     fn is_idle(&self) -> bool {
-        self.queued.is_empty() && self.written == self.chunk.len()
+        self.queued.is_empty() && self.written == self.chunk.len() && self.block.is_none()
     }
 
     fn queue(&mut self, message: Messages) {
+        self.restart_stall_clock_if_idle();
+
+        let unsent_unchoke = self
+            .queued
+            .iter()
+            .position(|queued| *queued == Messages::Unchoke);
+
+        match (&message, unsent_unchoke) {
+            (Messages::Choke, Some(position)) => {
+                self.queued.remove(position);
+            }
+            _ => self.queued.push_back(message),
+        }
+    }
+
+    fn restart_stall_clock_if_idle(&mut self) {
         if self.is_idle() {
             self.progressed_at = Instant::now();
         }
+    }
 
-        self.queued.push_back(message);
+    fn load(&mut self, request: BlockRequest, data: Vec<u8>) {
+        self.restart_stall_clock_if_idle();
+
+        let frame = Messages::Piece(request.index, request.begin, data).to_bytes();
+        self.block = Some(LoadedBlock { request, frame });
+    }
+
+    fn has_block(&self) -> bool {
+        self.block.is_some()
+    }
+
+    fn holds(&self, request: BlockRequest) -> bool {
+        self.block
+            .as_ref()
+            .is_some_and(|block| block.request == request)
+    }
+
+    fn drop_unstarted_block(&mut self, unwanted: impl Fn(BlockRequest) -> bool) {
+        if self.block_written == 0
+            && self
+                .block
+                .as_ref()
+                .is_some_and(|block| unwanted(block.request))
+        {
+            self.block = None;
+            self.block_is_due = false;
+        }
+    }
+
+    fn sends_block_next(&self) -> bool {
+        self.block_written > 0
+            || (self.block.is_some()
+                && self.written == self.chunk.len()
+                && (self.block_is_due || self.queued.is_empty()))
     }
 
     fn is_queued(&self, request: BlockRequest) -> bool {
@@ -272,6 +353,13 @@ impl Outbox {
     }
 
     fn unsent(&mut self) -> &[u8] {
+        if self.sends_block_next() {
+            return self
+                .block
+                .as_ref()
+                .map_or(&[], |block| &block.frame[self.block_written..]);
+        }
+
         if self.written == self.chunk.len() && !self.queued.is_empty() {
             self.chunk = Messages::encode_all(self.queued.drain(..));
             self.written = 0;
@@ -280,17 +368,30 @@ impl Outbox {
         &self.chunk[self.written..]
     }
 
-    fn advance(&mut self, count: usize) -> bool {
-        self.written += count;
+    fn advance(&mut self, count: usize) -> Option<Finished> {
         self.progressed_at = Instant::now();
 
-        let finished = self.written == self.chunk.len();
-        if finished {
-            self.chunk.clear();
-            self.written = 0;
+        if self.sends_block_next() {
+            self.block_written += count;
+            let block = self
+                .block
+                .take_if(|block| self.block_written == block.frame.len())?;
+            self.block_written = 0;
+            self.block_is_due = false;
+
+            return Some(Finished::Block(block.request.length));
         }
 
-        finished
+        self.written += count;
+        if self.written < self.chunk.len() {
+            return None;
+        }
+
+        self.chunk.clear();
+        self.written = 0;
+        self.block_is_due = self.block.is_some();
+
+        Some(Finished::Control)
     }
 
     fn stalls_at(&self) -> Instant {
@@ -408,11 +509,34 @@ pub struct ConnectionHandle {
     pub pending_bytes: Arc<AtomicU64>,
     pub receiving: ReceivingPiece,
     pub available_pieces: Bitfield,
+    pub interested: bool,
+    pub uploaded: Arc<AtomicU64>,
+    pub unchoke: watch::Sender<bool>,
 
     pub tx: mpsc::Sender<ConnectionMessage>,
 }
 
 impl ConnectionHandle {
+    pub fn new(address: String, piece_count: usize, tx: mpsc::Sender<ConnectionMessage>) -> Self {
+        Self {
+            address,
+            choked: true,
+            queue: VecDeque::new(),
+            pending_bytes: Arc::default(),
+            receiving: ReceivingPiece::default(),
+            available_pieces: Bitfield::new(piece_count),
+            interested: false,
+            uploaded: Arc::default(),
+            unchoke: watch::Sender::new(false),
+            tx,
+        }
+    }
+
+    pub fn set_unchoked(&self, unchoked: bool) {
+        self.unchoke
+            .send_if_modified(|current| std::mem::replace(current, unchoked) != unchoked);
+    }
+
     pub fn is_alive(&self) -> bool {
         !self.tx.is_closed()
     }
@@ -524,7 +648,35 @@ impl Activity {
     }
 }
 
-#[derive(Debug)]
+struct Loading {
+    request: BlockRequest,
+    wanted: bool,
+    task: JoinHandle<std::io::Result<Vec<u8>>>,
+}
+
+struct Loaded {
+    request: BlockRequest,
+    wanted: bool,
+    read: std::io::Result<Vec<u8>>,
+}
+
+async fn finished_load(loading: &mut Option<Loading>) -> Loaded {
+    let Some(current) = loading else {
+        return pending().await;
+    };
+    let read = (&mut current.task)
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+    let loaded = Loaded {
+        request: current.request,
+        wanted: current.wanted,
+        read,
+    };
+    *loading = None;
+
+    loaded
+}
+
 pub struct Connection<S = TcpStream> {
     peer: Peer,
     reader: ReadHalf<S>,
@@ -548,6 +700,15 @@ pub struct Connection<S = TcpStream> {
     receiving: ReceivingPiece,
     refused: bool,
     stocked: bool,
+
+    share: Share,
+    unchoked: watch::Receiver<bool>,
+    announced: Bitfield,
+    choking: bool,
+    peer_interested: bool,
+    uploads: VecDeque<BlockRequest>,
+    loading: Option<Loading>,
+    uploaded: Arc<AtomicU64>,
 }
 
 impl Connection<TcpStream> {
@@ -557,6 +718,7 @@ impl Connection<TcpStream> {
         raw_peer_id: &[u8],
         peer: Peer,
         tx: mpsc::Sender<ManagerMessage>,
+        share: Share,
     ) -> std::io::Result<(Self, ConnectionHandle)> {
         let mut stream = timed_out(
             CONNECT_TIMEOUT,
@@ -592,8 +754,9 @@ impl Connection<TcpStream> {
 
         let (instructions, rx) = mpsc::channel::<ConnectionMessage>(INSTRUCTION_CAPACITY);
 
-        let connection = Connection::over(peer, stream, layout, tx, rx);
-        let handle = connection.handle_sending_to(instructions);
+        let (unchoke, unchoked) = watch::channel(false);
+        let connection = Connection::over(peer, stream, layout, tx, rx, share, unchoked);
+        let handle = connection.handle_sending_to(instructions, unchoke);
 
         Ok((connection, handle))
     }
@@ -606,6 +769,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         layout: PieceLayout,
         tx: mpsc::Sender<ManagerMessage>,
         rx: mpsc::Receiver<ConnectionMessage>,
+        share: Share,
+        unchoked: watch::Receiver<bool>,
     ) -> Self {
         let (reader, writer) = tokio::io::split(stream);
 
@@ -628,19 +793,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             receiving: ReceivingPiece::default(),
             refused: false,
             stocked: false,
+            share,
+            unchoked,
+            announced: Bitfield::new(layout.piece_count()),
+            choking: true,
+            peer_interested: false,
+            uploads: VecDeque::new(),
+            loading: None,
+            uploaded: Arc::default(),
         }
     }
 
-    fn handle_sending_to(&self, instructions: mpsc::Sender<ConnectionMessage>) -> ConnectionHandle {
+    fn handle_sending_to(
+        &self,
+        instructions: mpsc::Sender<ConnectionMessage>,
+        unchoke: watch::Sender<bool>,
+    ) -> ConnectionHandle {
         ConnectionHandle {
-            address: self.peer.address(),
             choked: self.choked,
-            queue: VecDeque::new(),
             pending_bytes: self.pending_bytes.clone(),
             receiving: self.receiving.clone(),
-            available_pieces: Bitfield::new(self.layout.piece_count()),
-
-            tx: instructions,
+            uploaded: self.uploaded.clone(),
+            unchoke,
+            ..ConnectionHandle::new(self.peer.address(), self.layout.piece_count(), instructions)
         }
     }
 
@@ -659,8 +834,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
     async fn exchange(&mut self) -> std::io::Result<()> {
         let mut activity = Activity::starting_now();
+        self.announce_bitfield();
+        self.apply_choke();
 
         loop {
+            self.start_next_read();
+
             if !self.frames.has_complete_frame() {
                 self.fill_pipeline();
 
@@ -689,6 +868,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     };
                     self.follow(instruction);
                 }
+                Ok(()) = self.unchoked.changed() => self.apply_choke(),
+                Ok(()) = self.share.have.changed() => self.announce_new_pieces(),
+                loaded = finished_load(&mut self.loading) => self.accept_loaded(loaded)?,
                 written = write_in_turn(writer, unsent, reader_is_due), if !idle => {
                     self.wrote(written?, &mut activity)?;
                 }
@@ -730,11 +912,151 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         activity.last_write = Instant::now();
         self.wrote_last = true;
 
-        if self.outbox.advance(count) {
-            self.start_block_clock(activity);
+        match self.outbox.advance(count) {
+            Some(Finished::Control) => self.start_block_clock(activity),
+            Some(Finished::Block(length)) => {
+                self.uploaded
+                    .fetch_add(u64::from(length), Ordering::Relaxed);
+            }
+            None => {}
         }
 
         Ok(())
+    }
+
+    fn announce_bitfield(&mut self) {
+        let held = self.share.have.borrow_and_update().clone();
+
+        if held.count() > 0 {
+            self.outbox
+                .queue(Messages::Bitfield(held.as_bytes().to_vec()));
+        }
+
+        self.announced = held;
+    }
+
+    fn announce_new_pieces(&mut self) {
+        let held = self.share.have.borrow_and_update().clone();
+
+        for index in held.pieces_outside(&self.announced, &self.announced) {
+            self.outbox.queue(Messages::Have(index));
+        }
+
+        if held.is_completed() && self.am_interested {
+            self.outbox.queue(Messages::NotInterested);
+            self.am_interested = false;
+        }
+
+        self.announced = held;
+    }
+
+    fn apply_choke(&mut self) {
+        let choking = !*self.unchoked.borrow_and_update();
+
+        if choking == self.choking {
+            return;
+        }
+        self.choking = choking;
+
+        if !choking {
+            self.outbox.queue(Messages::Unchoke);
+            return;
+        }
+
+        self.outbox.queue(Messages::Choke);
+        self.uploads.clear();
+        self.outbox.drop_unstarted_block(|_| true);
+        if let Some(loading) = &mut self.loading {
+            loading.wanted = false;
+        }
+    }
+
+    fn queue_upload(&mut self, request: BlockRequest) -> std::io::Result<()> {
+        let BlockRequest {
+            index,
+            begin,
+            length,
+        } = request;
+        let within_piece = (index as usize) < self.layout.piece_count()
+            && begin
+                .checked_add(length)
+                .is_some_and(|end| end as usize <= self.layout.piece_size(index));
+
+        if length == 0 || length as usize > REQUEST_BLOCK_SIZE || !within_piece {
+            return Err(invalid_data(format!(
+                "request for {length} bytes at {begin} of piece {index}"
+            )));
+        }
+
+        let pending = self.uploads.contains(&request)
+            || self.outbox.holds(request)
+            || self
+                .loading
+                .as_ref()
+                .is_some_and(|loading| loading.wanted && loading.request == request);
+
+        if !self.choking
+            && self.announced.check_piece(index)
+            && !pending
+            && self.uploads.len() < MAX_QUEUED_UPLOADS
+        {
+            self.uploads.push_back(request);
+        }
+
+        Ok(())
+    }
+
+    fn cancel_upload(&mut self, request: BlockRequest) {
+        self.uploads.retain(|queued| *queued != request);
+        self.outbox.drop_unstarted_block(|loaded| loaded == request);
+
+        if let Some(loading) = &mut self.loading
+            && loading.request == request
+        {
+            loading.wanted = false;
+        }
+    }
+
+    fn start_next_read(&mut self) {
+        if self.loading.is_some() || self.outbox.has_block() {
+            return;
+        }
+        let Some(request) = self.uploads.pop_front() else {
+            return;
+        };
+        let read_block = self.share.read_block.clone();
+
+        self.loading = Some(Loading {
+            request,
+            wanted: true,
+            task: tokio::task::spawn_blocking(move || {
+                read_block(request.index, request.begin, request.length)
+            }),
+        });
+    }
+
+    fn accept_loaded(&mut self, loaded: Loaded) -> std::io::Result<()> {
+        let Loaded {
+            request,
+            wanted,
+            read,
+        } = loaded;
+        let data = read.map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("cannot read piece {} to upload: {error}", request.index),
+            )
+        })?;
+
+        if wanted {
+            self.outbox.load(request, data);
+        }
+
+        Ok(())
+    }
+
+    fn lacks(&self, index: u32) -> bool {
+        !self.share.have.borrow().check_piece(index)
     }
 
     fn start_block_clock(&mut self, activity: &mut Activity) {
@@ -819,7 +1141,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     ) -> std::io::Result<ControlFlow<()>> {
         let report = match message {
             Messages::Have(piece_index) => {
-                self.declare_interest();
+                if self.lacks(piece_index) {
+                    self.declare_interest();
+                }
 
                 ManagerMessage::PieceAvailable(self.peer.address(), piece_index)
             }
@@ -858,7 +1182,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     offered_count
                 );
 
-                if offered_count > 0 {
+                if offered.pieces().any(|index| self.lacks(index)) {
                     self.declare_interest();
                 }
 
@@ -867,7 +1191,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             Messages::Piece(index, begin, block) => {
                 return self.accept_block(index, begin, block, activity).await;
             }
-            _ => return Ok(ControlFlow::Continue(())),
+            Messages::Interested | Messages::NotInterested => {
+                let interested = matches!(message, Messages::Interested);
+
+                if interested == self.peer_interested {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                self.peer_interested = interested;
+
+                ManagerMessage::InterestChanged(self.peer.address(), interested)
+            }
+            Messages::Request(index, begin, length) => {
+                self.queue_upload(BlockRequest {
+                    index,
+                    begin,
+                    length,
+                })?;
+
+                return Ok(ControlFlow::Continue(()));
+            }
+            Messages::Cancel(index, begin, length) => {
+                self.cancel_upload(BlockRequest {
+                    index,
+                    begin,
+                    length,
+                });
+
+                return Ok(ControlFlow::Continue(()));
+            }
+            Messages::KeepAlive => return Ok(ControlFlow::Continue(())),
         };
 
         self.report(report, activity).await
@@ -1082,7 +1434,12 @@ mod tests {
         let (instructions, rx) = mpsc::channel(32);
 
         let peer = Peer::from(std::net::SocketAddr::from(([127, 0, 0, 1], 6881)));
-        let connection = Connection::over(peer, stream, layout, tx, rx);
+        let share = Share {
+            have: watch::Sender::new(Bitfield::new(layout.piece_count())).subscribe(),
+            read_block: Arc::new(|_, _, _| Err(std::io::Error::other("nothing to read"))),
+        };
+        let (_, unchoked) = watch::channel(false);
+        let connection = Connection::over(peer, stream, layout, tx, rx, share, unchoked);
 
         (connection, instructions, manager_rx)
     }
@@ -1123,6 +1480,10 @@ mod tests {
             &[1; 20],
             peer,
             tx,
+            Share {
+                have: watch::Sender::new(Bitfield::new(1)).subscribe(),
+                read_block: Arc::new(|_, _, _| Ok(Vec::new())),
+            },
         )
         .await;
 
@@ -1315,7 +1676,7 @@ mod tests {
     #[tokio::test]
     async fn only_requested_blocks_of_the_right_length_count_toward_speed() {
         let (mut connection, instructions, mut peer, mut manager) = connection_with(ragged()).await;
-        let handle = connection.handle_sending_to(instructions);
+        let handle = connection.handle_sending_to(instructions, watch::Sender::new(false));
         tokio::spawn(async move { connection.serve().await });
         handle
             .tx
@@ -2302,7 +2663,7 @@ mod tests {
         let mut outbox = Outbox::new();
         outbox.queue(Messages::Have(1));
         let mut wire = outbox.unsent()[..3].to_vec();
-        assert!(!outbox.advance(3));
+        assert_eq!(outbox.advance(3), None);
 
         outbox.queue(Messages::Interested);
         while !outbox.is_idle() {
@@ -2314,6 +2675,498 @@ mod tests {
         assert_eq!(
             wire,
             Messages::encode_all([Messages::Have(1), Messages::Interested])
+        );
+    }
+
+    fn content(offset: u64, length: usize) -> Vec<u8> {
+        (0..length)
+            .map(|position| ((offset + position as u64) % 251) as u8)
+            .collect()
+    }
+
+    fn patterned(layout: PieceLayout) -> BlockReader {
+        Arc::new(move |index, begin, length| {
+            Ok(content(
+                layout.offset(index) + u64::from(begin),
+                length as usize,
+            ))
+        })
+    }
+
+    fn gated(reader: BlockReader) -> (std::sync::mpsc::Sender<()>, BlockReader) {
+        let (gate, passes) = std::sync::mpsc::channel::<()>();
+        let passes = std::sync::Mutex::new(passes);
+        let reader: BlockReader = Arc::new(move |index, begin, length| {
+            let _ = passes.lock().unwrap().recv();
+            reader(index, begin, length)
+        });
+
+        (gate, reader)
+    }
+
+    struct Served<P = tokio::io::DuplexStream> {
+        peer: P,
+        frames: FrameReader,
+        layout: PieceLayout,
+        instructions: mpsc::Sender<ConnectionMessage>,
+        manager: mpsc::Receiver<ManagerMessage>,
+        have: watch::Sender<Bitfield>,
+        unchoke: watch::Sender<bool>,
+        uploaded: Arc<AtomicU64>,
+    }
+
+    fn served_over<S>(
+        layout: PieceLayout,
+        stream: S,
+        peer: tokio::io::DuplexStream,
+        held: &[u32],
+        read_block: BlockReader,
+    ) -> Served
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut pieces = Bitfield::new(layout.piece_count());
+        held.iter().for_each(|&index| {
+            pieces.insert(index);
+        });
+        let have = watch::Sender::new(pieces);
+        let (unchoke, unchoked) = watch::channel(false);
+        let (tx, manager) = mpsc::channel(32);
+        let (instructions, rx) = mpsc::channel(32);
+        let share = Share {
+            have: have.subscribe(),
+            read_block,
+        };
+        let address = Peer::from(std::net::SocketAddr::from(([127, 0, 0, 1], 6881)));
+        let mut connection = Connection::over(address, stream, layout, tx, rx, share, unchoked);
+        let uploaded = connection.uploaded.clone();
+
+        tokio::spawn(async move { connection.serve().await });
+
+        Served {
+            peer,
+            frames: FrameReader::new(layout.piece_count()),
+            layout,
+            instructions,
+            manager,
+            have,
+            unchoke,
+            uploaded,
+        }
+    }
+
+    fn served(layout: PieceLayout, held: &[u32], read_block: BlockReader) -> Served {
+        let (stream, peer) = tokio::io::duplex(PIPE_CAPACITY);
+
+        served_over(layout, stream, peer, held, read_block)
+    }
+
+    impl Served {
+        async fn send(&mut self, message: Messages) {
+            self.peer.write_all(&message.to_bytes()).await.unwrap();
+        }
+
+        async fn receive(&mut self) -> Messages {
+            tokio::time::timeout(seconds(5), self.frames.next_message(&mut self.peer))
+                .await
+                .expect("nothing was sent")
+                .unwrap()
+        }
+
+        async fn expect_quiet(&mut self) {
+            let next = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                self.frames.next_message(&mut self.peer),
+            )
+            .await;
+
+            assert!(next.is_err(), "unexpected {next:?}");
+        }
+
+        async fn settle(&self) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        async fn unchoked(mut self) -> Self {
+            assert!(matches!(self.receive().await, Messages::Bitfield(_)));
+            self.unchoke.send_replace(true);
+            assert_eq!(self.receive().await, Messages::Unchoke);
+            self
+        }
+
+        async fn request(&mut self, index: u32, begin: u32, length: u32) {
+            self.send(Messages::Request(index, begin, length)).await;
+        }
+
+        async fn expect_block(&mut self, index: u32, begin: u32, length: u32) {
+            let offset = self.layout.offset(index) + u64::from(begin);
+
+            assert_eq!(
+                self.receive().await,
+                Messages::Piece(index, begin, content(offset, length as usize))
+            );
+        }
+
+        async fn expect_disconnect(&mut self) {
+            while !matches!(
+                next_event(&mut self.manager).await,
+                Some(ManagerMessage::Disconnected(_))
+            ) {}
+        }
+    }
+
+    const BLOCK: u32 = REQUEST_BLOCK_SIZE as u32;
+
+    #[tokio::test]
+    async fn our_bitfield_is_the_first_message_and_new_pieces_follow_as_haves() {
+        let layout = two_pieces_of_two_blocks();
+        let mut seed = served(layout, &[1], patterned(layout));
+        seed.instructions
+            .send(ConnectionMessage::PieceRequest(0))
+            .await
+            .unwrap();
+
+        assert_eq!(seed.receive().await, Messages::Bitfield(vec![0b0100_0000]));
+        assert_eq!(seed.receive().await, Messages::Interested);
+        assert_eq!(seed.receive().await, Messages::Request(0, 0, BLOCK));
+        assert_eq!(seed.receive().await, Messages::Request(0, BLOCK, BLOCK));
+
+        seed.have.send_modify(|have| have.set_downloaded(0));
+
+        assert_eq!(seed.receive().await, Messages::Have(0));
+        assert_eq!(seed.receive().await, Messages::NotInterested);
+        seed.expect_quiet().await;
+    }
+
+    #[tokio::test]
+    async fn every_stored_piece_is_announced_even_when_they_arrive_together() {
+        let layout = PieceLayout::new(16, 16 * 20);
+        let mut seed = served(layout, &[], patterned(layout));
+        seed.settle().await;
+
+        for index in [3, 4, 19] {
+            seed.have.send_modify(|have| have.set_downloaded(index));
+        }
+
+        for index in [3, 4, 19] {
+            assert_eq!(seed.receive().await, Messages::Have(index));
+        }
+        seed.expect_quiet().await;
+    }
+
+    #[tokio::test]
+    async fn interest_is_only_declared_in_a_peer_that_has_something_we_lack() {
+        let layout = two_pieces_of_two_blocks();
+        let mut seed = served(layout, &[0], patterned(layout));
+        assert!(matches!(seed.receive().await, Messages::Bitfield(_)));
+
+        seed.send(Messages::Bitfield(vec![0b1000_0000])).await;
+        seed.send(Messages::Have(0)).await;
+        seed.expect_quiet().await;
+
+        seed.send(Messages::Have(1)).await;
+        assert_eq!(seed.receive().await, Messages::Interested);
+    }
+
+    #[tokio::test]
+    async fn the_peers_interest_is_reported_only_when_it_changes() {
+        let layout = ragged();
+        let mut seed = served(layout, &[], patterned(layout));
+        for message in [
+            Messages::NotInterested,
+            Messages::Interested,
+            Messages::Interested,
+            Messages::NotInterested,
+            Messages::Have(0),
+        ] {
+            seed.send(message).await;
+        }
+
+        for expected in [true, false] {
+            assert!(matches!(
+                next_event(&mut seed.manager).await,
+                Some(ManagerMessage::InterestChanged(_, interested)) if interested == expected
+            ));
+        }
+        assert!(matches!(
+            next_event(&mut seed.manager).await,
+            Some(ManagerMessage::PieceAvailable(_, 0))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_requested_block_is_served_and_counted_as_uploaded() {
+        let layout = ragged();
+        let mut seed = served(layout, &[0, 1], patterned(layout)).unchoked().await;
+
+        seed.request(0, BLOCK, BLOCK).await;
+        seed.expect_block(0, BLOCK, BLOCK).await;
+        seed.request(1, 100, 1000).await;
+        seed.expect_block(1, 100, 1000).await;
+        seed.settle().await;
+
+        assert_eq!(
+            seed.uploaded.load(Ordering::Relaxed),
+            u64::from(BLOCK) + 1000
+        );
+    }
+
+    #[tokio::test]
+    async fn blocks_across_files_and_from_the_short_final_piece_are_served_from_storage() {
+        let info = crate::protocol::torrent_file::tests::parse_info(
+            b"d5:filesld6:lengthi3e4:pathl1:aeed6:lengthi0e4:pathl5:emptyeed6:lengthi4e4:pathl1:beee4:name4:root12:piece lengthi5e6:pieces40:aaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbe",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::protocol::storage::Storage::create(dir.path(), &info).unwrap();
+        storage.write_piece(0, &content(0, 5)).unwrap();
+        storage.write_piece(1, &content(5, 2)).unwrap();
+        let layout = PieceLayout::new(5, 7);
+        let read_block: BlockReader =
+            Arc::new(move |index, begin, length| storage.read_block(index, begin, length));
+        let mut seed = served(layout, &[0, 1], read_block).unchoked().await;
+
+        seed.request(0, 1, 4).await;
+        seed.expect_block(0, 1, 4).await;
+        seed.request(1, 0, 2).await;
+        seed.expect_block(1, 0, 2).await;
+    }
+
+    #[tokio::test]
+    async fn a_structurally_invalid_request_disconnects_even_while_choked() {
+        let layout = ragged();
+        let invalid = [
+            (2, 0, 1),
+            (u32::MAX, 0, 1),
+            (0, 0, 0),
+            (0, 0, BLOCK + 1),
+            (0, BLOCK + 1, BLOCK),
+            (1, 0, 8193),
+            (1, 8192, 1),
+            (0, u32::MAX, BLOCK),
+        ];
+
+        for (held, unchoke) in [(&[0, 1][..], true), (&[][..], false)] {
+            for (index, begin, length) in invalid {
+                let mut seed = served(layout, held, patterned(layout));
+                if unchoke {
+                    seed = seed.unchoked().await;
+                }
+
+                seed.request(index, begin, length).await;
+
+                seed.expect_disconnect().await;
+                assert_eq!(seed.uploaded.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_while_choked_or_for_missing_pieces_are_ignored() {
+        let layout = two_pieces_of_two_blocks();
+        let mut seed = served(layout, &[0], patterned(layout));
+        assert!(matches!(seed.receive().await, Messages::Bitfield(_)));
+
+        seed.request(0, 0, BLOCK).await;
+        seed.settle().await;
+        seed.unchoke.send_replace(true);
+        assert_eq!(seed.receive().await, Messages::Unchoke);
+        seed.request(1, 0, BLOCK).await;
+        seed.expect_quiet().await;
+
+        seed.request(0, 0, BLOCK).await;
+        seed.expect_block(0, 0, BLOCK).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_removes_both_a_loading_and_a_queued_block() {
+        let layout = two_pieces_of_two_blocks();
+        let (gate, reader) = gated(patterned(layout));
+        let mut seed = served(layout, &[0, 1], reader).unchoked().await;
+        seed.request(0, 0, BLOCK).await;
+        seed.request(0, BLOCK, BLOCK).await;
+        seed.request(1, 0, BLOCK).await;
+        seed.send(Messages::Cancel(0, 0, BLOCK)).await;
+        seed.send(Messages::Cancel(1, 0, BLOCK)).await;
+        seed.settle().await;
+
+        drop(gate);
+
+        seed.expect_block(0, BLOCK, BLOCK).await;
+        seed.expect_quiet().await;
+        assert_eq!(seed.uploaded.load(Ordering::Relaxed), u64::from(BLOCK));
+    }
+
+    #[tokio::test]
+    async fn choking_drops_every_block_that_has_not_started() {
+        let layout = two_pieces_of_two_blocks();
+        let (gate, reader) = gated(patterned(layout));
+        let mut seed = served(layout, &[0, 1], reader).unchoked().await;
+        seed.request(0, 0, BLOCK).await;
+        seed.request(0, BLOCK, BLOCK).await;
+        seed.settle().await;
+
+        seed.unchoke.send_replace(false);
+        assert_eq!(seed.receive().await, Messages::Choke);
+        drop(gate);
+        seed.expect_quiet().await;
+
+        seed.unchoke.send_replace(true);
+        assert_eq!(seed.receive().await, Messages::Unchoke);
+        seed.expect_quiet().await;
+        seed.request(1, 0, BLOCK).await;
+        seed.expect_block(1, 0, BLOCK).await;
+    }
+
+    #[tokio::test]
+    async fn a_block_partly_written_is_finished_before_the_choke() {
+        let layout = two_pieces_of_two_blocks();
+        let (stream, peer) = tokio::io::duplex(64);
+        let mut seed = served_over(layout, stream, peer, &[0], patterned(layout))
+            .unchoked()
+            .await;
+        seed.request(0, 0, BLOCK).await;
+        seed.settle().await;
+
+        seed.unchoke.send_replace(false);
+        seed.settle().await;
+
+        seed.expect_block(0, 0, BLOCK).await;
+        assert_eq!(seed.receive().await, Messages::Choke);
+    }
+
+    #[tokio::test]
+    async fn repeated_requests_are_queued_once_and_the_queue_is_bounded() {
+        let layout = PieceLayout::new(1024, 1024);
+        let (gate, reader) = gated(patterned(layout));
+        let mut seed = served(layout, &[0], reader).unchoked().await;
+
+        for begin in 0..MAX_QUEUED_UPLOADS as u32 + 50 {
+            seed.request(0, begin, 1).await;
+            seed.request(0, begin, 1).await;
+        }
+        seed.settle().await;
+        drop(gate);
+
+        for begin in 0..=MAX_QUEUED_UPLOADS as u32 {
+            seed.expect_block(0, begin, 1).await;
+        }
+        seed.expect_quiet().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_disk_read_drops_the_connection() {
+        let failing: BlockReader = Arc::new(|_, _, _| Err(std::io::Error::other("disk gone")));
+        let mut seed = served(ragged(), &[0], failing).unchoked().await;
+
+        seed.request(0, 0, BLOCK).await;
+
+        seed.expect_disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_stops_reading_our_upload_does_not_stall_our_download() {
+        let layout = two_pieces_of_two_blocks();
+        let (stream, peer) = tokio::io::duplex(512);
+        let mut seed = served_over(layout, stream, peer, &[0], patterned(layout))
+            .unchoked()
+            .await;
+        seed.instructions
+            .send(ConnectionMessage::PieceRequest(1))
+            .await
+            .unwrap();
+        assert_eq!(seed.receive().await, Messages::Interested);
+        assert_eq!(seed.receive().await, Messages::Request(1, 0, BLOCK));
+        assert_eq!(seed.receive().await, Messages::Request(1, BLOCK, BLOCK));
+
+        seed.request(0, 0, BLOCK).await;
+        seed.request(0, BLOCK, BLOCK).await;
+        seed.settle().await;
+        send_piece(&mut seed.peer, 1).await;
+
+        assert_eq!(completed_piece(&mut seed.manager).await, 1);
+        assert_eq!(seed.uploaded.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn uploading_continues_while_the_peer_never_stops_talking() {
+        let layout = two_pieces_of_two_blocks();
+        let mut seed = served(layout, &[0], patterned(layout)).unchoked().await;
+        let flood = Messages::KeepAlive.to_bytes().repeat(32 * 1024);
+        seed.request(0, 0, BLOCK).await;
+        seed.request(0, BLOCK, BLOCK).await;
+        let (mut from_us, mut to_us) = tokio::io::split(seed.peer);
+        let talking = tokio::spawn(async move { while to_us.write_all(&flood).await.is_ok() {} });
+
+        for begin in [0, BLOCK] {
+            let message = tokio::time::timeout(seconds(5), seed.frames.next_message(&mut from_us))
+                .await
+                .expect("talk starved our upload")
+                .unwrap();
+            assert!(matches!(message, Messages::Piece(0, sent, _) if sent == begin));
+        }
+        talking.abort();
+    }
+
+    fn drain(outbox: &mut Outbox) -> (Vec<u8>, Vec<Finished>) {
+        let mut wire = Vec::new();
+        let mut finished = Vec::new();
+
+        while !outbox.is_idle() {
+            let unsent = outbox.unsent().to_vec();
+            wire.extend_from_slice(&unsent);
+            finished.extend(outbox.advance(unsent.len()));
+        }
+
+        (wire, finished)
+    }
+
+    #[test]
+    fn queued_messages_and_loaded_blocks_take_turns_between_frames() {
+        let request = BlockRequest {
+            index: 0,
+            begin: 0,
+            length: 4,
+        };
+        let mut outbox = Outbox::new();
+        outbox.queue(Messages::Have(0));
+        let mut wire = outbox.unsent()[..2].to_vec();
+        outbox.advance(2);
+        outbox.load(request, vec![9; 4]);
+        outbox.queue(Messages::Have(1));
+        let head = outbox.unsent().to_vec();
+        wire.extend_from_slice(&head);
+        assert_eq!(outbox.advance(head.len()), Some(Finished::Control));
+
+        let (rest, finished) = drain(&mut outbox);
+        wire.extend(rest);
+
+        assert_eq!(finished, [Finished::Block(4), Finished::Control]);
+        assert_eq!(
+            wire,
+            Messages::encode_all([
+                Messages::Have(0),
+                Messages::Piece(0, 0, vec![9; 4]),
+                Messages::Have(1),
+            ])
+        );
+    }
+
+    #[test]
+    fn an_unsent_unchoke_is_taken_back_by_a_choke_but_a_choke_is_always_sent() {
+        let mut outbox = Outbox::new();
+        for message in [
+            Messages::Choke,
+            Messages::Unchoke,
+            Messages::Choke,
+            Messages::Unchoke,
+        ] {
+            outbox.queue(message);
+        }
+
+        assert_eq!(
+            drain(&mut outbox).0,
+            Messages::encode_all([Messages::Choke, Messages::Unchoke])
         );
     }
 }

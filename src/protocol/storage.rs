@@ -152,7 +152,6 @@ impl Storage {
         self.read_block(index, 0, self.layout.piece_size(index) as u32)
     }
 
-    #[cfg(test)]
     pub fn read_block(&self, index: u32, begin: u32, length: u32) -> io::Result<Vec<u8>> {
         self.require_piece_index(index)?;
         self.require_block(index, begin, length)?;
@@ -232,7 +231,6 @@ impl Storage {
         }
     }
 
-    #[cfg(test)]
     fn require_block(&self, index: u32, begin: u32, length: u32) -> io::Result<()> {
         let size = self.layout.piece_size(index);
         let fits = begin

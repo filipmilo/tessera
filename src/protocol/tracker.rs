@@ -62,6 +62,13 @@ impl Transfer {
         }
     }
 
+    pub const fn after_uploading(self, length: u64) -> Self {
+        Self {
+            uploaded: self.uploaded.saturating_add(length),
+            ..self
+        }
+    }
+
     pub const fn after_storing(self, length: u64) -> Self {
         Self {
             downloaded: self.downloaded.saturating_add(length),

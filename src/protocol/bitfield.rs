@@ -2,7 +2,7 @@ use std::iter::successors;
 
 use super::utils::hex;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Bitfield {
     value: Vec<u8>,
     piece_count: usize,
@@ -25,6 +25,10 @@ impl Bitfield {
         }
 
         Self { value, piece_count }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.value
     }
 
     pub fn check_piece(&self, piece_index: u32) -> bool {

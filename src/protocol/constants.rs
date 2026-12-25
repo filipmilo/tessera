@@ -8,6 +8,7 @@ pub const REQUEST_WINDOW_BYTES: u64 = (MAX_OUTBOUND_REQUESTS * REQUEST_BLOCK_SIZ
 pub const QUEUE_TARGET_BYTES: u64 = 2 * REQUEST_WINDOW_BYTES;
 pub const INSTRUCTION_CAPACITY: usize = 100;
 pub const MAX_QUEUED_PIECES: usize = INSTRUCTION_CAPACITY - 20;
+pub const MAX_QUEUED_UPLOADS: usize = 512;
 pub const QUEUE_LOW_BLOCKS: usize = 2 * MAX_OUTBOUND_REQUESTS;
 pub const BLOCK_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 pub const BLOCK_IDLE_GRACE: Duration = Duration::from_secs(30);
