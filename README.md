@@ -383,9 +383,13 @@ Keep both writable mounts to resume across container runs. The state mount also 
 
 The client is leech-only. It connects to peers to download and has no incoming peer listener or upload support.
 
-Tessera tries trackers in tier order. If a tracker fails or takes more than 15 seconds to respond, Tessera tries the next one. UDP tracker URLs need an explicit port. UDP announces go directly to the tracker, so an HTTP proxy does not carry them. Every announce reports the bytes verified in this session and the bytes left.
+Tessera tries trackers in tier order. If a tracker fails or takes more than 15 seconds to respond, Tessera tries the next one. UDP tracker URLs need an explicit port. UDP announces go directly to the tracker, so an HTTP proxy does not carry them. Every download announce reports the bytes verified in this session and the bytes left.
 
-Tessera keeps up to 50 peers connected or connecting and remembers up to 200 addresses per download. It redials a peer that fails or disconnects after 15 seconds, doubling the wait after each further failure up to five minutes. A verified piece from that peer resets the wait. A peer that sends nothing for 150 seconds, or leaves a requested block outstanding for 90 seconds without progress, is disconnected. A peer that sends three pieces that fail verification is banned until Tessera exits.
+Tessera keeps up to 50 peers connected or connecting and remembers up to 200 addresses per download. It redials a peer that fails or disconnects after 15 seconds, doubling the wait after each further failure up to five minutes. A verified piece from that peer resets the wait. A peer that sends nothing for 150 seconds, or leaves a requested block outstanding for 90 seconds without progress, is disconnected. One that keeps sending other messages in the meantime may be given 30 seconds longer. A peer that sends three pieces that fail verification is banned until Tessera exits.
+
+When all 50 slots are taken and another address is ready to be dialled, Tessera disconnects a peer that has given it nothing to fetch for three minutes. This covers peers that keep it choked and peers with no piece it needs. It rotates one peer at a time, the longest unhelpful first.
+
+While fewer than 20 peers are connected, Tessera asks the tracker for more before the next regular announce. These requests are at least 60 seconds apart. The gap doubles towards the tracker's own interval while requests fail or list no new address, and drops back to 60 seconds when a new one appears.
 
 HTTP trackers can return IPv4 and IPv6 peers in compact or dictionary form. Entries that give a host name instead of an IP address are skipped.
 
