@@ -104,6 +104,8 @@ mod tests {
             updated_at: "2026-12-12T18:04:11Z".into(),
             download_rate: None,
             peers_live: None,
+            upload_rate: None,
+            seeding: false,
             pid: None,
             output_id: None,
             error: None,

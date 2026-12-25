@@ -578,6 +578,7 @@ impl ConnectionManager {
         Live {
             download_rate: self.throughput.bytes_per_sec(now).map(|rate| rate as u64),
             peers_live: self.live_peers(),
+            ..Live::default()
         }
     }
 
@@ -590,7 +591,10 @@ impl ConnectionManager {
     fn begin_checkpoint(&mut self) {
         let now = Instant::now();
         let live = self.live(now);
-        if let Some(checkpoint) = self.state.checkpoint(&self.bitfield, live, now) {
+        if let Some(checkpoint) =
+            self.state
+                .checkpoint(&self.bitfield, Status::Downloading, live, now)
+        {
             self.checkpoints.spawn_blocking(move || checkpoint.save());
         }
     }
@@ -1535,6 +1539,8 @@ mod tests {
                 updated_at: state::now_rfc3339(),
                 download_rate: None,
                 peers_live: None,
+                upload_rate: None,
+                seeding: false,
                 pid: None,
                 output_id: None,
                 error: None,

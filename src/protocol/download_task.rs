@@ -228,6 +228,8 @@ impl LockedDownload {
                     updated_at: now_rfc3339(),
                     download_rate: None,
                     peers_live: None,
+                    upload_rate: None,
+                    seeding: false,
                     pid: Some(std::process::id()),
                     error: None,
                 };
@@ -498,6 +500,8 @@ impl Metainfo {
             updated_at: now_rfc3339(),
             download_rate: None,
             peers_live: None,
+            upload_rate: None,
+            seeding: false,
             pid: None,
             error: None,
         };
@@ -780,7 +784,8 @@ impl DownloadSession {
         } else {
             Status::Downloading
         };
-        self.recorder.record_startup(&self.have, status)?;
+        self.recorder
+            .record_startup(&self.have, status, Live::default())?;
         Ok(started(
             self.recorder.state(),
             if status == Status::Completed {
@@ -1295,6 +1300,8 @@ mod tests {
             updated_at: "2000-01-01T00:00:00Z".into(),
             download_rate: None,
             peers_live: None,
+            upload_rate: None,
+            seeding: false,
             pid: Some(std::process::id()),
             output_id: None,
             error: None,
@@ -1374,7 +1381,7 @@ mod tests {
         initial
             .session
             .recorder
-            .record_startup(&have, Status::Completed)
+            .record_startup(&have, Status::Completed, Live::default())
             .unwrap();
         let output = initial.session.output_path.clone();
         drop(initial);
@@ -1464,7 +1471,7 @@ mod tests {
         before
             .session
             .recorder
-            .record_startup(&old, Status::Completed)
+            .record_startup(&old, Status::Completed, Live::default())
             .unwrap();
         let output = before.session.output_path.clone();
         drop(before);

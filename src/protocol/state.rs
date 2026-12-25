@@ -40,6 +40,10 @@ pub struct TorrentState {
     pub download_rate: Option<u64>,
     #[serde(default)]
     pub peers_live: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_rate: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seeding: bool,
     #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,6 +187,8 @@ pub fn now_rfc3339() -> String {
 pub struct Live {
     pub download_rate: Option<u64>,
     pub peers_live: usize,
+    pub upload_rate: Option<u64>,
+    pub seeding: bool,
 }
 
 #[derive(Debug)]
@@ -234,7 +240,7 @@ impl StateRecorder {
         now: Instant,
     ) -> Result<(), String> {
         if status == Status::Downloading {
-            if let Some(checkpoint) = self.checkpoint(have, live, now) {
+            if let Some(checkpoint) = self.checkpoint(have, status, live, now) {
                 checkpoint.save();
             }
             return Ok(());
@@ -248,12 +254,18 @@ impl StateRecorder {
         })
     }
 
-    pub fn checkpoint(&mut self, have: &Bitfield, live: Live, now: Instant) -> Option<Checkpoint> {
+    pub fn checkpoint(
+        &mut self,
+        have: &Bitfield,
+        status: Status,
+        live: Live,
+        now: Instant,
+    ) -> Option<Checkpoint> {
         let due = self
             .last_write
             .is_none_or(|last| now.duration_since(last) >= self.interval);
         due.then(|| {
-            self.snapshot(have, Status::Downloading, live, now);
+            self.snapshot(have, status, live, now);
             Checkpoint {
                 state: self.state.clone(),
                 paths: self.paths.clone(),
@@ -261,8 +273,13 @@ impl StateRecorder {
         })
     }
 
-    pub fn record_startup(&mut self, have: &Bitfield, status: Status) -> Result<(), String> {
-        self.write(have, status, Live::default(), Instant::now())
+    pub fn record_startup(
+        &mut self,
+        have: &Bitfield,
+        status: Status,
+        live: Live,
+    ) -> Result<(), String> {
+        self.write(have, status, live, Instant::now())
             .map_err(|error| {
                 format!(
                     "cannot save initial state {}: {error}",
@@ -289,6 +306,8 @@ impl StateRecorder {
         self.state.updated_at = now_rfc3339();
         self.state.download_rate = live.download_rate;
         self.state.peers_live = Some(live.peers_live);
+        self.state.upload_rate = live.upload_rate;
+        self.state.seeding = live.seeding;
         self.state.pid = Some(std::process::id());
     }
 }
@@ -329,6 +348,7 @@ mod tests {
                 Live {
                     download_rate: Some(4096),
                     peers_live: 2,
+                    ..Live::default()
                 },
                 start + Duration::from_secs(2),
             )
@@ -387,12 +407,19 @@ mod tests {
         let mut have = Bitfield::new(12);
         let start = Instant::now();
 
-        let checkpoint = recorder.checkpoint(&have, Live::default(), start).unwrap();
+        let checkpoint = recorder
+            .checkpoint(&have, Status::Downloading, Live::default(), start)
+            .unwrap();
         have.set_downloaded(1);
         assert!(!json.exists());
         assert!(
             recorder
-                .checkpoint(&have, Live::default(), start + Duration::from_secs(1))
+                .checkpoint(
+                    &have,
+                    Status::Downloading,
+                    Live::default(),
+                    start + Duration::from_secs(1)
+                )
                 .is_none()
         );
 
@@ -414,6 +441,8 @@ mod tests {
             updated_at: "2026-01-01T00:00:00Z".to_string(),
             download_rate: None,
             peers_live: None,
+            upload_rate: None,
+            seeding: false,
             pid: None,
             output_id: None,
             error: None,
@@ -449,6 +478,43 @@ mod tests {
         let paths = StatePaths::new(dir.path(), "ab01");
         save_atomic(&live, &paths).unwrap();
         assert_eq!(load(&paths.json).unwrap(), Some(live));
+    }
+
+    #[test]
+    fn seeding_fields_are_written_only_while_seeding() {
+        let quiet = serde_json::to_string(&sample()).unwrap();
+        let seeding = serde_json::to_string(&TorrentState {
+            seeding: true,
+            upload_rate: Some(7),
+            ..sample()
+        })
+        .unwrap();
+
+        assert!(!quiet.contains("seeding") && !quiet.contains("upload_rate"));
+        assert!(seeding.contains(r#""upload_rate":7,"seeding":true"#));
+    }
+
+    #[test]
+    fn a_heartbeat_keeps_the_status_it_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path(), "ab01");
+        let json = paths.json.clone();
+        let mut recorder = StateRecorder::new(sample(), paths, STATE_WRITE_INTERVAL);
+        let live = Live {
+            seeding: true,
+            upload_rate: Some(9),
+            ..Live::default()
+        };
+
+        recorder
+            .checkpoint(&Bitfield::new(12), Status::Completed, live, Instant::now())
+            .unwrap()
+            .save();
+
+        let state = load(&json).unwrap().unwrap();
+        assert_eq!(state.status, Status::Completed);
+        assert!(state.seeding);
+        assert_eq!(state.upload_rate, Some(9));
     }
 
     #[test]

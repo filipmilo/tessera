@@ -223,6 +223,8 @@ mod tests {
             updated_at: humantime::format_rfc3339_seconds(now()).to_string(),
             download_rate: None,
             peers_live: None,
+            upload_rate: None,
+            seeding: false,
             pid: None,
             output_id: None,
             error: None,
