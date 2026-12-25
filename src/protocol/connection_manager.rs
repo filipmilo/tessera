@@ -86,6 +86,10 @@ fn end_game_owner_cap(piece_size: usize) -> usize {
     (END_GAME_BYTE_BUDGET / piece_size.max(1)).clamp(END_GAME_MIN_OWNERS, END_GAME_MAX_OWNERS)
 }
 
+fn widened_gap(gap: Duration, interval: Duration) -> Duration {
+    gap.saturating_mul(2).min(interval.max(MIN_ANNOUNCE_GAP))
+}
+
 pub enum ManagerMessage {
     PeersDiscovered(Vec<Peer>),
     Handshaking(String),
@@ -177,12 +181,14 @@ impl ConnectionManager {
         roster.absorb(peers, ROSTER_CAP, time::Instant::now());
 
         let transfer = watch::Sender::new(transfer);
+        let listed = peers.iter().copied().collect();
         let replenisher = tokio::spawn(Self::replenish(
             async move |current| trackers.announce(current).await,
             transfer.subscribe(),
             Duration::from_secs(tracker_interval),
             announce_rx,
             tx.clone(),
+            listed,
         ));
 
         let piece_count = piece_hashes.len();
@@ -224,8 +230,10 @@ impl ConnectionManager {
         mut interval: Duration,
         mut wake: mpsc::Receiver<()>,
         tx: mpsc::Sender<ManagerMessage>,
+        mut listed: HashSet<Peer>,
     ) {
         let mut announced_at = time::Instant::now();
+        let mut gap = MIN_ANNOUNCE_GAP;
 
         loop {
             tokio::select! {
@@ -237,7 +245,7 @@ impl ConnectionManager {
                 }
             }
 
-            time::sleep_until(announced_at + MIN_ANNOUNCE_GAP).await;
+            time::sleep(gap.saturating_sub(announced_at.elapsed())).await;
             let started_at = time::Instant::now();
             let current = *transfer.borrow();
 
@@ -245,10 +253,18 @@ impl ConnectionManager {
                 Ok(info) => {
                     announced_at = time::Instant::now();
                     interval = Duration::from_secs(info.interval);
+                    let current = info.peers.iter().copied().collect::<HashSet<_>>();
+                    gap = if current.is_subset(&listed) {
+                        widened_gap(gap, interval)
+                    } else {
+                        MIN_ANNOUNCE_GAP
+                    };
+                    listed = current;
                     info.peers
                 }
                 Err(reason) => {
                     announced_at = started_at;
+                    gap = widened_gap(gap, interval);
                     tracing::info!("Re-announce failed: {reason}");
                     continue;
                 }
@@ -823,6 +839,8 @@ impl ConnectionManager {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU16, AtomicUsize};
+
     use super::*;
     use crate::protocol::{
         constants::{
@@ -839,17 +857,113 @@ mod tests {
         net::{TcpListener, TcpSocket, TcpStream},
     };
 
+    fn listed_peer(port: u16) -> Peer {
+        Peer::from(std::net::SocketAddr::from(([192, 0, 2, 1], port)))
+    }
+
+    async fn announce_gaps(
+        interval: u64,
+        count: usize,
+        listed: &[Peer],
+        reply: impl Fn(usize) -> Result<Vec<Peer>, String> + Send + Sync + 'static,
+    ) -> Vec<u64> {
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        let (tx, mut discoveries) = mpsc::channel(1);
+        let (_transfer_tx, transfer) = watch::channel(Transfer::starting(1));
+        let (called, mut calls) = mpsc::unbounded_channel();
+        let answered = AtomicUsize::new(0);
+        let announce = async move |_| {
+            let _ = called.send(time::Instant::now());
+            reply(answered.fetch_add(1, Ordering::Relaxed))
+                .map(|peers| PeerInfo { interval, peers })
+        };
+        let mut previous = time::Instant::now();
+        let replenisher = tokio::spawn(ConnectionManager::replenish(
+            announce,
+            transfer,
+            Duration::from_secs(interval),
+            wake_rx,
+            tx,
+            listed.iter().copied().collect(),
+        ));
+        let waker = tokio::spawn(async move { while wake_tx.send(()).await.is_ok() {} });
+        let drain = tokio::spawn(async move { while discoveries.recv().await.is_some() {} });
+        let mut gaps = Vec::new();
+
+        while gaps.len() < count {
+            let at = calls.recv().await.unwrap();
+            gaps.push((at - previous).as_secs());
+            previous = at;
+        }
+
+        replenisher.abort();
+        waker.abort();
+        drain.abort();
+        gaps
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn announces_that_list_nobody_new_space_out_up_to_the_tracker_interval() {
+        let known = [listed_peer(1), listed_peer(2)];
+
+        let gaps = announce_gaps(1800, 7, &known, move |_| Ok(known.to_vec())).await;
+
+        assert_eq!(gaps, [60, 120, 240, 480, 960, 1800, 1800]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_absent_from_the_previous_announce_restores_the_shortest_gap() {
+        let gaps = announce_gaps(1800, 6, &[listed_peer(1)], |call| {
+            Ok(match call {
+                2 | 3 => vec![listed_peer(1), listed_peer(2)],
+                _ => vec![listed_peer(1)],
+            })
+        })
+        .await;
+
+        assert_eq!(gaps, [60, 120, 240, 60, 120, 240]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_announces_space_out_too() {
+        let gaps = announce_gaps(200, 5, &[], |_| Err("unreachable".into())).await;
+
+        assert_eq!(gaps, [60, 120, 200, 200, 200]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tracker_interval_below_the_shortest_gap_does_not_shorten_it() {
+        let gaps = announce_gaps(10, 4, &[], |_| Ok(Vec::new())).await;
+
+        assert_eq!(gaps, [60; 4]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hostile_tracker_interval_only_lets_the_gap_double() {
+        let gaps = announce_gaps(u64::MAX, 12, &[], |_| Ok(Vec::new())).await;
+
+        assert_eq!(
+            gaps,
+            (0..12).map(|doubling| 60 << doubling).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            widened_gap(Duration::MAX, Duration::from_secs(u64::MAX)),
+            Duration::from_secs(u64::MAX)
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn slow_failover_does_not_shorten_the_next_announce_gap() {
         let (wake_tx, wake_rx) = mpsc::channel(1);
         let (tx, mut discoveries) = mpsc::channel(1);
         let (_transfer_tx, transfer) = watch::channel(Transfer::starting(1));
         let failover_time = Duration::from_secs(75);
+        let next_port = AtomicU16::new(1);
         let announce = async move |_| {
             time::sleep(failover_time).await;
             Ok(PeerInfo {
                 interval: 1800,
-                peers: Vec::new(),
+                peers: vec![listed_peer(next_port.fetch_add(1, Ordering::Relaxed))],
             })
         };
         let replenisher = tokio::spawn(ConnectionManager::replenish(
@@ -858,6 +972,7 @@ mod tests {
             Duration::from_secs(1800),
             wake_rx,
             tx,
+            HashSet::new(),
         ));
 
         discoveries.recv().await.unwrap();
@@ -889,6 +1004,7 @@ mod tests {
             Duration::from_secs(1800),
             wake_rx,
             tx,
+            HashSet::new(),
         ));
 
         discoveries.recv().await.unwrap();
