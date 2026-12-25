@@ -407,7 +407,8 @@ impl Metainfo {
             .ok()
             .and_then(Option::as_ref)
             .and_then(|s| s.output_id.clone());
-        let was_complete = matches!(&saved, Ok(Some(state)) if state.status == Status::Completed);
+        let was_complete = matches!(&saved, Ok(Some(state)) if state.status == Status::Completed
+            || Bitfield::from_hex(&state.have, piece_count).is_ok_and(|have| have.is_completed()));
         let legacy_reopen = mode == OutputMode::Existing && previous_id.is_none();
         let mut resume = plan_resume(
             saved,

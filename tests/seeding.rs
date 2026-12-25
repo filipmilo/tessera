@@ -799,6 +799,33 @@ fn a_seeder_whose_files_were_truncated_fails_visibly_and_recovers_on_the_next_st
 }
 
 #[test]
+fn reopening_a_damaged_seeder_from_the_desktop_leaves_replaced_files_alone() {
+    let seeder = Member::knowing(None).holding_everything();
+    let mut seeding = seeder.seed_complete_data();
+    let leecher = Member::knowing(Some(seeder.listening_port()));
+    seeder.truncate("nested/large.bin");
+    let _leeching = Foreground::download(leecher.home(), &["--dest", "out", "--port", "0"]);
+    seeding.failure();
+    seeder.assert_failed_visibly();
+    let replaced = seeder.file("nested/large.bin");
+    let replacement = vec![b'm'; fs::metadata(&replaced).unwrap().len() as usize + 69_991];
+    fs::write(&replaced, &replacement).unwrap();
+
+    let output = cli(seeder.home())
+        .args(["open", "--", "sample.torrent"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success(), "{output:?}");
+    let refusal = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        refusal.contains("cannot verify the saved files"),
+        "{refusal}"
+    );
+    assert!(fs::read(&replaced).unwrap() == replacement);
+}
+
+#[test]
 fn a_peer_cannot_grow_the_log_by_repeating_itself() {
     const ROUNDS: usize = 500;
     let leecher = Member::knowing(None);
