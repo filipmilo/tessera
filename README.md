@@ -86,7 +86,7 @@ Files that Tessera has no saved state for, such as files downloaded by another c
 tessera download "$TORRENT" --dest "$DEST" --recheck --seed
 ```
 
-`status` shows a seeding job as `seeding` with its upload rate. Stop it with `tessera stop`, or with Esc in a foreground dashboard. In an attached dashboard Esc only detaches.
+`status` shows a seeding job as `seeding` with its upload rate. If a file turns out to be shorter than expected, the job stops with an error, and the next start rechecks the files. Stop it with `tessera stop`, or with Esc in a foreground dashboard. In an attached dashboard Esc only detaches.
 
 The choking policy is a simple placeholder. At most four interested peers are unchoked at a time, in the order they connected, and each keeps its slot while it stays connected and interested. There is no rate-based ranking, optimistic unchoke, anti-snubbing or upload limit, so a slow or idle peer can hold a slot while others wait.
 

@@ -156,6 +156,7 @@ pub enum ManagerMessage {
     DialledSelf(String),
     Incoming(Peer, ConnectionHandle),
     Disconnected(Source),
+    DataTruncated(String),
     PieceRecieved(Source, u32, Vec<u8>),
     PieceAvailable(Source, u32),
     BitfieldReceived(Source, Bitfield),
@@ -914,6 +915,9 @@ impl ConnectionManager {
                 self.publish_peers();
 
                 None
+            }
+            ManagerMessage::DataTruncated(reason) => {
+                self.seeding.then_some(Outcome::Failed(reason))
             }
             ManagerMessage::Disconnected(Source {
                 address: peer_ip, ..

@@ -711,3 +711,26 @@ fn a_leecher_downloads_everything_over_a_connection_the_seeder_opened() {
     seeder.stop_seeding(seeding);
     seeder.assert_uploaded_everything_without_completing();
 }
+
+#[test]
+fn a_seeder_whose_files_were_truncated_stops_with_the_reason() {
+    let seeder = Member::knowing(None).holding_everything();
+    let mut seeding = seeder.seed_complete_data();
+    let leecher = Member::knowing(Some(seeder.listening_port()));
+    fs::File::options()
+        .write(true)
+        .open(seeder.file("nested/large.bin"))
+        .unwrap()
+        .set_len(10)
+        .unwrap();
+
+    let _leeching = Foreground::download(leecher.home(), &["--dest", "out", "--port", "0"]);
+
+    let status = eventually(|| seeding.0.try_wait().unwrap());
+    assert!(!status.success());
+    let mut log = String::new();
+    let mut stdout = seeding.0.stdout.take().unwrap();
+    stdout.read_to_string(&mut log).unwrap();
+    assert!(log.contains("cannot read piece"), "{log}");
+    wait_for_record(seeder.home(), |record| record.get("seeding").is_none());
+}

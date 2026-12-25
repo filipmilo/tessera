@@ -1195,10 +1195,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             read,
         } = loaded;
         let data = read.map_err(|error| {
-            std::io::Error::new(
-                error.kind(),
-                format!("cannot read piece {} to upload: {error}", request.index),
-            )
+            let reason = format!("cannot read piece {} to upload: {error}", request.index);
+            tracing::warn!("{reason}");
+            if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                let _ = self
+                    .tx
+                    .try_send(ManagerMessage::DataTruncated(reason.clone()));
+            }
+
+            std::io::Error::new(error.kind(), reason)
         })?;
 
         if wanted {
