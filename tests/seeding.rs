@@ -181,9 +181,13 @@ struct Foreground(Child);
 
 impl Foreground {
     fn seed(home: &Path, extra: &[&str]) -> Self {
+        Self::download(home, &[&["--seed"], extra].concat())
+    }
+
+    fn download(home: &Path, extra: &[&str]) -> Self {
         Self(
             cli(home)
-                .args(["download", "sample.torrent", "--headless", "--seed"])
+                .args(["download", "sample.torrent", "--headless"])
                 .args(extra)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -550,4 +554,160 @@ exec /bin/sh -c "$*"
     );
     wait_for_worker(&remote, &record);
     assert_finished_seeding(&remote);
+}
+
+const PIECE_LENGTH: usize = 40_000;
+const FILES: [(&str, usize); 5] = [
+    ("first.bin", 50_000),
+    ("empty.bin", 0),
+    ("nested/tiny.bin", 1),
+    ("nested/large.bin", 70_001),
+    ("last.bin", 30_000),
+];
+
+fn total_length() -> usize {
+    FILES.iter().map(|(_, length)| length).sum()
+}
+
+fn unrepeating_content() -> Vec<u8> {
+    (0u32..)
+        .flat_map(|block| Sha1::digest(block.to_be_bytes()))
+        .take(total_length())
+        .collect()
+}
+
+fn bencoded(text: &str) -> String {
+    format!("{}:{text}", text.len())
+}
+
+fn multi_file_metainfo(tracker: &str) -> Vec<u8> {
+    let files = FILES
+        .iter()
+        .map(|(path, length)| {
+            let segments = path.split('/').map(bencoded).collect::<String>();
+            format!("d6:lengthi{length}e4:pathl{segments}ee")
+        })
+        .collect::<String>();
+    let hashes = unrepeating_content()
+        .chunks(PIECE_LENGTH)
+        .flat_map(Sha1::digest)
+        .collect::<Vec<u8>>();
+    let head = format!(
+        "d8:announce{}4:infod5:filesl{files}e4:name7:payload12:piece lengthi{PIECE_LENGTH}e6:pieces{}:",
+        bencoded(tracker),
+        hashes.len()
+    );
+    [head.into_bytes(), hashes, b"ee".to_vec()].concat()
+}
+
+struct Member {
+    dir: tempfile::TempDir,
+    tracker: Tracker,
+}
+
+impl Member {
+    fn knowing(peer: Option<u16>) -> Self {
+        let dir = tempdir();
+        let tracker = Tracker::listing(peer);
+        fs::write(
+            dir.path().join("sample.torrent"),
+            multi_file_metainfo(&tracker.url),
+        )
+        .unwrap();
+        Self { dir, tracker }
+    }
+
+    fn home(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn file(&self, path: &str) -> PathBuf {
+        self.home().join("out/payload").join(path)
+    }
+
+    fn holding_everything(self) -> Self {
+        let content = unrepeating_content();
+        FILES.iter().fold(0, |offset, &(path, length)| {
+            let file = self.file(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, &content[offset..offset + length]).unwrap();
+            offset + length
+        });
+        self
+    }
+
+    fn listening_port(&self) -> u16 {
+        self.tracker.wait_for("started");
+        announced_port(&self.tracker.requests()[0])
+    }
+
+    fn seed_complete_data(&self) -> Foreground {
+        Foreground::seed(self.home(), &["--dest", "out", "--recheck", "--port", "0"])
+    }
+
+    fn assert_holds_the_payload(&self) {
+        let content = unrepeating_content();
+        FILES.iter().fold(0, |offset, &(path, length)| {
+            let written = fs::read(self.file(path)).unwrap();
+            assert!(
+                written == content[offset..offset + length],
+                "{path} differs"
+            );
+            offset + length
+        });
+    }
+
+    fn stop_seeding(&self, seeder: Foreground) -> String {
+        assert_eq!(run(self.home(), &["stop", "payload"]), "Seeding stopped\n");
+        seeder.finish()
+    }
+
+    fn assert_uploaded_everything_without_completing(&self) {
+        let farewell = self.tracker.requests().pop().unwrap();
+        assert!(farewell.contains("event=stopped"), "{farewell}");
+        assert!(farewell.contains("&left=0&"), "{farewell}");
+        assert!(
+            figure(&farewell, "uploaded") >= total_length(),
+            "{farewell}"
+        );
+        assert_eq!(self.tracker.count("completed"), 0);
+    }
+}
+
+fn figure(announce: &str, name: &str) -> usize {
+    let (_, rest) = announce.split_once(&format!("&{name}=")).unwrap();
+    rest.split('&').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn a_leecher_downloads_a_multi_file_torrent_from_a_seeder_it_dials() {
+    let seeder = Member::knowing(None).holding_everything();
+    let seeding = seeder.seed_complete_data();
+    let leecher = Member::knowing(Some(seeder.listening_port()));
+
+    Foreground::download(leecher.home(), &["--dest", "out", "--port", "0"]).finish();
+
+    leecher.assert_holds_the_payload();
+    assert_eq!(leecher.tracker.count("completed"), 1);
+    let log = seeder.stop_seeding(seeding);
+    assert!(log.contains("-> Incoming"), "{log}");
+    seeder.assert_uploaded_everything_without_completing();
+}
+
+#[test]
+fn a_leecher_downloads_everything_over_a_connection_the_seeder_opened() {
+    let leecher = Member::knowing(None);
+    let leeching = Foreground::seed(leecher.home(), &["--dest", "out", "--port", "0"]);
+    let seeder = Member::knowing(Some(leecher.listening_port())).holding_everything();
+    let seeding = seeder.seed_complete_data();
+
+    wait_for_seeding(leecher.home());
+    leecher.tracker.wait_for("completed");
+
+    leecher.assert_holds_the_payload();
+    let log = leecher.stop_seeding(leeching);
+    assert!(log.contains("-> Incoming"), "{log}");
+    assert_eq!(leecher.tracker.count("completed"), 1);
+    seeder.stop_seeding(seeding);
+    seeder.assert_uploaded_everything_without_completing();
 }
