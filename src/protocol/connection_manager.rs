@@ -18,6 +18,7 @@ use crate::{
 
 use super::bitfield::Bitfield;
 use super::{
+    choker::{PeerSnapshot, peers_to_unchoke},
     connection::{
         BlockReader, Connection, ConnectionHandle, ConnectionMessage, QueuedPiece, Share,
     },
@@ -146,6 +147,7 @@ pub struct ConnectionManager {
     shutdown: watch::Receiver<bool>,
 
     connections: HashMap<String, ConnectionHandle>,
+    next_sequence: u64,
     roster: Roster,
     dialer: Dialer,
     announce_tx: mpsc::Sender<()>,
@@ -226,6 +228,7 @@ impl ConnectionManager {
             shutdown,
             roster: Roster::default(),
             connections: HashMap::new(),
+            next_sequence: 0,
             piece_availability,
             requested_pieces: Bitfield::new(piece_count),
             piece_owners: HashMap::new(),
@@ -662,10 +665,12 @@ impl ConnectionManager {
 
                 None
             }
-            ManagerMessage::Connected(peer_ip, handle) => {
+            ManagerMessage::Connected(peer_ip, mut handle) => {
                 if self.roster.connected(&peer_ip, time::Instant::now()) {
-                    handle.set_unchoked(false);
+                    handle.sequence = self.next_sequence;
+                    self.next_sequence += 1;
                     self.connections.insert(peer_ip, handle);
+                    self.rechoke();
                     self.publish_peers();
                 }
 
@@ -705,6 +710,8 @@ impl ConnectionManager {
 
                 conn.interested = interested;
                 tracing::debug!("Peer {peer_ip} interested: {}", conn.interested);
+                self.rechoke();
+                self.publish_peers();
 
                 None
             }
@@ -842,6 +849,47 @@ impl ConnectionManager {
         }
 
         self.release_requests(address);
+        self.rechoke();
+    }
+
+    fn rechoke(&self) {
+        let mut oldest_first = self
+            .connections
+            .values()
+            .filter(|conn| conn.is_alive())
+            .collect::<Vec<_>>();
+        oldest_first.sort_unstable_by_key(|conn| conn.sequence);
+
+        let snapshots = oldest_first
+            .iter()
+            .map(|conn| PeerSnapshot {
+                address: &conn.address,
+                interested: conn.interested,
+                unchoked: conn.unchoked(),
+                download_rate: conn.traffic.download_rate,
+                upload_rate: conn.traffic.upload_rate,
+            })
+            .collect::<Vec<_>>();
+        let chosen = peers_to_unchoke(&snapshots);
+
+        oldest_first
+            .iter()
+            .zip(&snapshots)
+            .filter(|(_, peer)| peer.unchoked != chosen.contains(peer.address))
+            .for_each(|(conn, peer)| {
+                tracing::info!(
+                    "{} peer {} (down {} B/s, up {} B/s)",
+                    if peer.unchoked {
+                        "Choking"
+                    } else {
+                        "Unchoking"
+                    },
+                    peer.address,
+                    peer.download_rate,
+                    peer.upload_rate
+                );
+                conn.set_unchoked(!peer.unchoked);
+            });
     }
 
     fn release_requests(&mut self, address: &str) {
@@ -3163,7 +3211,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_connection_is_left_choked_and_its_interest_is_recorded() {
+    async fn a_new_connection_is_choked_until_it_is_interested() {
         let dir = tempfile::tempdir().unwrap();
         let (mut manager, _events) = banning_manager(dir.path());
         dial(&mut manager, HONEST);
@@ -3172,9 +3220,140 @@ mod tests {
         let unchoked = handle.unchoke.subscribe();
 
         manager.handle_message(ManagerMessage::Connected(HONEST.into(), handle));
+        assert!(!*unchoked.borrow());
+
         manager.handle_message(ManagerMessage::InterestChanged(HONEST.into(), true));
 
         assert!(manager.connections[HONEST].interested);
-        assert!(!*unchoked.borrow());
+        assert!(*unchoked.borrow());
+    }
+
+    struct Leecher {
+        address: String,
+        unchoked: watch::Receiver<bool>,
+        _requests: mpsc::Receiver<ConnectionMessage>,
+    }
+
+    fn interested_leechers(manager: &mut ConnectionManager, count: u16) -> Vec<Leecher> {
+        (1..=count)
+            .map(|port| {
+                let address = listed_peer(port).address();
+                dial(manager, &address);
+                let (tx, requests) = mpsc::channel(1);
+                let handle = ConnectionHandle::new(address.clone(), 8, tx);
+                let unchoked = handle.unchoke.subscribe();
+                manager.handle_message(ManagerMessage::Connected(address.clone(), handle));
+                manager.handle_message(ManagerMessage::InterestChanged(address.clone(), true));
+
+                Leecher {
+                    address,
+                    unchoked,
+                    _requests: requests,
+                }
+            })
+            .collect()
+    }
+
+    fn served_slots(leechers: &[Leecher]) -> Vec<bool> {
+        leechers
+            .iter()
+            .map(|leecher| *leecher.unchoked.borrow())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_fifth_interested_peer_takes_over_when_an_unchoked_one_disconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let leechers = interested_leechers(&mut manager, 5);
+        assert_eq!(served_slots(&leechers), [true, true, true, true, false]);
+
+        manager.handle_message(ManagerMessage::Disconnected(leechers[1].address.clone()));
+
+        assert_eq!(served_slots(&leechers[2..]), [true, true, true]);
+        assert!(*leechers[0].unchoked.borrow());
+        assert!(*leechers[4].unchoked.borrow());
+    }
+
+    #[tokio::test]
+    async fn a_fifth_interested_peer_takes_over_when_an_unchoked_one_loses_interest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let leechers = interested_leechers(&mut manager, 5);
+
+        manager.handle_message(ManagerMessage::InterestChanged(
+            leechers[1].address.clone(),
+            false,
+        ));
+        assert_eq!(served_slots(&leechers), [true, false, true, true, true]);
+
+        manager.handle_message(ManagerMessage::InterestChanged(
+            leechers[1].address.clone(),
+            true,
+        ));
+        assert_eq!(served_slots(&leechers), [true, false, true, true, true]);
+    }
+
+    async fn read_exactly<const LENGTH: usize>(stream: &mut TcpStream) -> [u8; LENGTH] {
+        let mut bytes = [0; LENGTH];
+        time::timeout(Duration::from_secs(5), stream.read_exact(&mut bytes))
+            .await
+            .expect("nothing was sent")
+            .unwrap();
+        bytes
+    }
+
+    #[tokio::test]
+    async fn a_leecher_on_loopback_is_unchoked_and_downloads_a_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut manager, mut events) = manager_of_swarm(
+            dir.path(),
+            2,
+            &[Peer::from(listener.local_addr().unwrap())],
+            NO_TRACKER,
+            UNHURRIED_CHECKPOINTS,
+            shutdown,
+        );
+        (manager.write_piece)(0, b"x").unwrap();
+        manager.bitfield.set_downloaded(0);
+        manager.have.send_modify(|have| have.set_downloaded(0));
+        let download = run(manager);
+        let mut leecher = greet(&listener).await;
+        assert_eq!(read_exactly(&mut leecher).await, [0, 0, 0, 2, 5, 0x80]);
+
+        leecher.write_all(&[0, 0, 0, 1, 2]).await.unwrap();
+        assert_eq!(read_exactly(&mut leecher).await, [0, 0, 0, 1, 1]);
+
+        leecher
+            .write_all(&[0, 0, 0, 13, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+            .await
+            .unwrap();
+        assert_eq!(
+            read_exactly(&mut leecher).await,
+            [0, 0, 0, 10, 7, 0, 0, 0, 0, 0, 0, 0, 0, b'x']
+        );
+
+        time::timeout(Duration::from_secs(5), async {
+            let (mut sent, mut uploading) = (0, false);
+            while sent == 0 || !uploading {
+                match events.recv().await.expect("the download ended") {
+                    ProgressEvent::BytesSent(bytes) => sent += bytes,
+                    ProgressEvent::Peers(rows) => {
+                        uploading |= rows
+                            .iter()
+                            .any(|row| row.phase == PeerPhase::Uploading && row.upload_rate > 0);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(sent, 1);
+        })
+        .await
+        .expect("the upload was never reported");
+
+        shutdown_tx.send(true).unwrap();
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
     }
 }

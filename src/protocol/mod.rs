@@ -1,5 +1,6 @@
 mod bencode;
 pub mod bitfield;
+mod choker;
 mod connection;
 mod connection_manager;
 mod constants;
