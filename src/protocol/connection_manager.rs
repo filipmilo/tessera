@@ -25,9 +25,10 @@ use super::{
         BlockReader, Connection, ConnectionHandle, ConnectionMessage, QueuedPiece, Share, Source,
     },
     constants::{
-        ANNOUNCE_RETRY_BASE_DELAY, ANNOUNCE_RETRY_MAX_DELAY, END_GAME_BYTE_BUDGET,
-        END_GAME_MAX_OWNERS, END_GAME_MIN_OWNERS, END_GAME_PIECE_THRESHOLD, MAX_BAD_PIECES,
-        MIN_ANNOUNCE_GAP, PEER_FLOOR, REQUEST_WINDOW_BYTES, ROSTER_CAP, TARGET_LIVE_PEERS,
+        ANNOUNCE_RETRY_BASE_DELAY, ANNOUNCE_RETRY_MAX_DELAY, CROSSING_DIAL_WINDOW,
+        END_GAME_BYTE_BUDGET, END_GAME_MAX_OWNERS, END_GAME_MIN_OWNERS, END_GAME_PIECE_THRESHOLD,
+        MAX_BAD_PIECES, MIN_ANNOUNCE_GAP, PEER_FLOOR, REQUEST_WINDOW_BYTES, ROSTER_CAP,
+        TARGET_LIVE_PEERS,
     },
     download_task::Outcome,
     listener::accept_peers,
@@ -1043,6 +1044,7 @@ impl ConnectionManager {
         if let Some(admission) = handle.admission.take() {
             let _ = admission.send(());
         }
+        handle.admitted_at = time::Instant::now();
         handle.sequence = self.next_sequence;
         self.next_sequence += 1;
         self.connections.insert(address, handle);
@@ -1070,7 +1072,9 @@ impl ConnectionManager {
             .is_some_and(|remote_id| self.dialer.peer_id > remote_id);
 
         self.connections.get(existing).is_some_and(|existing| {
-            newcomer.inbound != existing.inbound && newcomer.inbound == keeps_incoming
+            existing.admitted_at.elapsed() < CROSSING_DIAL_WINDOW
+                && newcomer.inbound != existing.inbound
+                && newcomer.inbound == keeps_incoming
         })
     }
 
@@ -4152,6 +4156,21 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_established_connection_is_kept_over_a_later_one_to_the_same_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, TWIN_DIALLED);
+        let mut incoming = arrive(&mut manager, TWIN_INCOMING, HIGHER_THAN_OURS);
+        time::advance(CROSSING_DIAL_WINDOW).await;
+
+        let mut dialled = answered(&mut manager, TWIN_DIALLED, HIGHER_THAN_OURS);
+
+        assert_eq!(connected_to(&manager), [TWIN_INCOMING]);
+        assert!(!is_closed(&mut incoming));
+        assert!(is_closed(&mut dialled));
     }
 
     #[tokio::test]

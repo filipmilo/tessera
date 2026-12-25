@@ -23,6 +23,7 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const TARGET_LIVE_PEERS: usize = 50;
 pub const PEER_FLOOR: usize = 20;
+pub const CROSSING_DIAL_WINDOW: Duration = Duration::from_secs(5);
 pub const REDIAL_BASE_DELAY: Duration = Duration::from_secs(15);
 pub const REDIAL_MAX_DELAY: Duration = Duration::from_secs(5 * 60);
 pub const MAX_BAD_PIECES: u32 = 3;
