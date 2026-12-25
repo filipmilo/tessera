@@ -605,6 +605,11 @@ impl ConnectionManager {
         self.pending_pieces.len() < MAX_PENDING_PIECES && pending_bytes < MAX_PENDING_BYTES
     }
 
+    fn may_be_complete(&self) -> bool {
+        !self.pending_pieces.is_empty()
+            && self.bitfield.count() + self.pending_pieces.len() == self.piece_hashes.len()
+    }
+
     fn begin_verification(&mut self, sender: Source, index: u32, piece: Vec<u8>) {
         if self.bitfield.check_piece(index) || !self.pending_pieces.insert(index) {
             return;
@@ -739,7 +744,7 @@ impl ConnectionManager {
                 None
             }
             ManagerMessage::AnnounceFailed { failure, retry_in } => {
-                if failure.is_definitive && self.live_peers() == 0 {
+                if failure.is_definitive && self.live_peers() == 0 && !self.may_be_complete() {
                     return Some(Outcome::Failed(failure.reason));
                 }
 
@@ -2641,6 +2646,34 @@ mod tests {
         assert_eq!(
             manager.handle_message(announce_failed(refusal(true))),
             Some(Outcome::Failed("unregistered torrent".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_does_not_fail_a_download_whose_last_piece_is_being_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 1, shutdown);
+        manager.begin_verification("peer".into(), 0, b"x".to_vec());
+
+        assert_eq!(manager.handle_message(announce_failed(refusal(true))), None);
+        settle_next(&mut manager).await;
+        assert_eq!(manager.handle_message(announce_failed(refusal(true))), None);
+        let written = manager.piece_tasks.join_next().await.unwrap();
+        assert_eq!(manager.advance(written), Some(Outcome::Completed));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_still_fails_when_other_pieces_are_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 2, shutdown);
+        manager.begin_verification("peer".into(), 0, b"x".to_vec());
+
+        assert!(
+            manager
+                .handle_message(announce_failed(refusal(true)))
+                .is_some()
         );
     }
 
