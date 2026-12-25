@@ -471,7 +471,7 @@ impl ConnectionManager {
         let working = self
             .connections
             .values()
-            .filter(|conn| !conn.queue.is_empty())
+            .filter(|conn| !conn.queue.is_empty() || (self.seeding && conn.interested))
             .map(|conn| conn.address.as_str())
             .collect::<HashSet<_>>();
 
@@ -568,6 +568,10 @@ impl ConnectionManager {
     async fn begin_seeding(&mut self) -> Result<(), String> {
         while self.checkpoints.join_next().await.is_some() {}
         self.seeding = true;
+        let connected = self.connections.keys().cloned().collect::<Vec<_>>();
+        connected.iter().for_each(|address| {
+            self.drop_if_complete(address);
+        });
         self.record_state(Status::Completed)?;
         let _ = self.progress_tx.send(ProgressEvent::Seeding);
         self.announce_completion();
@@ -602,19 +606,24 @@ impl ConnectionManager {
     }
 
     fn sample_transfer(&mut self) {
-        let now = time::Instant::now().into_std();
+        let now = time::Instant::now();
+        let mut served = HashSet::new();
         let (received, sent) = self
             .connections
             .values_mut()
             .map(|peer| {
                 let received = peer.pending_bytes.swap(0, Ordering::Relaxed);
                 let sent = peer.uploaded.swap(0, Ordering::Relaxed);
-                peer.traffic.record(now, received, sent);
+                peer.traffic.record(now.into_std(), received, sent);
+                if sent > 0 {
+                    served.insert(peer.address.as_str());
+                }
                 (received, sent)
             })
             .fold((0, 0), |(received, sent), (more_received, more_sent)| {
                 (received + more_received, sent + more_sent)
             });
+        self.roster.helpful(&served, now);
 
         if sent > 0 {
             self.upload.record(Instant::now(), sent);
@@ -981,21 +990,24 @@ impl ConnectionManager {
 
     fn admit_incoming(&mut self, peer: Peer, handle: ConnectionHandle) {
         let address = peer.address();
-        let duplicate = self.duplicate_of(&handle);
-        let refused = duplicate
-            .as_deref()
-            .is_some_and(|existing| !self.supersedes(&handle, existing))
-            || !self.roster.allows_incoming(peer, duplicate.as_deref());
-
-        if refused {
+        let now = time::Instant::now();
+        let replaced = match self.duplicate_of(&handle) {
+            Some(existing) => (self.supersedes(&handle, &existing)
+                && self.roster.allows_incoming(peer, Some(&existing)))
+            .then_some(Some(existing)),
+            None if self.roster.allows_incoming(peer, None) => Some(None),
+            None => self.roster.incoming_peer_to_replace(peer, now).map(Some),
+        };
+        let Some(replaced) = replaced else {
             tracing::debug!("Refusing incoming peer {address}");
             return;
-        }
+        };
 
-        if let Some(existing) = duplicate {
+        if let Some(existing) = replaced {
+            tracing::info!("Replacing peer {existing} with incoming peer {address}");
             self.release_peer(&existing);
         }
-        self.roster.admit_incoming(peer, time::Instant::now());
+        self.roster.admit_incoming(peer, now);
         tracing::info!("Peer: {address} -> Incoming");
         self.register(address, handle);
     }
@@ -1069,9 +1081,25 @@ impl ConnectionManager {
 
         self.fill_request_slots();
 
-        if joined_the_swarm {
+        if self.drop_if_complete(address) || joined_the_swarm {
             self.publish_peers();
         }
+    }
+
+    fn drop_if_complete(&mut self, address: &str) -> bool {
+        let is_useless = self.seeding
+            && self
+                .connections
+                .get(address)
+                .is_some_and(|conn| conn.available_pieces.is_completed());
+
+        if is_useless {
+            tracing::info!("Dropping peer {address}: it already has every piece");
+            self.roster.retire(address);
+            self.release_connection(address);
+        }
+
+        is_useless
     }
 
     // Every hungry peer gets something to do, and each is given the rarest piece
@@ -4219,6 +4247,299 @@ mod tests {
             ),
             1
         );
+    }
+
+    fn fill_dialled_slots(manager: &mut ConnectionManager) -> Vec<String> {
+        (1..=TARGET_LIVE_PEERS as u16)
+            .map(|port| {
+                let address = listed_peer(port).address();
+                dial(manager, &address);
+                let _ = answered(manager, &address, port as u8);
+                address
+            })
+            .collect()
+    }
+
+    fn keep_one_waiting(manager: &mut ConnectionManager) {
+        manager
+            .roster
+            .absorb(&[listed_peer(1000)], ROSTER_CAP, time::Instant::now());
+    }
+
+    fn upload_to(manager: &ConnectionManager, addresses: &[String]) {
+        addresses.iter().for_each(|address| {
+            manager.connections[address]
+                .uploaded
+                .store(1, Ordering::Relaxed);
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_drained_between_ticks_keeps_a_peer_from_being_rotated_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let addresses = fill_dialled_slots(&mut manager);
+        keep_one_waiting(&mut manager);
+        let (starved, served) = addresses.split_last().unwrap();
+
+        time::advance(UNHELPFUL_PEER_PATIENCE).await;
+        upload_to(&manager, served);
+        manager.handle_message(ManagerMessage::QueueRunningLow);
+        manager.rotate_unhelpful_peer();
+
+        assert_eq!(manager.connections.len(), TARGET_LIVE_PEERS - 1);
+        assert!(!manager.connections.contains_key(starved));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interested_peer_holds_its_slot_only_while_we_seed() {
+        for seeding in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, _events) = banning_manager(dir.path());
+            let addresses = fill_dialled_slots(&mut manager);
+            keep_one_waiting(&mut manager);
+            manager.seeding = seeding;
+            let (bored, keen) = addresses.split_last().unwrap();
+            keen.iter().for_each(|address| {
+                manager.connections.get_mut(address).unwrap().interested = true;
+            });
+
+            time::advance(UNHELPFUL_PEER_PATIENCE).await;
+            manager.rotate_unhelpful_peer();
+
+            assert_eq!(manager.connections.len(), TARGET_LIVE_PEERS - 1);
+            assert_eq!(!manager.connections.contains_key(bored), seeding);
+        }
+    }
+
+    const SEED: &str = "192.0.2.7:6881";
+
+    fn announce_pieces(manager: &mut ConnectionManager, from: &str, pieces: &[u32]) {
+        manager.handle_message(ManagerMessage::BitfieldReceived(
+            from.into(),
+            holding(pieces, manager.piece_hashes.len()),
+        ));
+    }
+
+    fn assert_never_dialled_again(manager: &mut ConnectionManager, address: &str) {
+        let relisted = Peer::from(address.parse::<SocketAddr>().unwrap());
+
+        assert!(redialled(manager).is_empty());
+        manager.handle_message(ManagerMessage::PeersDiscovered(vec![relisted]));
+        assert!(redialled(manager).is_empty());
+        assert!(manager.roster.rows(&manager.connections).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_seeder_drops_a_peer_whose_bitfield_is_full_and_never_redials_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        manager.seeding = true;
+        dial(&mut manager, SEED);
+        let mut requests = answered(&mut manager, SEED, 1);
+
+        announce_pieces(&mut manager, SEED, &every_piece(8));
+
+        assert!(is_closed(&mut requests));
+        assert!(manager.connections.is_empty());
+        assert_eq!(manager.piece_availability, availability(&[0; 8]));
+        assert_never_dialled_again(&mut manager, SEED);
+    }
+
+    #[tokio::test]
+    async fn a_seeder_drops_a_peer_once_its_last_have_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        manager.seeding = true;
+        dial(&mut manager, SEED);
+        let mut requests = answered(&mut manager, SEED, 1);
+
+        announce_pieces(&mut manager, SEED, &every_piece(7));
+        assert!(!is_closed(&mut requests));
+        manager.handle_message(ManagerMessage::PieceAvailable(SEED.into(), 7));
+
+        assert!(is_closed(&mut requests));
+        assert_never_dialled_again(&mut manager, SEED);
+    }
+
+    #[tokio::test]
+    async fn complete_peers_are_kept_until_seeding_begins() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, SEED);
+        dial(&mut manager, HONEST);
+        let mut complete = answered(&mut manager, SEED, 1);
+        let mut partial = answered(&mut manager, HONEST, 2);
+        announce_pieces(&mut manager, SEED, &every_piece(8));
+        announce_pieces(&mut manager, HONEST, &[0]);
+        assert_eq!(connected_to(&manager), [HONEST, SEED]);
+
+        (0..8).for_each(|index| manager.bitfield.set_downloaded(index));
+        manager.begin_seeding().await.unwrap();
+
+        assert!(is_closed(&mut complete));
+        assert!(!is_closed(&mut partial));
+        assert_eq!(connected_to(&manager), [HONEST]);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_incoming_seed_does_not_shut_out_its_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        manager.seeding = true;
+        let mut requests = arrive(&mut manager, TWIN_INCOMING, 1);
+        let source = Source {
+            id: 0,
+            address: TWIN_INCOMING.into(),
+            inbound: true,
+        };
+
+        manager.handle_message(ManagerMessage::BitfieldReceived(
+            source,
+            holding(&every_piece(8), 8),
+        ));
+
+        assert!(is_closed(&mut requests));
+        assert!(manager.roster.rows(&manager.connections).is_empty());
+        let listed = Peer::from(TWIN_INCOMING.parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            manager
+                .roster
+                .absorb(&[listed], ROSTER_CAP, time::Instant::now()),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn two_seeds_that_meet_hang_up_and_the_dialler_does_not_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut listener, mut listener_events) = manager_of(dir.path(), 1, shutdown.clone());
+        holds_everything(&mut listener);
+        listener.keep_seeding();
+        let address = listening(&mut listener).await;
+        let (mut dialler, mut dialler_events) = manager_of_swarm(
+            other_dir.path(),
+            1,
+            &[address],
+            NO_TRACKER,
+            UNHURRIED_CHECKPOINTS,
+            shutdown,
+        );
+        dialler.dialer.peer_id = [b'2'; 20];
+        holds_everything(&mut dialler);
+        dialler.keep_seeding();
+
+        let listening = tokio::spawn(async move { (listener.download().await, listener) });
+        let dialling = tokio::spawn(async move { (dialler.download().await, dialler) });
+        for events in [&mut listener_events, &mut dialler_events] {
+            met_and_parted(events).await;
+        }
+        shutdown_tx.send(true).unwrap();
+        let (_, listener) = listening.await.unwrap();
+        let (_, mut dialler) = dialling.await.unwrap();
+
+        assert!(listener.connections.is_empty());
+        assert!(dialler.connections.is_empty());
+        assert_never_dialled_again(&mut dialler, &address.address());
+    }
+
+    async fn met_and_parted(events: &mut mpsc::UnboundedReceiver<ProgressEvent>) {
+        time::timeout(Duration::from_secs(5), async {
+            let mut met = false;
+            while let Some(event) = events.recv().await {
+                if let ProgressEvent::Peers(rows) = event {
+                    if met && rows.is_empty() {
+                        return;
+                    }
+                    met |= !rows.is_empty();
+                }
+            }
+        })
+        .await
+        .expect("the seeds stayed connected");
+    }
+
+    fn stranger(host: usize) -> String {
+        format!("198.51.100.{host}:6881")
+    }
+
+    fn crowd_from(
+        manager: &mut ConnectionManager,
+        hosts: std::ops::Range<usize>,
+    ) -> Vec<mpsc::Receiver<ConnectionMessage>> {
+        hosts
+            .map(|host| arrive(manager, &stranger(host), 1))
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_incoming_slots_make_way_one_unhelpful_peer_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let mut oldest = arrive(&mut manager, &stranger(0), 1);
+        time::advance(Duration::from_secs(10)).await;
+        let _others = crowd_from(&mut manager, 1..MAX_INCOMING_PEERS);
+
+        time::advance(UNHELPFUL_PEER_PATIENCE - Duration::from_secs(11)).await;
+        let mut early = arrive(&mut manager, &stranger(100), 1);
+        assert!(is_closed(&mut early));
+        assert!(!is_closed(&mut oldest));
+
+        time::advance(Duration::from_secs(1)).await;
+        let mut newcomer = arrive(&mut manager, &stranger(101), 1);
+        assert!(is_closed(&mut oldest));
+        assert!(!is_closed(&mut newcomer));
+        let mut hasty = arrive(&mut manager, &stranger(102), 1);
+        assert!(is_closed(&mut hasty));
+
+        time::advance(Duration::from_secs(10)).await;
+        let mut patient = arrive(&mut manager, &stranger(103), 1);
+        assert!(!is_closed(&mut patient));
+        assert!(!is_closed(&mut newcomer));
+        assert_eq!(manager.connections.len(), MAX_INCOMING_PEERS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_at_its_cap_cannot_push_out_another_hosts_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let greedy = (0..MAX_INCOMING_PER_HOST)
+            .map(|port| format!("192.0.2.9:{}", 40000 + port))
+            .collect::<Vec<_>>();
+        let _greedy = greedy
+            .iter()
+            .enumerate()
+            .map(|(remote, address)| arrive(&mut manager, address, remote as u8))
+            .collect::<Vec<_>>();
+        let _others = crowd_from(&mut manager, 0..MAX_INCOMING_PEERS - MAX_INCOMING_PER_HOST);
+
+        time::advance(UNHELPFUL_PEER_PATIENCE).await;
+        upload_to(&manager, &greedy);
+        manager.sample_transfer();
+        let mut refused = arrive(&mut manager, "192.0.2.9:50000", 99);
+
+        assert!(is_closed(&mut refused));
+        assert_eq!(manager.connections.len(), MAX_INCOMING_PEERS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dialled_peer_is_never_replaced_by_an_incoming_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, SEED);
+        let mut dialled = answered(&mut manager, SEED, 1);
+        let _crowd = crowd_from(&mut manager, 0..MAX_INCOMING_PEERS);
+        let incoming = (0..MAX_INCOMING_PEERS).map(stranger).collect::<Vec<_>>();
+
+        time::advance(UNHELPFUL_PEER_PATIENCE).await;
+        upload_to(&manager, &incoming);
+        manager.sample_transfer();
+        let mut refused = arrive(&mut manager, &stranger(100), 1);
+
+        assert!(is_closed(&mut refused));
+        assert!(!is_closed(&mut dialled));
     }
 
     async fn listening(manager: &mut ConnectionManager) -> Peer {

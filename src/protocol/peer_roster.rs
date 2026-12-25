@@ -215,27 +215,60 @@ impl Roster {
     }
 
     pub fn allows_incoming(&self, peer: Peer, replacing: Option<&str>) -> bool {
+        self.has_slot_for(peer, replacing)
+            && (replacing.is_some() || self.within_incoming_limits(peer, None))
+    }
+
+    pub fn incoming_peer_to_replace(&self, newcomer: Peer, now: Instant) -> Option<String> {
+        let incoming_is_full = self.busy() >= TARGET_LIVE_PEERS
+            || self.incoming_besides(None).count() >= MAX_INCOMING_PEERS;
+
+        self.entries
+            .iter()
+            .filter(|entry| {
+                incoming_is_full && entry.inbound && entry.has_been_unhelpful_too_long(now)
+            })
+            .filter(|entry| {
+                let leaving = Some(entry.address.as_str());
+
+                self.has_slot_for(newcomer, leaving)
+                    && self.within_incoming_limits(newcomer, leaving)
+            })
+            .min_by_key(|entry| entry.helpful_at)
+            .map(|entry| entry.address.clone())
+    }
+
+    fn has_slot_for(&self, peer: Peer, leaving: Option<&str>) -> bool {
         let host = peer.socket_address().ip();
         let address = peer.address();
-        let others = || {
-            self.entries
-                .iter()
-                .filter(|entry| Some(entry.address.as_str()) != replacing && !entry.is_waiting())
-        };
-
-        let within_incoming_limits = || {
-            others().filter(|entry| entry.inbound).count() < MAX_INCOMING_PEERS
-                && others()
-                    .filter(|entry| entry.inbound && entry.host() == host)
-                    .count()
-                    < MAX_INCOMING_PER_HOST
-        };
 
         !self.banned_hosts.contains(&host)
             && !self.distrusted_hosts.contains(&host)
-            && others().all(|entry| entry.address != address)
-            && others().count() < TARGET_LIVE_PEERS
-            && (replacing.is_some() || within_incoming_limits())
+            && self
+                .busy_besides(leaving)
+                .all(|entry| entry.address != address)
+            && self.busy_besides(leaving).count() < TARGET_LIVE_PEERS
+    }
+
+    fn within_incoming_limits(&self, peer: Peer, leaving: Option<&str>) -> bool {
+        let host = peer.socket_address().ip();
+
+        self.incoming_besides(leaving).count() < MAX_INCOMING_PEERS
+            && self
+                .incoming_besides(leaving)
+                .filter(|entry| entry.host() == host)
+                .count()
+                < MAX_INCOMING_PER_HOST
+    }
+
+    fn busy_besides<'a>(&'a self, leaving: Option<&'a str>) -> impl Iterator<Item = &'a Entry> {
+        self.entries
+            .iter()
+            .filter(move |entry| Some(entry.address.as_str()) != leaving && !entry.is_waiting())
+    }
+
+    fn incoming_besides<'a>(&'a self, leaving: Option<&'a str>) -> impl Iterator<Item = &'a Entry> {
+        self.busy_besides(leaving).filter(|entry| entry.inbound)
     }
 
     pub fn admit_incoming(&mut self, peer: Peer, now: Instant) {
@@ -304,6 +337,18 @@ impl Roster {
     pub fn dismiss(&mut self, address: &str) {
         self.entries.retain(|entry| entry.address != address);
         self.dismissed.insert(address.to_string());
+    }
+
+    pub fn retire(&mut self, address: &str) {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.address == address && entry.dialable)
+        {
+            self.dismiss(address);
+        } else {
+            self.entries.retain(|entry| entry.address != address);
+        }
     }
 
     pub fn penalise(&mut self, address: &str) -> bool {
