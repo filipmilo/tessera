@@ -22,10 +22,110 @@ const MIN_ADDRESS_WIDTH: u16 = 23;
 const STATE_WIDTH: u16 = 13;
 const IN_FLIGHT_WIDTH: u16 = 10;
 const RECEIVED_WIDTH: u16 = 11;
+const RATE_WIDTH: u16 = 12;
 const HAS_MIN_WIDTH: u16 = 5;
 const COLUMN_SPACING: u16 = 1;
-const COLUMN_SPACINGS: u16 = 4 * COLUMN_SPACING;
 const BLOCK_PADDING: u16 = 1;
+
+#[derive(Debug, Clone, Copy)]
+enum Column {
+    Peer,
+    State,
+    InFlight,
+    Received,
+    Down,
+    Up,
+    Has,
+}
+
+const ALL_COLUMNS: &[Column] = &[
+    Column::Peer,
+    Column::State,
+    Column::InFlight,
+    Column::Received,
+    Column::Down,
+    Column::Up,
+    Column::Has,
+];
+
+const NARROW_COLUMNS: &[Column] = &[
+    Column::Peer,
+    Column::State,
+    Column::Down,
+    Column::Up,
+    Column::Has,
+];
+
+impl Column {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Peer => "PEER",
+            Self::State => "STATE",
+            Self::InFlight => "IN FLIGHT",
+            Self::Received => "RECEIVED",
+            Self::Down => "DOWN",
+            Self::Up => "UP",
+            Self::Has => "HAS",
+        }
+    }
+
+    fn min_width(self) -> u16 {
+        match self {
+            Self::Peer => MIN_ADDRESS_WIDTH,
+            Self::State => STATE_WIDTH,
+            Self::InFlight => IN_FLIGHT_WIDTH,
+            Self::Received => RECEIVED_WIDTH,
+            Self::Down | Self::Up => RATE_WIDTH,
+            Self::Has => HAS_MIN_WIDTH,
+        }
+    }
+
+    fn constraint(self, address_width: u16) -> Constraint {
+        match self {
+            Self::Peer => Constraint::Length(address_width),
+            Self::Has => Constraint::Min(self.min_width()),
+            _ => Constraint::Length(self.min_width()),
+        }
+    }
+
+    fn cell(self, peer: &PeerRow, address_width: u16) -> Cell<'static> {
+        let dash = || "-".to_string();
+        let rate = |bytes_per_sec: u64| match bytes_per_sec {
+            0 => dash(),
+            rate => format_rate(Some(rate as f64)),
+        };
+
+        match self {
+            Self::Peer => Cell::from(elide_middle(&peer.ip, usize::from(address_width))),
+            Self::State => Cell::from(peer.phase.label()).style(phase_style(peer.phase)),
+            Self::InFlight => {
+                Cell::from(peer.in_flight.map_or_else(dash, |index| index.to_string()))
+            }
+            Self::Received => Cell::from(peer.in_flight_bytes.map_or_else(dash, format_bytes)),
+            Self::Down => Cell::from(rate(peer.download_rate)),
+            Self::Up => Cell::from(rate(peer.upload_rate)),
+            Self::Has => Cell::from(match peer.phase.is_live() {
+                true => peer.available_pieces.to_string(),
+                false => dash(),
+            }),
+        }
+    }
+}
+
+fn required_width(columns: &[Column]) -> u16 {
+    let cells = columns.iter().map(|column| column.min_width()).sum::<u16>();
+    let spacings = columns.len().saturating_sub(1) as u16 * COLUMN_SPACING;
+
+    BLOCK_PADDING + cells + spacings
+}
+
+fn visible_columns(table_width: u16) -> &'static [Column] {
+    if table_width >= required_width(ALL_COLUMNS) {
+        ALL_COLUMNS
+    } else {
+        NARROW_COLUMNS
+    }
+}
 
 pub struct App {
     metadata: Option<(usize, usize)>,
@@ -36,7 +136,9 @@ pub struct App {
     peers: Vec<PeerRow>,
     events: EventLog,
     throughput: Throughput,
+    upload: Throughput,
     receives_block_updates: bool,
+    seeding: bool,
     started_at: Instant,
     exit_reason: Option<ExitReason>,
     attached: bool,
@@ -57,7 +159,9 @@ impl App {
             peers: Vec::new(),
             events: EventLog::new(EVENT_LOG_CAPACITY),
             throughput: Throughput::new(RATE_WINDOW, started_at),
+            upload: Throughput::new(RATE_WINDOW, started_at),
             receives_block_updates: false,
+            seeding: false,
             exit_reason: None,
             attached: false,
             stop_tx: None,
@@ -110,6 +214,7 @@ impl App {
                     self.receives_block_updates = true;
                     self.throughput.record(now, bytes);
                 }
+                ProgressEvent::BytesSent(bytes) => self.upload.record(now, bytes),
                 ProgressEvent::PieceDownloaded => {
                     self.downloaded += 1;
                     if !self.receives_block_updates {
@@ -117,7 +222,11 @@ impl App {
                     }
                 }
                 ProgressEvent::Peers(peers) => self.peers = peers,
+                ProgressEvent::Seeding => self.seeding = true,
                 ProgressEvent::Stopped => self.exit_reason = Some(ExitReason::Stopped),
+                ProgressEvent::SeedingStopped => {
+                    self.exit_reason = Some(ExitReason::SeedingStopped)
+                }
                 ProgressEvent::Completed => self.exit_reason = Some(ExitReason::Completed),
                 ProgressEvent::Failed { reason } => {
                     self.exit_reason = Some(ExitReason::Failed(reason))
@@ -146,6 +255,8 @@ impl App {
     pub fn quit(&mut self) {
         self.exit_reason = Some(if self.attached {
             ExitReason::Detached
+        } else if self.seeding {
+            ExitReason::SeedingStopped
         } else {
             ExitReason::Quit
         });
@@ -157,8 +268,10 @@ impl App {
             downloaded_pieces: self.downloaded,
             total_pieces: self.total_pieces,
             bytes: self.throughput.total_bytes(),
+            uploaded: self.upload.total_bytes(),
             elapsed: now.saturating_duration_since(self.started_at),
             output_path: self.output_path.clone(),
+            seeding: self.seeding,
         }
     }
 
@@ -195,6 +308,8 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant) {
                     " S to stop · Esc to detach "
                 } else if app.attached {
                     " Stopping… "
+                } else if app.seeding {
+                    " Esc to stop seeding "
                 } else {
                     " Esc to quit "
                 }
@@ -227,7 +342,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant) {
         }
     } else {
         frame.render_widget(piece_gauge(app), gauge_area);
-        frame.render_widget(transfer_stats(app, now), stats_area);
+        frame.render_widget(transfer_stats(app, now, stats_area.width), stats_area);
     }
     frame.render_widget(peer_table(app, peers_area.width), peers_area);
     frame.render_widget(event_log(app), events_area);
@@ -243,45 +358,82 @@ fn piece_gauge(app: &App) -> LineGauge<'_> {
     LineGauge::default()
         .filled_style(Style::default().fg(Color::Green))
         .unfilled_style(Style::default().fg(Color::DarkGray))
-        .label(format!("{}/{}", app.downloaded, app.total_pieces))
+        .label(format!(
+            "{}/{}{}",
+            app.downloaded,
+            app.total_pieces,
+            if app.seeding { " seeding" } else { "" }
+        ))
         .ratio(ratio.clamp(0.0, 1.0))
 }
 
-fn transfer_stats(app: &App, now: Instant) -> Paragraph<'_> {
+fn transfer_stats(app: &App, now: Instant, width: u16) -> Paragraph<'_> {
     let live_peers = app.peers.iter().filter(|peer| peer.phase.is_live()).count();
     let unchoked = app
         .peers
         .iter()
-        .filter(|peer| peer.phase.is_live() && peer.phase != PeerPhase::Choked)
+        .filter(|peer| matches!(peer.phase, PeerPhase::Downloading | PeerPhase::Idle))
         .count();
-
-    Paragraph::new(Line::from(vec![
-        Span::styled(
-            format_rate(app.throughput.bytes_per_sec(now)),
-            Style::default().fg(Color::Cyan),
-        ),
-        Span::raw("   ETA "),
-        Span::styled(
-            format_duration(app.throughput.eta(now, app.remaining_bytes())),
-            Style::default().fg(Color::Cyan),
-        ),
-        Span::raw("   "),
-        Span::styled(
-            format!("{live_peers} peers"),
-            Style::default().fg(Color::Cyan),
-        ),
+    let accent = Style::default().fg(Color::Cyan);
+    let direction = |arrow: &str, throughput: &Throughput| {
+        [
+            Span::styled(
+                format!("{arrow} {}", format_rate(throughput.bytes_per_sec(now))),
+                accent,
+            ),
+            Span::styled(
+                format!(" ({})", format_bytes(throughput.total_bytes())),
+                Style::default().dim(),
+            ),
+        ]
+    };
+    let gap = || Span::raw("   ");
+    let essential = direction("↓", &app.throughput)
+        .into_iter()
+        .chain([gap()])
+        .chain(direction("↑", &app.upload))
+        .chain(
+            (!app.seeding)
+                .then(|| {
+                    [
+                        gap(),
+                        Span::raw("ETA "),
+                        Span::styled(
+                            format_duration(app.throughput.eta(now, app.remaining_bytes())),
+                            accent,
+                        ),
+                    ]
+                })
+                .into_iter()
+                .flatten(),
+        )
+        .collect::<Vec<_>>();
+    let optional = [
+        gap(),
+        Span::styled(format!("{live_peers} peers"), accent),
         Span::styled(format!(" ({unchoked} unchoked)"), Style::default().dim()),
-        Span::raw("   "),
-        Span::styled(
-            format_bytes(app.throughput.total_bytes()),
-            Style::default().dim(),
-        ),
-    ]))
+    ];
+    let line = [optional.len(), optional.len() - 1]
+        .into_iter()
+        .map(|kept| {
+            Line::from(
+                essential
+                    .iter()
+                    .chain(&optional[..kept])
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .find(|line| line.width() <= usize::from(width))
+        .unwrap_or_else(|| Line::from(essential));
+
+    Paragraph::new(line)
 }
 
 fn phase_style(phase: PeerPhase) -> Style {
     match phase {
         PeerPhase::Downloading => Style::default().fg(Color::Green),
+        PeerPhase::Uploading => Style::default().fg(Color::Magenta),
         PeerPhase::Idle => Style::default().fg(Color::DarkGray),
         PeerPhase::Choked => Style::default().fg(Color::Red),
         PeerPhase::Handshaking => Style::default().fg(Color::Yellow),
@@ -290,14 +442,17 @@ fn phase_style(phase: PeerPhase) -> Style {
     }
 }
 
-fn address_column_width<'a>(addresses: impl Iterator<Item = &'a str>, table_width: u16) -> u16 {
+fn address_column_width<'a>(
+    addresses: impl Iterator<Item = &'a str>,
+    columns: &[Column],
+    table_width: u16,
+) -> u16 {
     let longest = addresses
         .map(|address| address.chars().count())
         .max()
         .unwrap_or_default();
-    let other_columns: u16 = STATE_WIDTH + IN_FLIGHT_WIDTH + RECEIVED_WIDTH + HAS_MIN_WIDTH;
     let limit = table_width
-        .saturating_sub(BLOCK_PADDING + COLUMN_SPACINGS + other_columns)
+        .saturating_sub(required_width(columns) - MIN_ADDRESS_WIDTH)
         .max(MIN_ADDRESS_WIDTH);
 
     u16::try_from(longest)
@@ -321,35 +476,29 @@ fn elide_middle(address: &str, width: usize) -> String {
 }
 
 fn peer_table(app: &App, width: u16) -> Table<'_> {
-    let address_width = address_column_width(app.peers.iter().map(|peer| peer.ip.as_str()), width);
+    let columns = visible_columns(width);
+    let address_width = address_column_width(
+        app.peers.iter().map(|peer| peer.ip.as_str()),
+        columns,
+        width,
+    );
     let rows = app.peers.iter().map(move |peer| {
-        let dash = || "-".to_string();
-
-        Row::new(vec![
-            Cell::from(elide_middle(&peer.ip, usize::from(address_width))),
-            Cell::from(peer.phase.label()).style(phase_style(peer.phase)),
-            Cell::from(peer.in_flight.map_or_else(dash, |index| index.to_string())),
-            Cell::from(peer.in_flight_bytes.map_or_else(dash, format_bytes)),
-            Cell::from(match peer.phase.is_live() {
-                true => peer.available_pieces.to_string(),
-                false => dash(),
-            }),
-        ])
+        Row::new(
+            columns
+                .iter()
+                .map(|column| column.cell(peer, address_width)),
+        )
     });
 
     Table::new(
         rows,
-        [
-            Constraint::Length(address_width),
-            Constraint::Length(STATE_WIDTH),
-            Constraint::Length(IN_FLIGHT_WIDTH),
-            Constraint::Length(RECEIVED_WIDTH),
-            Constraint::Min(HAS_MIN_WIDTH),
-        ],
+        columns
+            .iter()
+            .map(|column| column.constraint(address_width)),
     )
     .column_spacing(COLUMN_SPACING)
     .header(
-        Row::new(vec!["PEER", "STATE", "IN FLIGHT", "RECEIVED", "HAS"]).style(
+        Row::new(columns.iter().map(|column| column.title())).style(
             Style::default()
                 .fg(Color::DarkGray)
                 .add_modifier(Modifier::BOLD),
@@ -472,6 +621,49 @@ mod tests {
     }
 
     #[test]
+    fn escaping_a_foreground_seeder_stops_it_and_keeps_the_data_complete() {
+        let (mut app, _tx, start) = app_with_events(vec![started(), ProgressEvent::Seeding]);
+        app.apply_pending_events(start);
+        let screen = rendered_text(&app, start, 100, 30);
+        assert!(screen.contains("Esc to stop seeding"), "{screen}");
+        assert!(
+            screen.contains("seeding") && !screen.contains("ETA"),
+            "{screen}"
+        );
+
+        app.handle_key(KeyCode::Esc.into());
+
+        assert_eq!(app.summary(start).reason, ExitReason::SeedingStopped);
+    }
+
+    #[test]
+    fn escaping_an_attached_viewer_of_a_seeder_only_detaches() {
+        let (tx, rx) = unbounded_channel();
+        let (stop, mut request) = oneshot::channel();
+        let mut app = App::new_attached(rx, Instant::now(), stop);
+        tx.send(started()).unwrap();
+        tx.send(ProgressEvent::Seeding).unwrap();
+        app.apply_pending_events(Instant::now());
+
+        app.handle_key(KeyCode::Esc.into());
+
+        assert!(request.try_recv().is_err());
+        let summary = app.summary(Instant::now());
+        assert_eq!(summary.reason, ExitReason::Detached);
+        assert!(summary.lines()[0].contains("seeding continues"));
+    }
+
+    #[test]
+    fn a_confirmed_stop_of_a_seeder_ends_the_attached_viewer() {
+        let (mut app, tx, start) = app_with_events(vec![started(), ProgressEvent::Seeding]);
+        tx.send(ProgressEvent::SeedingStopped).unwrap();
+
+        app.apply_pending_events(start);
+
+        assert_eq!(app.exit_reason, Some(ExitReason::SeedingStopped));
+    }
+
+    #[test]
     fn quitting_an_attached_app_detaches() {
         let (_tx, rx) = unbounded_channel();
         let mut app = App::new_attached(rx, Instant::now(), oneshot::channel().0);
@@ -524,10 +716,13 @@ mod tests {
         let row = PeerRow {
             in_flight: Some(23),
             in_flight_bytes: Some(131072),
+            download_rate: 0,
+            upload_rate: 0,
             ..peer("127.0.0.1", PeerPhase::Downloading)
         };
         let (app, now) = app_showing(vec![row]);
         let text = rendered_text(&app, now, 100, 30);
+        assert!(text.contains("RECEIVED"), "{text}");
         let row = text
             .lines()
             .find(|line| line.contains("127.0.0.1"))
@@ -582,6 +777,8 @@ mod tests {
             available_pieces: 12,
             in_flight: Some(7),
             in_flight_bytes: None,
+            download_rate: 0,
+            upload_rate: 0,
         };
         let (mut app, _tx, start) =
             app_with_events(vec![started(), ProgressEvent::Peers(vec![peer.clone()])]);
@@ -660,6 +857,8 @@ mod tests {
                 available_pieces: 12,
                 in_flight: Some(7),
                 in_flight_bytes: None,
+                download_rate: 0,
+                upload_rate: 0,
             },
             PeerRow {
                 ip: "10.0.0.2".to_string(),
@@ -667,6 +866,8 @@ mod tests {
                 available_pieces: 90,
                 in_flight: None,
                 in_flight_bytes: None,
+                download_rate: 0,
+                upload_rate: 0,
             },
         ];
         let (mut app, _tx, start) = app_with_events(vec![
@@ -727,7 +928,7 @@ mod tests {
     fn an_ipv4_row_at_eighty_columns_keeps_its_layout() {
         assert_eq!(
             row_containing("203.180.113.254:51413"),
-            "│ 203.180.113.254:51413   handshaking   -          -           -               │"
+            "│ 203.180.113.254:51413   handshaking   -            -            -            │"
         );
     }
 
@@ -744,12 +945,113 @@ mod tests {
     #[test]
     fn the_address_column_grows_only_as_far_as_the_table_allows() {
         let long = "[2001:db8:85a3:8d3:1319:8a2e:370:7348]:51413";
-        let width = |address, table| address_column_width([address].into_iter(), table);
+        let width = |address, table| {
+            address_column_width([address].into_iter(), visible_columns(table), table)
+        };
 
         assert_eq!(width("10.0.0.1:6881", 78), 23);
-        assert_eq!(width(long, 78), 34);
-        assert_eq!(width(long, 120), 44);
+        assert_eq!(width(long, 78), 31);
+        assert_eq!(width(long, 93), 23);
+        assert_eq!(width(long, 118), 44);
         assert_eq!(width(long, 10), 23);
+    }
+
+    fn worst_case_app() -> (App, Instant) {
+        const RATE: u64 = 1023 * 1024 * 1024 + 943_718;
+        const TOTAL: u64 = 1023 * 1024 * 1024 * 1024 + 966_367_642;
+        let row = |port: u16, phase| PeerRow {
+            available_pieces: 99_999,
+            in_flight: Some(99_999),
+            in_flight_bytes: Some(RATE),
+            download_rate: RATE,
+            upload_rate: RATE,
+            ..peer(
+                &format!("[2001:db8:85a3:8d3:1319:8a2e:370:7348]:{port}"),
+                phase,
+            )
+        };
+        let rows = (0..50)
+            .map(|index| row(51000 + index, PeerPhase::Downloading))
+            .collect();
+        let (mut app, tx, start) = app_with_events(vec![
+            ProgressEvent::Started {
+                total_pieces: 3_600_000,
+                already_have: 1,
+                piece_length: RATE,
+                output_path: "x".into(),
+            },
+            ProgressEvent::Peers(rows),
+        ]);
+        app.apply_pending_events(start);
+        app.throughput = Throughput::new(Duration::from_secs(1), start);
+        app.upload = Throughput::new(Duration::from_secs(1), start);
+        let now = start + Duration::from_secs(1);
+        app.throughput.record(start, TOTAL - RATE);
+        app.upload.record(start, TOTAL - RATE);
+        tx.send(ProgressEvent::BytesReceived(RATE)).unwrap();
+        tx.send(ProgressEvent::BytesSent(RATE)).unwrap();
+        app.apply_pending_events(now);
+
+        (app, now + Duration::from_millis(1))
+    }
+
+    fn line_containing<'a>(text: &'a str, needle: &str) -> &'a str {
+        text.lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} is missing from\n{text}"))
+    }
+
+    #[test]
+    fn the_largest_figures_are_not_cut_off_at_eighty_or_a_hundred_and_twenty_columns() {
+        let (app, now) = worst_case_app();
+
+        for width in [80, 120] {
+            let text = rendered_text(&app, now, width, 30);
+            let stats = line_containing(&text, "ETA");
+            let header = line_containing(&text, "STATE");
+            let row = line_containing(&text, "]:51000");
+
+            assert_eq!(
+                stats.matches("1023.9 MiB/s (1023.9 GiB)").count(),
+                2,
+                "{stats}"
+            );
+            assert!(stats.contains("ETA 999h 59m 59s"), "{stats}");
+            assert!(
+                ["DOWN", "UP", "HAS"]
+                    .iter()
+                    .all(|title| header.contains(title)),
+                "{header}"
+            );
+            assert_eq!(row.matches("1023.9 MiB/s").count(), 2, "{row}");
+            assert!(
+                row.contains("downloading") && row.contains("99999"),
+                "{row}"
+            );
+        }
+
+        let narrow = rendered_text(&app, now, 80, 30);
+        assert!(!narrow.contains("IN FLIGHT") && !narrow.contains("RECEIVED"));
+        let wide = rendered_text(&app, now, 120, 30);
+        assert!(line_containing(&wide, "STATE").contains("IN FLIGHT"));
+        assert!(line_containing(&wide, "STATE").contains("RECEIVED"));
+        assert!(line_containing(&wide, "ETA").contains("50 peers (50 unchoked)"));
+    }
+
+    #[test]
+    fn uploads_appear_in_the_stats_and_the_summary() {
+        let (mut app, _tx, start) =
+            app_with_events(vec![started(), ProgressEvent::BytesSent(32768)]);
+        app.apply_pending_events(start);
+        let now = start + Duration::from_secs(1);
+
+        for width in [80, 120] {
+            let text = rendered_text(&app, now, width, 30);
+            assert!(text.contains("↑ 32.0 KiB/s (32.0 KiB)"), "{text}");
+        }
+        assert_eq!(app.summary(now).uploaded, 32768);
+        assert_eq!(app.summary(now).bytes, 0);
+        assert!(!app.receives_block_updates);
     }
 
     #[test]
@@ -788,6 +1090,8 @@ mod tests {
             available_pieces: 0,
             in_flight: None,
             in_flight_bytes: None,
+            download_rate: 0,
+            upload_rate: 0,
         }
     }
 
@@ -864,6 +1168,8 @@ mod tests {
             available_pieces: 0,
             in_flight: None,
             in_flight_bytes: None,
+            download_rate: 0,
+            upload_rate: 0,
         }]);
 
         let text = rendered_text(&app, now, 100, 30);

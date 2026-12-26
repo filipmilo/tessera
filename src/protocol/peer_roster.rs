@@ -1,6 +1,7 @@
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 
@@ -10,7 +11,10 @@ use crate::tui::{PeerPhase, PeerRow};
 
 use super::{
     connection::ConnectionHandle,
-    constants::{MAX_BAD_PIECES, REDIAL_BASE_DELAY, REDIAL_MAX_DELAY, UNHELPFUL_PEER_PATIENCE},
+    constants::{
+        MAX_BAD_PIECES, MAX_INCOMING_PEERS, MAX_INCOMING_PER_HOST, REDIAL_BASE_DELAY,
+        REDIAL_MAX_DELAY, TARGET_LIVE_PEERS, UNHELPFUL_PEER_PATIENCE,
+    },
     tracker::Peer,
 };
 
@@ -27,9 +31,12 @@ struct Entry {
     peer: Peer,
     address: String,
     lifecycle: Lifecycle,
+    dialable: bool,
+    inbound: bool,
     failures: u32,
     dial_at: Instant,
     helpful_at: Instant,
+    reached_through: Option<String>,
 }
 
 impl Entry {
@@ -38,10 +45,26 @@ impl Entry {
             peer,
             address: peer.address(),
             lifecycle: Lifecycle::Waiting,
+            dialable: true,
+            inbound: false,
             failures: 0,
             dial_at: now,
             helpful_at: now,
+            reached_through: None,
         }
+    }
+
+    fn incoming(peer: Peer, now: Instant) -> Self {
+        Self {
+            lifecycle: Lifecycle::Live,
+            dialable: false,
+            inbound: true,
+            ..Self::new(peer, now)
+        }
+    }
+
+    fn host(&self) -> IpAddr {
+        self.peer.socket_address().ip()
     }
 
     fn is_waiting(&self) -> bool {
@@ -53,7 +76,7 @@ impl Entry {
     }
 
     fn is_due(&self, now: Instant) -> bool {
-        self.is_waiting() && self.dial_at <= now
+        self.is_waiting() && self.reached_through.is_none() && self.dial_at <= now
     }
 
     fn is_pending(&self) -> bool {
@@ -79,6 +102,10 @@ fn backoff(failures: u32) -> Duration {
 pub struct Roster {
     entries: Vec<Entry>,
     offences: HashMap<String, u32>,
+    host_offences: HashMap<IpAddr, u32>,
+    banned_hosts: HashSet<IpAddr>,
+    distrusted_hosts: HashSet<IpAddr>,
+    dismissed: HashSet<String>,
 }
 
 impl Roster {
@@ -92,7 +119,12 @@ impl Roster {
             .iter()
             .copied()
             .filter(|&peer| seen.insert(peer))
-            .filter(|peer| !self.is_banned(&peer.address()))
+            .filter(|peer| {
+                let address = peer.address();
+                !self.banned_hosts.contains(&peer.socket_address().ip())
+                    && !self.is_banned(&address)
+                    && !self.dismissed.contains(&address)
+            })
             .take(cap)
             .map(|peer| Entry::new(peer, now))
             .collect::<Vec<_>>();
@@ -100,7 +132,8 @@ impl Roster {
 
         self.entries.extend(fresh);
 
-        let evicted = self.eviction_candidates(self.entries.len().saturating_sub(cap));
+        let dialable = self.entries.iter().filter(|entry| entry.dialable).count();
+        let evicted = self.eviction_candidates(dialable.saturating_sub(cap));
         let evicted_newcomers = evicted.iter().filter(|&&index| index >= known).count();
         let newcomers = self.entries.len() - known;
 
@@ -167,6 +200,13 @@ impl Roster {
     }
 
     pub fn connected(&mut self, address: &str, now: Instant) -> bool {
+        let banned_hosts = &self.banned_hosts;
+        self.entries.retain(|entry| {
+            !(entry.address == address
+                && entry.is_pending()
+                && banned_hosts.contains(&entry.host()))
+        });
+
         self.entry_mut(address)
             .filter(|entry| entry.is_pending())
             .map(|entry| {
@@ -174,6 +214,75 @@ impl Roster {
                 entry.helpful_at = now;
             })
             .is_some()
+    }
+
+    pub fn allows_incoming(&self, peer: Peer, replacing: Option<&str>) -> bool {
+        self.has_slot_for(peer, replacing)
+            && (replacing.is_some() || self.within_incoming_limits(peer, None))
+    }
+
+    pub fn incoming_peer_to_replace(&self, newcomer: Peer, now: Instant) -> Option<String> {
+        let incoming_is_full = self.busy() >= TARGET_LIVE_PEERS
+            || self.incoming_besides(None).count() >= MAX_INCOMING_PEERS;
+
+        self.entries
+            .iter()
+            .filter(|entry| {
+                incoming_is_full && entry.inbound && entry.has_been_unhelpful_too_long(now)
+            })
+            .filter(|entry| {
+                let leaving = Some(entry.address.as_str());
+
+                self.has_slot_for(newcomer, leaving)
+                    && self.within_incoming_limits(newcomer, leaving)
+            })
+            .min_by_key(|entry| entry.helpful_at)
+            .map(|entry| entry.address.clone())
+    }
+
+    fn has_slot_for(&self, peer: Peer, leaving: Option<&str>) -> bool {
+        let host = peer.socket_address().ip();
+        let address = peer.address();
+
+        !self.banned_hosts.contains(&host)
+            && !self.distrusted_hosts.contains(&host)
+            && self
+                .busy_besides(leaving)
+                .all(|entry| entry.address != address)
+            && self.busy_besides(leaving).count() < TARGET_LIVE_PEERS
+    }
+
+    fn within_incoming_limits(&self, peer: Peer, leaving: Option<&str>) -> bool {
+        let host = peer.socket_address().ip();
+
+        self.incoming_besides(leaving).count() < MAX_INCOMING_PEERS
+            && self
+                .incoming_besides(leaving)
+                .filter(|entry| entry.host() == host)
+                .count()
+                < MAX_INCOMING_PER_HOST
+    }
+
+    fn busy_besides<'a>(&'a self, leaving: Option<&'a str>) -> impl Iterator<Item = &'a Entry> {
+        self.entries
+            .iter()
+            .filter(move |entry| Some(entry.address.as_str()) != leaving && !entry.is_waiting())
+    }
+
+    fn incoming_besides<'a>(&'a self, leaving: Option<&'a str>) -> impl Iterator<Item = &'a Entry> {
+        self.busy_besides(leaving).filter(|entry| entry.inbound)
+    }
+
+    pub fn admit_incoming(&mut self, peer: Peer, now: Instant) {
+        match self.entry_mut(&peer.address()) {
+            Some(entry) => {
+                entry.lifecycle = Lifecycle::Live;
+                entry.inbound = true;
+                entry.helpful_at = now;
+                entry.reached_through = None;
+            }
+            None => self.entries.push(Entry::incoming(peer, now)),
+        }
     }
 
     pub fn helpful(&mut self, addresses: &HashSet<&str>, now: Instant) {
@@ -196,13 +305,42 @@ impl Roster {
     }
 
     pub fn fail(&mut self, address: &str, now: Instant) {
-        if let Some(entry) = self.entry_mut(address)
-            && !entry.is_waiting()
-        {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.address == address && !entry.is_waiting())
+        else {
+            return;
+        };
+        let entry = &mut self.entries[index];
+
+        if !entry.dialable || self.banned_hosts.contains(&entry.host()) {
+            self.entries.remove(index);
+        } else {
             entry.lifecycle = Lifecycle::Waiting;
+            entry.inbound = false;
             entry.failures = entry.failures.saturating_add(1);
             entry.dial_at = now + backoff(entry.failures);
         }
+    }
+
+    pub fn already_reached(&mut self, address: &str, through: &str) {
+        if let Some(entry) = self.entry_mut(address) {
+            entry.lifecycle = Lifecycle::Waiting;
+            entry.inbound = false;
+            entry.reached_through = Some(through.to_string());
+        }
+    }
+
+    pub fn connection_ended(&mut self, address: &str, now: Instant) {
+        self.entries
+            .iter_mut()
+            .filter(|entry| entry.reached_through.as_deref() == Some(address))
+            .for_each(|entry| {
+                entry.reached_through = None;
+                entry.failures = entry.failures.saturating_add(1);
+                entry.dial_at = now + backoff(entry.failures);
+            });
     }
 
     pub fn delivered(&mut self, address: &str, now: Instant) {
@@ -218,6 +356,23 @@ impl Roster {
         }
     }
 
+    pub fn dismiss(&mut self, address: &str) {
+        self.entries.retain(|entry| entry.address != address);
+        self.dismissed.insert(address.to_string());
+    }
+
+    pub fn retire(&mut self, address: &str) {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.address == address && entry.dialable)
+        {
+            self.dismiss(address);
+        } else {
+            self.entries.retain(|entry| entry.address != address);
+        }
+    }
+
     pub fn penalise(&mut self, address: &str) -> bool {
         let offences = self.offences.entry(address.to_string()).or_default();
         *offences = offences.saturating_add(1);
@@ -226,9 +381,35 @@ impl Roster {
 
         if banned_now {
             self.entries.retain(|entry| entry.address != address);
+            self.distrusted_hosts
+                .extend(address.parse::<SocketAddr>().map(|address| address.ip()));
         }
 
         banned_now
+    }
+
+    pub fn penalise_incoming(&mut self, address: &str) -> Vec<String> {
+        let Ok(host) = address.parse::<SocketAddr>().map(|address| address.ip()) else {
+            return Vec::new();
+        };
+        let offences = self.host_offences.entry(host).or_default();
+        *offences = offences.saturating_add(1);
+
+        if *offences != MAX_BAD_PIECES {
+            return Vec::new();
+        }
+
+        self.banned_hosts.insert(host);
+        let dropped = self
+            .entries
+            .iter()
+            .filter(|entry| entry.inbound && entry.host() == host)
+            .map(|entry| entry.address.clone())
+            .collect();
+        self.entries
+            .retain(|entry| entry.host() != host || !(entry.inbound || entry.is_waiting()));
+
+        dropped
     }
 
     pub fn is_banned(&self, address: &str) -> bool {
@@ -252,7 +433,7 @@ impl Roster {
         let mut rows = self
             .entries
             .iter()
-            .filter(|entry| !entry.is_untried())
+            .filter(|entry| !entry.is_untried() && entry.reached_through.is_none())
             .map(|entry| Self::row(&entry.address, entry.lifecycle, live.get(&entry.address)))
             .collect::<Vec<PeerRow>>();
 
@@ -272,6 +453,8 @@ impl Roster {
                     available_pieces: handle.available_pieces.count(),
                     in_flight: in_flight.map(|(index, _)| index),
                     in_flight_bytes: in_flight.map(|(_, bytes)| bytes),
+                    download_rate: handle.traffic.download_rate,
+                    upload_rate: handle.traffic.upload_rate,
                 }
             }
             (Lifecycle::Connecting, _) => Self::pending_row(address, PeerPhase::Connecting),
@@ -281,10 +464,14 @@ impl Roster {
     }
 
     fn live_phase(handle: &ConnectionHandle) -> PeerPhase {
-        match (handle.choked, handle.queue.front()) {
-            (true, _) => PeerPhase::Choked,
-            (false, Some(_)) => PeerPhase::Downloading,
-            (false, None) => PeerPhase::Idle,
+        let downloading = !handle.choked && !handle.queue.is_empty();
+        let uploading = handle.unchoked() && handle.interested;
+
+        match (downloading, uploading, handle.choked) {
+            (true, _, _) => PeerPhase::Downloading,
+            (false, true, _) => PeerPhase::Uploading,
+            (false, false, true) => PeerPhase::Choked,
+            (false, false, false) => PeerPhase::Idle,
         }
     }
 
@@ -295,6 +482,8 @@ impl Roster {
             available_pieces: 0,
             in_flight: None,
             in_flight_bytes: None,
+            download_rate: 0,
+            upload_rate: 0,
         }
     }
 }
@@ -363,16 +552,13 @@ mod tests {
         Box::leak(Box::new(rx));
 
         ConnectionHandle {
-            address: address.to_string(),
             choked,
             queue: current_piece
                 .into_iter()
                 .map(|index| QueuedPiece { index, size: 1 })
                 .collect(),
-            pending_bytes: Default::default(),
-            receiving: Default::default(),
             available_pieces: Bitfield::from(vec![0xFF; has.div_ceil(8)], has),
-            tx,
+            ..ConnectionHandle::new(address.to_string(), has, tx)
         }
     }
 
@@ -385,6 +571,23 @@ mod tests {
 
     fn phases(rows: &[PeerRow]) -> Vec<PeerPhase> {
         rows.iter().map(|row| row.phase).collect()
+    }
+
+    #[test]
+    fn a_peer_we_serve_shows_as_uploading_unless_we_are_downloading_from_it() {
+        let phase = |choked, piece, unchoked, interested| {
+            let mut handle = handle("1.1.1.1:6881", choked, piece, 0);
+            handle.set_unchoked(unchoked);
+            handle.interested = interested;
+            Roster::live_phase(&handle)
+        };
+
+        assert_eq!(phase(false, Some(1), true, true), PeerPhase::Downloading);
+        assert_eq!(phase(false, None, true, true), PeerPhase::Uploading);
+        assert_eq!(phase(true, None, true, true), PeerPhase::Uploading);
+        assert_eq!(phase(true, Some(1), true, true), PeerPhase::Uploading);
+        assert_eq!(phase(true, None, true, false), PeerPhase::Choked);
+        assert_eq!(phase(false, None, false, true), PeerPhase::Idle);
     }
 
     #[test]
@@ -559,13 +762,8 @@ mod tests {
         drop(rx);
 
         let connections = live(vec![ConnectionHandle {
-            address: "1.1.1.1:6881".to_string(),
             choked: false,
-            queue: Default::default(),
-            pending_bytes: Default::default(),
-            receiving: Default::default(),
-            available_pieces: Bitfield::new(0),
-            tx,
+            ..ConnectionHandle::new("1.1.1.1:6881".to_string(), 0, tx)
         }]);
 
         assert_eq!(phases(&roster.rows(&connections)), vec![PeerPhase::Failed]);
@@ -929,6 +1127,21 @@ mod tests {
     }
 
     #[test]
+    fn a_dismissed_address_is_forgotten_and_never_learned_again() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881", "2.2.2.2:6881"]);
+
+        roster.dismiss("1.1.1.1:6881");
+
+        assert_eq!(known(&roster), vec!["2.2.2.2:6881"]);
+        assert_eq!(
+            roster.absorb(&peers(&["1.1.1.1:6881", "1.1.1.1:51413"]), PLENTY, now),
+            1
+        );
+        assert_eq!(known(&roster), vec!["2.2.2.2:6881", "1.1.1.1:51413"]);
+    }
+
+    #[test]
     fn messages_about_an_unknown_peer_are_ignored() {
         let mut roster = dialling(&["1.1.1.1:6881"]);
 
@@ -1160,5 +1373,69 @@ mod tests {
             known(&roster),
             vec!["1.1.1.1:6881", "3.3.3.3:6881", "4.4.4.4:6881"]
         );
+    }
+
+    fn peer(address: &str) -> Peer {
+        peers(&[address])[0]
+    }
+
+    #[test]
+    fn an_incoming_peer_reuses_a_waiting_dial_entry_and_leaves_it_dialable() {
+        let now = Instant::now();
+        let mut roster = waiting(&["1.1.1.1:6881"], now);
+
+        assert!(roster.allows_incoming(peer("1.1.1.1:6881"), None));
+        roster.admit_incoming(peer("1.1.1.1:6881"), now);
+        assert!(!roster.allows_incoming(peer("1.1.1.1:6881"), None));
+        roster.fail("1.1.1.1:6881", now);
+
+        assert_eq!(
+            claimed(&mut roster, PLENTY, now + REDIAL_BASE_DELAY),
+            vec!["1.1.1.1:6881"]
+        );
+    }
+
+    #[test]
+    fn an_address_being_dialled_is_refused_as_incoming() {
+        let roster = dialling(&["1.1.1.1:6881"]);
+
+        assert!(!roster.allows_incoming(peer("1.1.1.1:6881"), None));
+        assert!(roster.allows_incoming(peer("1.1.1.1:6882"), None));
+    }
+
+    #[test]
+    fn incoming_entries_do_not_use_up_the_roster_cap() {
+        let now = Instant::now();
+        let mut roster = Roster::default();
+        (1..=5).for_each(|port| roster.admit_incoming(peer(&format!("2.2.2.2:{port}")), now));
+
+        assert_eq!(
+            roster.absorb(&peers(&["1.1.1.1:6881", "3.3.3.3:6881"]), 2, now),
+            2
+        );
+        assert_eq!(known(&roster).len(), 7);
+    }
+
+    #[test]
+    fn a_swap_is_not_held_to_the_incoming_caps() {
+        let now = Instant::now();
+        let mut roster = Roster::default();
+        (1..=MAX_INCOMING_PER_HOST)
+            .for_each(|port| roster.admit_incoming(peer(&format!("2.2.2.2:{port}")), now));
+
+        assert!(!roster.allows_incoming(peer("2.2.2.2:9"), None));
+        assert!(roster.allows_incoming(peer("2.2.2.2:9"), Some("2.2.2.2:1")));
+    }
+
+    #[test]
+    fn a_dial_that_completes_after_its_host_was_banned_is_dropped() {
+        let now = Instant::now();
+        let mut roster = dialling(&["1.1.1.1:6881"]);
+        (0..MAX_BAD_PIECES).for_each(|_| {
+            roster.penalise_incoming("1.1.1.1:50000");
+        });
+
+        assert!(!roster.connected("1.1.1.1:6881", now));
+        assert!(known(&roster).is_empty());
     }
 }

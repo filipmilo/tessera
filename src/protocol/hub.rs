@@ -14,6 +14,7 @@ pub struct Snapshot {
     downloaded: usize,
     receives_block_updates: bool,
     peers: Option<ProgressEvent>,
+    seeding: Option<ProgressEvent>,
     recent: VecDeque<ProgressEvent>,
     terminal: Option<ProgressEvent>,
 }
@@ -30,7 +31,11 @@ impl Snapshot {
             ProgressEvent::PieceDownloaded => self.downloaded += 1,
             ProgressEvent::BytesReceived(_) => self.receives_block_updates = true,
             ProgressEvent::Peers(_) => self.peers = Some(event.clone()),
-            ProgressEvent::Stopped | ProgressEvent::Completed | ProgressEvent::Failed { .. } => {
+            ProgressEvent::Seeding => self.seeding = Some(event.clone()),
+            ProgressEvent::Stopped
+            | ProgressEvent::SeedingStopped
+            | ProgressEvent::Completed
+            | ProgressEvent::Failed { .. } => {
                 self.terminal = Some(event.clone());
             }
             _ if event.log_line().is_some() => {
@@ -57,6 +62,7 @@ impl Snapshot {
             )
             .chain(self.recent.iter().cloned())
             .chain(self.peers.clone())
+            .chain(self.seeding.clone())
             .chain(self.terminal.clone())
             .collect()
     }
@@ -181,6 +187,8 @@ pub(super) mod tests {
             available_pieces: 8,
             in_flight: None,
             in_flight_bytes: None,
+            download_rate: 0,
+            upload_rate: 0,
         };
         snapshot.apply(&ProgressEvent::Peers(vec![peer.clone()]));
         let replay = snapshot.replay();
@@ -194,6 +202,41 @@ pub(super) mod tests {
         assert!(matches!(replay[1], ProgressEvent::EndGame));
         assert!(matches!(&replay[2], ProgressEvent::Peers(peers) if peers == &[peer]));
         assert_eq!(replay.len(), 3);
+    }
+
+    #[test]
+    fn replay_keeps_announce_failures() {
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(&started(10, 0));
+        snapshot.apply(&ProgressEvent::AnnounceFailed {
+            reason: "down".into(),
+            retry_in_secs: 10,
+        });
+
+        assert!(matches!(
+            snapshot.replay().as_slice(),
+            [
+                ProgressEvent::Started { .. },
+                ProgressEvent::AnnounceFailed {
+                    retry_in_secs: 10,
+                    ..
+                }
+            ]
+        ));
+    }
+
+    #[test]
+    fn replay_keeps_seeding_however_long_the_log_grows() {
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(&started(10, 10));
+        snapshot.apply(&ProgressEvent::Seeding);
+        (0..EVENT_LOG_CAPACITY).for_each(|_| snapshot.apply(&ProgressEvent::EndGame));
+        snapshot.apply(&ProgressEvent::SeedingStopped);
+
+        assert!(matches!(
+            &snapshot.replay()[EVENT_LOG_CAPACITY + 1..],
+            [ProgressEvent::Seeding, ProgressEvent::SeedingStopped]
+        ));
     }
 
     #[test]

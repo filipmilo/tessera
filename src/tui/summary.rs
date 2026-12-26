@@ -6,6 +6,7 @@ use super::stats::{format_bytes, format_duration, format_rate};
 pub enum ExitReason {
     Completed,
     Stopped,
+    SeedingStopped,
     Quit,
     Detached,
     Disconnected,
@@ -24,13 +25,28 @@ pub struct Summary {
     pub downloaded_pieces: usize,
     pub total_pieces: usize,
     pub bytes: u64,
+    pub uploaded: u64,
     pub elapsed: Duration,
     pub output_path: String,
+    pub seeding: bool,
 }
 
 impl Summary {
     pub fn lines(&self) -> Vec<String> {
         let (headline, destination) = match &self.reason {
+            ExitReason::SeedingStopped => ("Seeding stopped".to_string(), "Saved to"),
+            ExitReason::Stopped | ExitReason::Quit if self.seeding => {
+                ("Seeding stopped".to_string(), "Saved to")
+            }
+            ExitReason::Detached if self.seeding => {
+                ("Detached; seeding continues".to_string(), "Saved to")
+            }
+            ExitReason::Disconnected if self.seeding => {
+                ("The seeder is no longer running".to_string(), "Saved to")
+            }
+            ExitReason::Failed(reason) if self.seeding => {
+                (format!("Seeding failed — {reason}"), "Saved to")
+            }
             ExitReason::Completed => ("Download complete".to_string(), "Saved to"),
             ExitReason::Stopped => ("Download stopped".to_string(), "Partial file"),
             ExitReason::Quit => ("Cancelled by user".to_string(), "Partial file"),
@@ -43,21 +59,28 @@ impl Summary {
             return vec![headline, "Torrent metadata unavailable".into()];
         }
 
-        vec![
-            format!(
+        let uploaded =
+            (self.uploaded > 0).then(|| format!("Uploaded {}", format_bytes(self.uploaded)));
+
+        [
+            Some(format!(
                 "{headline} — {}/{} pieces ({:.1}%)",
                 self.downloaded_pieces,
                 self.total_pieces,
                 self.percentage()
-            ),
-            format!(
+            )),
+            Some(format!(
                 "Transferred {} in {} (avg {})",
                 format_bytes(self.bytes),
                 format_duration(Some(self.elapsed)),
                 format_rate(self.average_rate())
-            ),
-            format!("{destination}: {}", self.output_path),
+            )),
+            uploaded,
+            Some(format!("{destination}: {}", self.output_path)),
         ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     fn percentage(&self) -> f64 {
@@ -81,8 +104,10 @@ mod tests {
             downloaded_pieces,
             total_pieces: 100,
             bytes: downloaded_pieces as u64 * 262_144,
+            uploaded: 0,
             elapsed: Duration::from_secs(10),
             output_path: "debian-13.2.0-amd64-netinst.iso".to_string(),
+            seeding: false,
         }
     }
 
@@ -143,6 +168,18 @@ mod tests {
     }
 
     #[test]
+    fn reports_uploaded_bytes_only_when_there_are_some() {
+        let quiet = summary(ExitReason::Completed, 100);
+        let seeded = Summary {
+            uploaded: 3 * 1024 * 1024,
+            ..summary(ExitReason::Completed, 100)
+        };
+
+        assert!(!joined(&quiet).contains("Uploaded"));
+        assert!(joined(&seeded).contains("Uploaded 3.0 MiB"));
+    }
+
+    #[test]
     fn always_names_the_output_file() {
         for reason in [
             ExitReason::Completed,
@@ -159,14 +196,40 @@ mod tests {
     }
 
     #[test]
+    fn a_seeder_is_never_called_cancelled_or_partial() {
+        for reason in [
+            ExitReason::Quit,
+            ExitReason::Stopped,
+            ExitReason::SeedingStopped,
+            ExitReason::Detached,
+            ExitReason::Disconnected,
+            ExitReason::Failed("tracker refused".to_string()),
+        ] {
+            let text = joined(&Summary {
+                seeding: true,
+                ..summary(reason.clone(), 100)
+            });
+
+            assert!(text.to_lowercase().contains("seed"), "{reason:?}: {text}");
+            assert!(text.contains("Saved to"), "{reason:?}: {text}");
+            assert!(
+                !text.contains("Cancelled") && !text.contains("Partial"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn survives_a_quit_before_the_torrent_metadata_arrived() {
         let empty = Summary {
             reason: ExitReason::Quit,
             downloaded_pieces: 0,
             total_pieces: 0,
             bytes: 0,
+            uploaded: 0,
             elapsed: Duration::ZERO,
             output_path: String::new(),
+            seeding: false,
         };
 
         assert!(

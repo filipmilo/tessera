@@ -104,9 +104,12 @@ mod tests {
             updated_at: "2026-12-12T18:04:11Z".into(),
             download_rate: None,
             peers_live: None,
+            upload_rate: None,
+            seeding: false,
             pid: None,
             output_id: None,
             error: None,
+            verified_at: None,
         }
     }
 
@@ -191,6 +194,7 @@ mod tests {
             piece_length: length,
             pieces: Vec::new(),
             layout: Layout::Single { length },
+            private: false,
         };
         let storage = Storage::create(dir.path(), &info).unwrap();
         let hashes = [sha1(&vec![0; length as usize])];
@@ -228,6 +232,7 @@ mod tests {
                     },
                 ],
             },
+            private: false,
         };
         let storage = Storage::create(dir.path(), &info).unwrap();
         storage.write_piece(0, b"abcd").unwrap();

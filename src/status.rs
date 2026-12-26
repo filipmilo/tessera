@@ -24,13 +24,14 @@ pub enum Shown {
     Downloading,
     Interrupted,
     Stopped,
+    Seeding,
     Completed,
     Failed,
 }
 
 impl Shown {
     pub fn is_active(self) -> bool {
-        matches!(self, Self::Resolving | Self::Downloading)
+        matches!(self, Self::Resolving | Self::Downloading | Self::Seeding)
     }
 
     fn label(self) -> &'static str {
@@ -39,6 +40,7 @@ impl Shown {
             Shown::Downloading => "downloading",
             Shown::Interrupted => "interrupted",
             Shown::Stopped => "stopped",
+            Shown::Seeding => "seeding",
             Shown::Completed => "completed",
             Shown::Failed => "failed",
         }
@@ -140,6 +142,13 @@ impl StatusFiles {
                     pid: resolution.state.pid,
                     download_rate: None,
                     peers_live: None,
+                    upload_rate: None,
+                    seeding: false,
+                    verified_at: checkpoint
+                        .state
+                        .verified_at
+                        .clone()
+                        .filter(|_| status == Status::Completed),
                     error: resolution.state.error,
                     ..checkpoint.state
                 })
@@ -213,6 +222,7 @@ pub fn shown(state: &TorrentState, now: SystemTime) -> Shown {
         Status::Downloading if is_fresh(&state.updated_at, now) => Shown::Downloading,
         Status::Resolving | Status::Downloading => Shown::Interrupted,
         Status::Stopped => Shown::Stopped,
+        Status::Completed if state.seeding && is_fresh(&state.updated_at, now) => Shown::Seeding,
         Status::Completed => Shown::Completed,
         Status::Failed => Shown::Failed,
     }
@@ -263,13 +273,16 @@ fn format_row(cells: &[String; 5], widths: &[usize; 4]) -> String {
 
 fn row_cells(state: &TorrentState, now: SystemTime) -> [String; 5] {
     let shown = shown(state, now);
-    let is_live = shown == Shown::Downloading;
+    let is_live = matches!(shown, Shown::Downloading | Shown::Seeding);
+    let rate = if shown == Shown::Seeding {
+        state.upload_rate
+    } else {
+        state.download_rate
+    };
     [
         visible_text(&state.name),
         progress_cell(state),
-        live_cell(is_live, || {
-            format_rate(state.download_rate.map(|rate| rate as f64))
-        }),
+        live_cell(is_live, || format_rate(rate.map(|rate| rate as f64))),
         live_cell(is_live, || {
             state
                 .peers_live
@@ -340,9 +353,12 @@ mod tests {
             updated_at: humantime::format_rfc3339_seconds(now()).to_string(),
             download_rate: None,
             peers_live: None,
+            upload_rate: None,
+            seeding: false,
             pid: None,
             output_id: None,
             error: None,
+            verified_at: None,
         }
     }
 
@@ -385,6 +401,71 @@ mod tests {
     #[test]
     fn a_fresh_downloading_state_is_downloading() {
         assert_eq!(shown(&state_updated_secs_ago(3), now()), Shown::Downloading);
+    }
+
+    fn seeder_updated_secs_ago(secs: u64) -> TorrentState {
+        TorrentState {
+            status: Status::Completed,
+            seeding: true,
+            upload_rate: Some(3 * 1024),
+            download_rate: Some(1),
+            peers_live: Some(4),
+            ..state_updated_secs_ago(secs)
+        }
+    }
+
+    #[test]
+    fn a_fresh_seeder_is_active_and_a_stale_one_is_completed() {
+        assert_eq!(shown(&seeder_updated_secs_ago(3), now()), Shown::Seeding);
+        assert!(shown(&seeder_updated_secs_ago(3), now()).is_active());
+        assert_eq!(shown(&seeder_updated_secs_ago(16), now()), Shown::Completed);
+    }
+
+    #[test]
+    fn the_table_shows_the_upload_rate_and_peers_of_a_seeder() {
+        let table = render_table(&[seeder_updated_secs_ago(1)], now());
+        let stale = render_table(&[seeder_updated_secs_ago(16)], now());
+
+        assert!(
+            table.contains("3.0 KiB/s") && table.contains("seeding"),
+            "{table}"
+        );
+        assert!(table.contains(" 4 "), "{table}");
+        assert!(
+            !stale.contains("KiB/s") && stale.contains("completed"),
+            "{stale}"
+        );
+    }
+
+    #[test]
+    fn a_dead_seeder_does_not_come_back_through_a_newer_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let observed_at = SystemTime::now();
+        let checkpoint = TorrentState {
+            status: Status::Completed,
+            seeding: true,
+            upload_rate: Some(1),
+            updated_at: humantime::format_rfc3339_nanos(observed_at).to_string(),
+            ..state_named("verified.iso", "ab01")
+        };
+        let paths = StatePaths::new(dir.path(), &checkpoint.info_hash);
+        save_atomic(&checkpoint, &paths).unwrap();
+        paths
+            .record_resolution(&TorrentState {
+                status: Status::Stopped,
+                seeding: false,
+                upload_rate: None,
+                updated_at: humantime::format_rfc3339_nanos(observed_at + Duration::from_secs(1))
+                    .to_string(),
+                ..checkpoint
+            })
+            .unwrap();
+
+        let latest = load_latest(&paths).unwrap().unwrap();
+
+        assert_eq!(latest.status, Status::Completed);
+        assert!(!latest.seeding);
+        assert_eq!(latest.upload_rate, None);
     }
 
     #[test]
@@ -548,6 +629,8 @@ mod tests {
                     status,
                     download_rate: None,
                     peers_live: None,
+                    upload_rate: None,
+                    seeding: false,
                     pid: Some(200),
                     output_id: None,
                     error: (status == Status::Failed).then(|| "metadata unavailable".into()),

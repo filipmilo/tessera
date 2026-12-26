@@ -102,6 +102,18 @@ pub struct DownloadArgs {
 
     #[arg(
         long,
+        value_name = "PORT",
+        help = "Port to accept peers on, 0 for any free port [default: 6881]"
+    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+
+    #[arg(long, help = "Keep seeding after the download completes")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seed: bool,
+
+    #[arg(
+        long,
         conflicts_with = "detach",
         help = "Run in the foreground without the TUI"
     )]
@@ -290,6 +302,30 @@ mod tests {
     }
 
     #[test]
+    fn the_listen_port_is_optional_and_accepts_zero() {
+        let port = |arguments: &[&str]| {
+            let command = [APP_NAME, "download", "a.torrent"]
+                .into_iter()
+                .chain(arguments.iter().copied());
+            Cli::try_parse_from(command).map(|cli| match cli.command {
+                Command::Download(args) => args.port,
+                _ => panic!("expected download"),
+            })
+        };
+
+        assert_eq!(port(&[]).unwrap(), None);
+        assert_eq!(port(&["--port", "0"]).unwrap(), Some(0));
+        assert_eq!(port(&["--port", "51413"]).unwrap(), Some(51413));
+        assert!(port(&["--port", "65536"]).is_err());
+    }
+
+    #[test]
+    fn only_download_can_seed() {
+        assert!(Cli::try_parse_from([APP_NAME, "download", "a.torrent", "--seed"]).is_ok());
+        assert!(Cli::try_parse_from([APP_NAME, "open", "a.torrent", "--seed"]).is_err());
+    }
+
+    #[test]
     fn short_dest_flag_is_accepted() {
         let Command::Download(args) =
             Cli::try_parse_from([APP_NAME, "download", "a.torrent", "-d", "/tmp/out"])
@@ -362,6 +398,8 @@ mod tests {
         assert!(help.contains("--dest"));
         assert!(help.contains("--state-dir"));
         assert!(help.contains("--log-file"));
+        assert!(help.contains("--port"));
+        assert!(help.contains("--seed"));
         assert!(help.contains("BitTorrent v1 magnet URI"));
         assert!(help.contains(&state_dir_env_var()));
     }

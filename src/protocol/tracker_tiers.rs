@@ -1,6 +1,7 @@
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use rand::seq::SliceRandom;
@@ -8,7 +9,7 @@ use reqwest::Url;
 use tokio::task::JoinSet;
 
 use super::{
-    constants::TRACKER_TIMEOUT,
+    constants::{FAREWELL_TIMEOUT, TRACKER_TIMEOUT},
     tracker::{Event, PeerInfo, TrackerError, TrackerRequest, Transfer, tracker_url},
 };
 
@@ -16,6 +17,15 @@ use super::{
 struct Roster {
     tiers: Vec<Vec<Url>>,
     joined: HashSet<Url>,
+    answered: HashSet<Url>,
+    told_completed: HashSet<Url>,
+    finished_at: Option<Transfer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnounceFailure {
+    pub reason: String,
+    pub is_definitive: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +52,9 @@ impl TrackerTiers {
             roster: Arc::new(Mutex::new(Roster {
                 tiers,
                 joined: HashSet::new(),
+                answered: HashSet::new(),
+                told_completed: HashSet::new(),
+                finished_at: None,
             })),
             prefer_peers: false,
         }
@@ -71,7 +84,11 @@ impl TrackerTiers {
         }
     }
 
-    async fn announce_to(&self, url: &Url, transfer: Transfer) -> Result<PeerInfo, String> {
+    async fn announce_to(
+        &self,
+        url: &Url,
+        transfer: Transfer,
+    ) -> Result<PeerInfo, AnnounceFailure> {
         let is_joining = self.roster().joined.insert(url.clone());
         let current = self.request.with_transfer(transfer);
         let request = if is_joining {
@@ -83,18 +100,24 @@ impl TrackerTiers {
         let result = tokio::time::timeout(TRACKER_TIMEOUT, request.fetch_peer_info(url))
             .await
             .unwrap_or_else(|_| Err(TrackerError::Unreachable("timed out".into())))
-            .map_err(|error| error.describe(url));
+            .map_err(|error| AnnounceFailure {
+                is_definitive: matches!(error, TrackerError::Refused(_)),
+                reason: error.describe(url),
+            });
 
-        if is_joining && result.is_err() {
+        if result.is_ok() {
+            self.roster().answered.insert(url.clone());
+        } else if is_joining {
             self.roster().joined.remove(url);
         }
 
         result
     }
 
-    pub async fn announce(&self, transfer: Transfer) -> Result<PeerInfo, String> {
+    pub async fn announce(&self, transfer: Transfer) -> Result<PeerInfo, AnnounceFailure> {
         let candidates = self.roster().tiers.concat();
         let mut reasons = Vec::new();
+        let mut is_definitive = true;
         let mut empty_response: Option<PeerInfo> = None;
 
         for url in candidates {
@@ -111,23 +134,86 @@ impl TrackerTiers {
                     self.promote(&url);
                     return Ok(peer_info);
                 }
-                Err(reason) => {
-                    tracing::info!("Announce failed: {reason}");
-                    if !reasons.contains(&reason) {
-                        reasons.push(reason);
+                Err(failure) => {
+                    tracing::info!("Announce failed: {}", failure.reason);
+                    is_definitive &= failure.is_definitive;
+                    if !reasons.contains(&failure.reason) {
+                        reasons.push(failure.reason);
                     }
                 }
             }
         }
 
-        empty_response.ok_or_else(|| {
-            if reasons.is_empty() {
+        empty_response.ok_or_else(|| AnnounceFailure {
+            reason: if reasons.is_empty() {
                 "the torrent lists no supported tracker (HTTP, HTTPS or UDP with a port)"
                     .to_string()
             } else {
                 reasons.join("; ")
-            }
+            },
+            is_definitive,
         })
+    }
+
+    pub fn download_finished(&self, transfer: Transfer) {
+        self.roster().finished_at.get_or_insert(transfer);
+    }
+
+    pub fn owes_completed(&self) -> bool {
+        let roster = self.roster();
+
+        roster.finished_at.is_some() && !roster.answered.is_subset(&roster.told_completed)
+    }
+
+    pub async fn announce_completed(&self, transfer: Transfer) {
+        let untold = self.claim_untold(|roster| &roster.answered);
+        self.tell_completed(untold, transfer, TRACKER_TIMEOUT).await;
+    }
+
+    pub async fn announce_completed_before_leaving(&self, transfer: Transfer) {
+        let untold = self.claim_untold(|roster| &roster.joined);
+        self.tell_completed(untold, transfer, FAREWELL_TIMEOUT)
+            .await;
+    }
+
+    fn claim_untold(&self, audience: impl Fn(&Roster) -> &HashSet<Url>) -> Vec<Url> {
+        let mut roster = self.roster();
+        let untold = audience(&roster)
+            .difference(&roster.told_completed)
+            .cloned()
+            .collect::<Vec<_>>();
+
+        roster.told_completed.extend(untold.iter().cloned());
+
+        untold
+    }
+
+    async fn tell_completed(&self, untold: Vec<Url>, transfer: Transfer, limit: Duration) {
+        let finished_at = self.roster().finished_at.unwrap_or(transfer);
+        let transfer = Transfer {
+            uploaded: transfer.uploaded.max(finished_at.uploaded),
+            ..finished_at
+        };
+        let mut announces: JoinSet<Option<Url>> = untold
+            .into_iter()
+            .map(|url| {
+                let request = self.request.clone();
+                async move {
+                    let accepted = request
+                        .announce_event(&url, Event::Completed, transfer, limit)
+                        .await;
+                    (!accepted).then_some(url)
+                }
+            })
+            .collect();
+
+        while let Some(announced) = announces.join_next().await {
+            if let Ok(Some(url)) = announced {
+                let mut roster = self.roster();
+                roster.answered.remove(&url);
+                roster.told_completed.remove(&url);
+            }
+        }
     }
 
     pub async fn announce_terminal(&self, event: Event, transfer: Transfer) {
@@ -138,7 +224,11 @@ impl TrackerTiers {
             .cloned()
             .map(|url| {
                 let request = self.request.clone();
-                async move { request.announce_terminal(&url, event, transfer).await }
+                async move {
+                    request
+                        .announce_event(&url, event, transfer, FAREWELL_TIMEOUT)
+                        .await;
+                }
             })
             .collect();
 
@@ -149,7 +239,6 @@ impl TrackerTiers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, UdpSocket},
@@ -352,7 +441,7 @@ mod tests {
         let trackers = tiers(vec![vec![&url]]);
         let server = tokio::spawn(async move { answer_udp(&socket, 3, b"denied").await });
 
-        let error = trackers.announce(FRESH).await.unwrap_err();
+        let error = trackers.announce(FRESH).await.unwrap_err().reason;
         assert!(error.contains("denied"), "{error}");
         assert!(!error.contains("secret"), "{error}");
         assert!(trackers.roster().joined.is_empty());
@@ -364,7 +453,11 @@ mod tests {
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = silent.local_addr().unwrap();
         let url = format!("udp://{address}/secret/announce");
-        let error = tiers(vec![vec![&url]]).announce(FRESH).await.unwrap_err();
+        let error = tiers(vec![vec![&url]])
+            .announce(FRESH)
+            .await
+            .unwrap_err()
+            .reason;
 
         assert!(error.contains("timed out"), "{error}");
         assert!(error.contains(&address.to_string()), "{error}");
@@ -374,7 +467,11 @@ mod tests {
     #[tokio::test]
     async fn connection_errors_include_the_endpoint_and_cause_without_secrets() {
         let url = "http://user:password@127.0.0.1:1/private-key/announce?passkey=secret";
-        let error = tiers(vec![vec![url]]).announce(FRESH).await.unwrap_err();
+        let error = tiers(vec![vec![url]])
+            .announce(FRESH)
+            .await
+            .unwrap_err()
+            .reason;
 
         assert!(error.contains("127.0.0.1:1"), "{error}");
         assert!(error.to_lowercase().contains("refused"), "{error}");
@@ -537,6 +634,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completion_is_repeated_after_a_later_answer_until_it_is_accepted() {
+        let tracker = FakeTracker::start(ACCEPTED).await;
+        let trackers = tiers(vec![vec![&tracker.url]]);
+        trackers.download_finished(figures(8, 0));
+        assert!(!trackers.owes_completed());
+        trackers.announce(FRESH).await.unwrap();
+        assert!(trackers.owes_completed());
+
+        tracker.reply_with(REFUSED);
+        trackers.announce_completed(FRESH).await;
+        assert!(!trackers.owes_completed());
+        tracker.reply_with(ACCEPTED);
+        trackers.announce(PROGRESSED).await.unwrap();
+        assert!(trackers.owes_completed());
+        trackers.announce_completed(PROGRESSED).await;
+        trackers.announce(PROGRESSED).await.unwrap();
+        assert!(!trackers.owes_completed());
+        trackers.announce_completed_before_leaving(PROGRESSED).await;
+
+        assert_eq!(
+            tracker.events(),
+            [
+                event("started"),
+                event("completed"),
+                None,
+                event("completed"),
+                None
+            ]
+        );
+        assert!(
+            tracker
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.contains("event=completed"))
+                .all(|request| request.contains("left=0&"))
+        );
+    }
+
+    #[tokio::test]
     async fn an_announce_cancelled_in_flight_is_still_told_we_stopped() {
         let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/announce", silent.local_addr().unwrap());
@@ -562,7 +700,11 @@ mod tests {
         let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/announce", silent.local_addr().unwrap());
 
-        let error = tiers(vec![vec![&url]]).announce(FRESH).await.unwrap_err();
+        let error = tiers(vec![vec![&url]])
+            .announce(FRESH)
+            .await
+            .unwrap_err()
+            .reason;
 
         assert!(error.contains("timed out"), "{error}");
     }
@@ -576,7 +718,7 @@ mod tests {
             vec!["http://127.0.0.1:1/announce"],
         ]);
 
-        let error = trackers.announce(FRESH).await.unwrap_err();
+        let error = trackers.announce(FRESH).await.unwrap_err().reason;
 
         assert_eq!(error.matches("banned").count(), 1, "{error}");
         assert!(error.contains("could not reach the tracker"), "{error}");
@@ -587,9 +729,41 @@ mod tests {
         let error = tiers(vec![vec!["ws://tracker:80/announce"]])
             .announce(FRESH)
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .reason;
 
         assert!(error.contains("no supported tracker"), "{error}");
+    }
+
+    async fn is_definitive(urls: Vec<&str>) -> bool {
+        tiers(vec![urls])
+            .announce(FRESH)
+            .await
+            .unwrap_err()
+            .is_definitive
+    }
+
+    #[tokio::test]
+    async fn only_refusals_from_every_tracker_are_definitive() {
+        let refusing = FakeTracker::start(REFUSED).await;
+        let also_refusing = FakeTracker::start(REFUSED).await;
+        let malformed = FakeTracker::start(NO_USABLE_DICTIONARY).await;
+        let unreachable = "http://127.0.0.1:1/announce";
+
+        assert!(is_definitive(vec![&refusing.url]).await);
+        assert!(is_definitive(vec![&refusing.url, &also_refusing.url]).await);
+        assert!(is_definitive(vec!["ws://tracker:80/announce"]).await);
+        assert!(!is_definitive(vec![&refusing.url, unreachable]).await);
+        assert!(!is_definitive(vec![unreachable, &refusing.url]).await);
+        assert!(!is_definitive(vec![&refusing.url, &malformed.url]).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_is_transient() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/announce", silent.local_addr().unwrap());
+
+        assert!(!is_definitive(vec![&url]).await);
     }
 
     #[tokio::test]

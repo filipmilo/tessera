@@ -1,5 +1,6 @@
 mod bencode;
 pub mod bitfield;
+mod choker;
 mod connection;
 mod connection_manager;
 mod constants;
@@ -7,7 +8,9 @@ pub mod control;
 mod discovery;
 pub mod download_task;
 mod extensions;
+mod handshake;
 pub mod hub;
+mod listener;
 pub mod magnet;
 mod magnet_cache;
 mod metadata;

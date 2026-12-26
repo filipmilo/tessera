@@ -15,6 +15,7 @@ const MAX_CACHE_BYTES: usize = 17 * 1024 * 1024;
 pub(super) async fn resolve(
     magnet: &Magnet,
     cache_path: &Path,
+    port: u16,
     progress: impl Fn(usize, usize),
 ) -> Result<Vec<u8>, String> {
     if magnet.has_tracker_parameters && magnet.trackers.is_empty() {
@@ -51,7 +52,7 @@ pub(super) async fn resolve(
         );
     }
 
-    let info = metadata::fetch(magnet, progress).await?;
+    let info = metadata::fetch(magnet, port, progress).await?;
     let bytes = wrap(&info, &magnet.trackers);
     verified_metainfo(&bytes, &magnet.info_hash)
         .map_err(|error| format!("invalid magnet metainfo: {error}"))?;
@@ -169,13 +170,46 @@ mod tests {
         let bytes = wrap(INFO, &[SAVED_TRACKER.into()]);
         store(&path, &bytes).unwrap();
 
-        let hit = resolve(&magnet, &path, |_, _| panic!("unexpected metadata fetch"))
-            .await
-            .unwrap();
+        let hit = resolve(&magnet, &path, 6881, |_, _| {
+            panic!("unexpected metadata fetch")
+        })
+        .await
+        .unwrap();
         assert_eq!(hit, bytes);
         let torrent = verified_metainfo(&hit, &magnet.info_hash).unwrap();
         assert_eq!(torrent.info_raw, INFO);
         assert_eq!(torrent.trackers, [[SAVED_TRACKER]]);
+    }
+
+    const PRIVATE_INFO: &[u8] =
+        b"d4:name1:a6:lengthi4e12:piece lengthi4e6:pieces20:aaaaaaaaaaaaaaaaaaaa7:privatei1ee";
+
+    #[test]
+    fn wrapped_metainfo_keeps_the_private_flag_and_the_info_hash() {
+        let torrent = verified(PRIVATE_INFO).unwrap();
+
+        assert!(torrent.info.private);
+        assert_eq!(torrent.info_raw, PRIVATE_INFO);
+    }
+
+    #[tokio::test]
+    async fn cached_metainfo_keeps_the_private_flag_and_the_info_hash() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cached.torrent");
+        store(&path, &wrap(PRIVATE_INFO, &[SAVED_TRACKER.into()])).unwrap();
+
+        for tracker in ["", &format!("&tr={FRESH_TRACKER}")] {
+            let magnet = magnet(PRIVATE_INFO, tracker);
+            let hit = resolve(&magnet, &path, 6881, |_, _| {
+                panic!("unexpected metadata fetch")
+            })
+            .await
+            .unwrap();
+            let torrent = verified_metainfo(&hit, &magnet.info_hash).unwrap();
+
+            assert!(torrent.info.private);
+            assert_eq!(torrent.info_raw, PRIVATE_INFO);
+        }
     }
 
     #[tokio::test]
@@ -186,9 +220,11 @@ mod tests {
         let bytes = wrap(INFO, &[SAVED_TRACKER.into()]);
         store(&path, &bytes).unwrap();
 
-        let hit = resolve(&magnet, &path, |_, _| panic!("unexpected metadata fetch"))
-            .await
-            .unwrap();
+        let hit = resolve(&magnet, &path, 6881, |_, _| {
+            panic!("unexpected metadata fetch")
+        })
+        .await
+        .unwrap();
         let torrent = verified_metainfo(&hit, &magnet.info_hash).unwrap();
         assert_eq!(torrent.info_raw, INFO);
         assert_eq!(torrent.trackers, [[FRESH_TRACKER]]);
@@ -206,9 +242,11 @@ mod tests {
 
         for unsupported in ["&tr", "&tr=ftp://invalid.example"] {
             let magnet = magnet(INFO, unsupported);
-            let error = resolve(&magnet, &path, |_, _| panic!("unexpected metadata fetch"))
-                .await
-                .unwrap_err();
+            let error = resolve(&magnet, &path, 6881, |_, _| {
+                panic!("unexpected metadata fetch")
+            })
+            .await
+            .unwrap_err();
             assert!(error.contains("no supported tracker"), "{error}");
         }
     }
@@ -228,9 +266,11 @@ mod tests {
             if let Some(bytes) = bytes {
                 fs::write(&path, bytes).unwrap();
             }
-            let error = resolve(&magnet, &path, |_, _| panic!("unexpected metadata fetch"))
-                .await
-                .unwrap_err();
+            let error = resolve(&magnet, &path, 6881, |_, _| {
+                panic!("unexpected metadata fetch")
+            })
+            .await
+            .unwrap_err();
             assert!(error.contains("requires an HTTP"), "{error}");
             assert!(error.contains("DHT discovery is unavailable"), "{error}");
         }

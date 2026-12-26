@@ -165,7 +165,7 @@ async fn announce(
             return Err(TrackerError::Refused("magnet tracker redirected".into()));
         }
         if !status.is_success() {
-            return Err(TrackerError::Refused(format!("HTTP {status}")));
+            return Err(TrackerError::from_status(status));
         }
         TrackerRequest::read_http_response(response)
             .await
@@ -397,6 +397,39 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn busy_or_broken_trackers_are_unreachable_and_other_errors_are_refusals() {
+        for (status, transient) in [
+            ("500 Internal Server Error", true),
+            ("503 Service Unavailable", true),
+            ("408 Request Timeout", true),
+            ("429 Too Many Requests", true),
+            ("400 Bad Request", false),
+            ("403 Forbidden", false),
+            ("404 Not Found", false),
+        ] {
+            let (address, server) = serve_http(status, "", b"").await;
+            let url = Url::parse(&format!("http://{address}/secret/announce?key=secret")).unwrap();
+
+            let error = announce(&request(), &url, MagnetNetwork::Trusted)
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+
+            assert_eq!(
+                matches!(error, TrackerError::Unreachable(_)),
+                transient,
+                "{status}: {error:?}"
+            );
+            assert_eq!(
+                matches!(error, TrackerError::Refused(_)),
+                !transient,
+                "{status}: {error:?}"
+            );
+            assert!(!error.describe(&url).contains("secret"));
+        }
     }
 
     #[tokio::test]

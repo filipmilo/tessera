@@ -20,6 +20,8 @@ pub enum Startup {
     Resumed,
     Complete,
     Active,
+    Seeding,
+    SeedingActive,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -40,6 +42,8 @@ impl Started {
             Startup::Resumed => "Resuming",
             Startup::Active => "Already downloading",
             Startup::Complete => "Already downloaded",
+            Startup::Seeding => "Seeding",
+            Startup::SeedingActive => "Already seeding",
         };
         format!(
             "{action} {} on {} → {}",
@@ -113,6 +117,10 @@ fn detached_argv(
         argv.extend(["--dest".into(), cwd.join(dest).into_os_string()]);
     }
     argv.extend(args.recheck.then(|| OsString::from("--recheck")));
+    argv.extend(args.seed.then(|| OsString::from("--seed")));
+    if let Some(port) = args.port {
+        argv.extend(["--port".into(), port.to_string().into()]);
+    }
     argv
 }
 
@@ -306,6 +314,8 @@ mod tests {
             state_dir: None,
             log_file: None,
             recheck: true,
+            port: Some(0),
+            seed: true,
             headless: false,
             detach: true,
             origin: Default::default(),
@@ -327,7 +337,10 @@ mod tests {
                 "--headless",
                 "--dest",
                 "/work/.",
-                "--recheck"
+                "--recheck",
+                "--seed",
+                "--port",
+                "0"
             ]
             .map(OsString::from)
             .to_vec()

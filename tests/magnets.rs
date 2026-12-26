@@ -100,6 +100,7 @@ fn fixture_command(home: &Path, program: &str) -> Command {
         .env("HOME", home)
         .env("PATH", home)
         .env("TOKIO_WORKER_THREADS", "2")
+        .env("TESSERA_LISTEN_ADDRESS", "127.0.0.1")
         .kill_on_drop(true);
     command
 }
@@ -1189,4 +1190,151 @@ async fn detached_workers_send_private_tracker_credentials_without_exposing_them
         let log = fs::read_to_string(target.join(STATE_DIR).join("tessera.log")).unwrap();
         assert!(!log.contains(PASSKEY));
     }
+}
+
+fn dashboard(home: &Path, args: &[&str]) -> Option<Terminal> {
+    let script = "/usr/bin/script";
+    if !Path::new(script).is_file() || !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return None;
+    }
+    let quoted = std::iter::once(env!("CARGO_BIN_EXE_tessera"))
+        .chain(args.iter().copied())
+        .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let line = format!("/bin/stty cols 100 rows 30; exec {quoted}");
+    let mut command = fixture_command(home, script);
+    command.env("SHELL", "/bin/sh").env("TERM", "xterm");
+    if cfg!(target_os = "linux") {
+        command.args(["-q", "-e", "-c", &line, "/dev/null"]);
+    } else {
+        command.args(["-q", "/dev/null", "/bin/sh", "-c", &line]);
+    }
+    Some(Terminal::spawn(command))
+}
+
+async fn seedable(home: &Path, data: &Path) -> (Torrent, tokio::task::JoinHandle<()>) {
+    let torrent = Torrent::fixture();
+    let tracker = listener().await;
+    let url = format!("http://{}/announce", tracker.local_addr().unwrap());
+    let server = tokio::spawn(track(tracker, None));
+    fs::write(home.join("seed.torrent"), torrent.metainfo(&url)).unwrap();
+    fs::create_dir_all(data.join("payload")).unwrap();
+    fs::write(data.join("payload/a"), &PAYLOAD[..FILE_BOUNDARY]).unwrap();
+    fs::write(data.join("payload/b"), &PAYLOAD[FILE_BOUNDARY..]).unwrap();
+    (torrent, server)
+}
+
+struct StopOnDrop(PathBuf);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new(env!("CARGO_BIN_EXE_tessera"))
+            .args(["stop", "payload"])
+            .current_dir(&self.0)
+            .env_clear()
+            .env("HOME", &self.0)
+            .output();
+    }
+}
+
+const SEED: [&str; 7] = [
+    "download",
+    "seed.torrent",
+    "--dest",
+    ".",
+    "--recheck",
+    "--seed",
+    "--log-file=seed.log",
+];
+
+#[tokio::test]
+async fn escape_stops_a_foreground_seeder() {
+    let dir = tempdir();
+    let home = dir.path();
+    let (torrent, _tracker) = seedable(home, home).await;
+    let Some(mut terminal) = dashboard(home, &SEED) else {
+        return;
+    };
+    terminal.wait_for("seeding").await;
+
+    terminal.enter(b"\x1b").await;
+
+    let text = success(terminal.finish().await);
+    assert!(text.contains("Seeding stopped"), "{text}");
+    assert!(
+        !text.contains("Cancelled") && !text.contains("Partial"),
+        "{text}"
+    );
+    wait_for_worker(home, &torrent).await;
+    assert_eq!(records(home).await[0]["status"], "completed");
+}
+
+#[tokio::test]
+async fn an_attached_viewer_detaches_on_escape_and_stops_a_seeder_on_s() {
+    let dir = tempdir();
+    let home = dir.path();
+    let (torrent, _tracker) = seedable(home, home).await;
+    let attach = ["attach", "payload"];
+    if dashboard(home, &["--version"]).is_none() {
+        return;
+    }
+    let _guard = StopOnDrop(home.into());
+    run(cli(home).args(SEED).arg("--detach")).await;
+
+    let mut viewer = dashboard(home, &attach).unwrap();
+    viewer.wait_for("seeding").await;
+    viewer.enter(b"\x1b").await;
+    let text = success(viewer.finish().await);
+    let still_running = records(home).await[0]["seeding"] == true;
+    let mut viewer = dashboard(home, &attach).unwrap();
+    viewer.wait_for("seeding").await;
+    viewer.enter(b"s").await;
+    let stopped = success(viewer.finish().await);
+
+    assert!(text.contains("Detached; seeding continues"), "{text}");
+    assert!(still_running);
+    assert!(stopped.contains("Seeding stopped"), "{stopped}");
+    wait_for_worker(home, &torrent).await;
+    let record = records(home).await.remove(0);
+    assert_eq!(record["status"], "completed");
+    assert!(record.get("seeding").is_none(), "{record}");
+}
+
+#[tokio::test]
+async fn an_ssh_download_follows_a_seeder_and_leaves_it_running() {
+    let dir = tempdir();
+    let home = dir.path();
+    let remote = home.join("remote");
+    let (torrent, _tracker) = seedable(home, &remote).await;
+    symlink(env!("CARGO_BIN_EXE_tessera"), home.join("tessera")).unwrap();
+    executable(
+        &home.join("ssh"),
+        r#"
+while [ "$1" != nas ]; do
+  shift
+done
+shift
+export HOME="$HOME/remote"
+cd "$HOME" || exit 1
+exec /bin/sh -c "$*"
+"#,
+    );
+    let args = [&["--host", "nas"][..], &SEED[..6]].concat();
+    let _guard = StopOnDrop(remote.clone());
+    let Some(mut terminal) = dashboard(home, &args) else {
+        return;
+    };
+    terminal.wait_for("seeding").await;
+
+    terminal.enter(b"\x1b").await;
+
+    let text = success(terminal.finish().await);
+    let seeding = records(&remote).await[0]["seeding"] == true;
+    let stopped = run(cli(&remote).args(["stop", "payload"])).await;
+    wait_for_worker(&remote, &torrent).await;
+    assert!(text.contains("Seeding payload on nas"), "{text}");
+    assert!(text.contains("Detached; seeding continues"), "{text}");
+    assert!(seeding);
+    assert_eq!(stopped, "Seeding stopped\n");
 }

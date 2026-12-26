@@ -40,6 +40,12 @@ pub struct TorrentState {
     pub download_rate: Option<u64>,
     #[serde(default)]
     pub peers_live: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_rate: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seeding: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,6 +81,10 @@ impl StatePaths {
             resolution: named("resolve"),
             resolution_tmp: named("resolve.tmp"),
         }
+    }
+
+    pub fn recheck_marker(&self) -> PathBuf {
+        self.json.with_extension("recheck")
     }
 
     pub fn record_resolution(&self, state: &TorrentState) -> Result<(), String> {
@@ -176,13 +186,19 @@ pub fn acquire_lock(path: &Path) -> io::Result<File> {
 }
 
 pub fn now_rfc3339() -> String {
-    humantime::format_rfc3339_nanos(SystemTime::now()).to_string()
+    rfc3339(SystemTime::now())
+}
+
+pub fn rfc3339(time: SystemTime) -> String {
+    humantime::format_rfc3339_nanos(time).to_string()
 }
 
 #[derive(Default)]
 pub struct Live {
     pub download_rate: Option<u64>,
     pub peers_live: usize,
+    pub upload_rate: Option<u64>,
+    pub seeding: bool,
 }
 
 #[derive(Debug)]
@@ -217,6 +233,17 @@ impl StateRecorder {
         }
     }
 
+    pub fn require_recheck(&self) {
+        let marker = self.paths.recheck_marker();
+        if let Err(error) = File::create(&marker) {
+            tracing::warn!(%error, path = %marker.display(), "Cannot request a recheck");
+        }
+    }
+
+    pub fn explain_failure(&mut self, reason: &str) {
+        self.state.error = Some(reason.to_string());
+    }
+
     pub fn state(&self) -> &TorrentState {
         &self.state
     }
@@ -234,7 +261,7 @@ impl StateRecorder {
         now: Instant,
     ) -> Result<(), String> {
         if status == Status::Downloading {
-            if let Some(checkpoint) = self.checkpoint(have, live, now) {
+            if let Some(checkpoint) = self.checkpoint(have, status, live, now) {
                 checkpoint.save();
             }
             return Ok(());
@@ -248,12 +275,18 @@ impl StateRecorder {
         })
     }
 
-    pub fn checkpoint(&mut self, have: &Bitfield, live: Live, now: Instant) -> Option<Checkpoint> {
+    pub fn checkpoint(
+        &mut self,
+        have: &Bitfield,
+        status: Status,
+        live: Live,
+        now: Instant,
+    ) -> Option<Checkpoint> {
         let due = self
             .last_write
             .is_none_or(|last| now.duration_since(last) >= self.interval);
         due.then(|| {
-            self.snapshot(have, Status::Downloading, live, now);
+            self.snapshot(have, status, live, now);
             Checkpoint {
                 state: self.state.clone(),
                 paths: self.paths.clone(),
@@ -261,8 +294,13 @@ impl StateRecorder {
         })
     }
 
-    pub fn record_startup(&mut self, have: &Bitfield, status: Status) -> Result<(), String> {
-        self.write(have, status, Live::default(), Instant::now())
+    pub fn record_startup(
+        &mut self,
+        have: &Bitfield,
+        status: Status,
+        live: Live,
+    ) -> Result<(), String> {
+        self.write(have, status, live, Instant::now())
             .map_err(|error| {
                 format!(
                     "cannot save initial state {}: {error}",
@@ -287,8 +325,16 @@ impl StateRecorder {
         self.state.have = have.to_hex();
         self.state.status = status;
         self.state.updated_at = now_rfc3339();
+        self.state.verified_at = (status == Status::Completed).then(|| {
+            self.state
+                .verified_at
+                .take()
+                .unwrap_or_else(|| self.state.updated_at.clone())
+        });
         self.state.download_rate = live.download_rate;
         self.state.peers_live = Some(live.peers_live);
+        self.state.upload_rate = live.upload_rate;
+        self.state.seeding = live.seeding;
         self.state.pid = Some(std::process::id());
     }
 }
@@ -329,6 +375,7 @@ mod tests {
                 Live {
                     download_rate: Some(4096),
                     peers_live: 2,
+                    ..Live::default()
                 },
                 start + Duration::from_secs(2),
             )
@@ -339,6 +386,35 @@ mod tests {
         assert_eq!(state.pid, Some(std::process::id()));
         assert_eq!(state.download_rate, Some(4096));
         assert_eq!(state.peers_live, Some(2));
+    }
+
+    #[test]
+    fn the_verification_time_is_set_once_and_dropped_with_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path(), "ab01");
+        let path = paths.json.clone();
+        let mut recorder = StateRecorder::new(sample(), paths, STATE_WRITE_INTERVAL);
+        let have = Bitfield::new(12);
+        let mut saved = |status| {
+            recorder
+                .record(&have, status, Live::default(), Instant::now())
+                .unwrap();
+            fs::read_to_string(&path).unwrap()
+        };
+        let verified_at = |json: &str| {
+            serde_json::from_str::<TorrentState>(json)
+                .unwrap()
+                .verified_at
+        };
+
+        let first = verified_at(&saved(Status::Completed));
+        std::thread::sleep(Duration::from_millis(2));
+        let again = verified_at(&saved(Status::Completed));
+        let failed = saved(Status::Failed);
+
+        assert!(first.is_some());
+        assert_eq!(again, first);
+        assert!(!failed.contains("verified_at"), "{failed}");
     }
 
     #[test]
@@ -387,12 +463,19 @@ mod tests {
         let mut have = Bitfield::new(12);
         let start = Instant::now();
 
-        let checkpoint = recorder.checkpoint(&have, Live::default(), start).unwrap();
+        let checkpoint = recorder
+            .checkpoint(&have, Status::Downloading, Live::default(), start)
+            .unwrap();
         have.set_downloaded(1);
         assert!(!json.exists());
         assert!(
             recorder
-                .checkpoint(&have, Live::default(), start + Duration::from_secs(1))
+                .checkpoint(
+                    &have,
+                    Status::Downloading,
+                    Live::default(),
+                    start + Duration::from_secs(1)
+                )
                 .is_none()
         );
 
@@ -414,9 +497,12 @@ mod tests {
             updated_at: "2026-01-01T00:00:00Z".to_string(),
             download_rate: None,
             peers_live: None,
+            upload_rate: None,
+            seeding: false,
             pid: None,
             output_id: None,
             error: None,
+            verified_at: None,
         }
     }
 
@@ -449,6 +535,43 @@ mod tests {
         let paths = StatePaths::new(dir.path(), "ab01");
         save_atomic(&live, &paths).unwrap();
         assert_eq!(load(&paths.json).unwrap(), Some(live));
+    }
+
+    #[test]
+    fn seeding_fields_are_written_only_while_seeding() {
+        let quiet = serde_json::to_string(&sample()).unwrap();
+        let seeding = serde_json::to_string(&TorrentState {
+            seeding: true,
+            upload_rate: Some(7),
+            ..sample()
+        })
+        .unwrap();
+
+        assert!(!quiet.contains("seeding") && !quiet.contains("upload_rate"));
+        assert!(seeding.contains(r#""upload_rate":7,"seeding":true"#));
+    }
+
+    #[test]
+    fn a_heartbeat_keeps_the_status_it_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path(), "ab01");
+        let json = paths.json.clone();
+        let mut recorder = StateRecorder::new(sample(), paths, STATE_WRITE_INTERVAL);
+        let live = Live {
+            seeding: true,
+            upload_rate: Some(9),
+            ..Live::default()
+        };
+
+        recorder
+            .checkpoint(&Bitfield::new(12), Status::Completed, live, Instant::now())
+            .unwrap()
+            .save();
+
+        let state = load(&json).unwrap().unwrap();
+        assert_eq!(state.status, Status::Completed);
+        assert!(state.seeding);
+        assert_eq!(state.upload_rate, Some(9));
     }
 
     #[test]

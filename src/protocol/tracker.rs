@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use reqwest::Url;
+use reqwest::{StatusCode, Url};
 
 use super::{
     bencode::{Bencode, BencodeState, BencodedDictionary},
@@ -59,6 +59,13 @@ impl Transfer {
             uploaded: 0,
             downloaded: 0,
             left,
+        }
+    }
+
+    pub const fn after_uploading(self, length: u64) -> Self {
+        Self {
+            uploaded: self.uploaded.saturating_add(length),
+            ..self
         }
     }
 
@@ -206,6 +213,23 @@ pub enum TrackerError {
 }
 
 impl TrackerError {
+    pub(super) fn is_transient_status(status: StatusCode) -> bool {
+        status.is_server_error()
+            || matches!(
+                status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+            )
+    }
+
+    pub(super) fn from_status(status: StatusCode) -> Self {
+        let reason = format!("HTTP {status}");
+        if Self::is_transient_status(status) {
+            Self::Unreachable(reason)
+        } else {
+            Self::Refused(reason)
+        }
+    }
+
     pub fn describe(self, url: &Url) -> String {
         let host = url.host_str().unwrap_or_default();
         let port = url
@@ -281,7 +305,13 @@ impl TrackerRequest {
         }
     }
 
-    pub async fn announce_terminal(self, url: &Url, event: Event, transfer: Transfer) {
+    pub async fn announce_event(
+        self,
+        url: &Url,
+        event: Event,
+        transfer: Transfer,
+        limit: Duration,
+    ) -> bool {
         let request = self.with_transfer(transfer).with_event(event);
         tracing::info!(
             event = event.as_str(),
@@ -289,7 +319,9 @@ impl TrackerRequest {
             left = transfer.left,
             "Sending tracker announce"
         );
-        let _ = tokio::time::timeout(Duration::from_secs(2), request.fetch_peer_info(url)).await;
+        let answer = tokio::time::timeout(limit, request.fetch_peer_info(url)).await;
+
+        matches!(answer, Ok(Ok(_)))
     }
 
     pub(super) fn announce_url(&self, url: &Url) -> String {
@@ -317,7 +349,11 @@ impl TrackerRequest {
             return udp::announce(self, url).await;
         }
 
-        Self::read_http_response(reqwest::get(self.announce_url(url)).await?).await
+        let response = reqwest::get(self.announce_url(url)).await?;
+        if TrackerError::is_transient_status(response.status()) {
+            return Err(TrackerError::from_status(response.status()));
+        }
+        Self::read_http_response(response).await
     }
 
     pub(super) async fn fetch_udp_from(
@@ -380,6 +416,47 @@ mod tests {
 
     fn endpoint() -> Url {
         Url::parse("http://t/announce").unwrap()
+    }
+
+    async fn announce_answered_with(status: &str) -> Result<PeerInfo, TrackerError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = "d14:failure reason6:bannede";
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert_ne!(stream.read(&mut request).await.unwrap(), 0);
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let url = Url::parse(&format!("http://{address}/announce")).unwrap();
+        let result = request().fetch_peer_info(&url).await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn a_busy_tracker_is_unreachable_even_when_it_gives_a_failure_reason() {
+        for status in [
+            "503 Service Unavailable",
+            "408 Request Timeout",
+            "429 Too Many Requests",
+        ] {
+            let result = announce_answered_with(status).await;
+            assert!(
+                matches!(result, Err(TrackerError::Unreachable(_))),
+                "{status}: {result:?}"
+            );
+        }
+
+        let refused = announce_answered_with("403 Forbidden").await;
+        assert!(
+            matches!(&refused, Err(TrackerError::Refused(reason)) if reason == "banned"),
+            "{refused:?}"
+        );
     }
 
     async fn read_http_response(reply: Vec<u8>) -> Result<PeerInfo, TrackerError> {

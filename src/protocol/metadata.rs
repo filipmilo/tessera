@@ -38,7 +38,6 @@ const METADATA_BUFFER_BUDGET: usize = 64 * 1024 * 1024;
 const TRACKER_CONCURRENCY: usize = 4;
 const REQUEST_WINDOW: usize = 4;
 const UNKNOWN_BYTES_LEFT: u64 = 1;
-const ANNOUNCE_PORT: u16 = 6881;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PeerAttempt {
@@ -54,11 +53,12 @@ struct Progress {
 
 pub(super) async fn fetch(
     magnet: &Magnet,
+    port: u16,
     progress: impl Fn(usize, usize),
 ) -> Result<Vec<u8>, String> {
     time::timeout(
         RESOLUTION_TIMEOUT,
-        discover_and_fetch(magnet, progress, announce, connect_peer),
+        discover_and_fetch(magnet, port, progress, announce, connect_peer),
     )
     .await
     .map_err(|_| "magnet metadata resolution timed out after 120 seconds")?
@@ -66,6 +66,7 @@ pub(super) async fn fetch(
 
 async fn discover_and_fetch<Announcement, Connection, Stream>(
     magnet: &Magnet,
+    port: u16,
     progress: impl Fn(usize, usize),
     announce: impl Fn(TrackerRequest, Url) -> Announcement,
     connect: impl Fn(SocketAddr) -> Connection,
@@ -89,7 +90,7 @@ where
 
     let info_hash = magnet.info_hash;
     let peer_id = format!("-RS0001-{}", nanoid!(12));
-    let request = TrackerRequest::from(info_hash, peer_id.clone(), ANNOUNCE_PORT)
+    let request = TrackerRequest::from(info_hash, peer_id.clone(), port)
         .with_transfer(Transfer::starting(UNKNOWN_BYTES_LEFT))
         .with_event(Event::Started);
     let peer_id: [u8; 20] = peer_id.into_bytes().try_into().expect("20-byte peer ID");
@@ -508,6 +509,7 @@ mod tests {
             RESOLUTION_TIMEOUT,
             discover_and_fetch(
                 &magnet,
+                6881,
                 |_, _| {},
                 |_, url| async move {
                     let ports = if url.host_str() == Some("first.example") {
@@ -568,6 +570,7 @@ mod tests {
 
         let result = discover_and_fetch(
             &magnet,
+            6881,
             |_, _| {},
             |request, url| {
                 let _ = seen.send(request.announce_url(&url));
