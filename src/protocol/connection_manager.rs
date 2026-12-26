@@ -143,6 +143,21 @@ fn widened_gap(gap: Duration, interval: Duration) -> Duration {
     gap.saturating_mul(2).min(interval.max(MIN_ANNOUNCE_GAP))
 }
 
+#[derive(Clone, Copy)]
+enum AnnounceTrigger {
+    PeerShortage,
+    TrackerInterval,
+}
+
+impl AnnounceTrigger {
+    fn gap_after_nobody_new(self, gap: Duration, interval: Duration) -> Duration {
+        match self {
+            Self::PeerShortage => widened_gap(gap, interval),
+            Self::TrackerInterval => MIN_ANNOUNCE_GAP,
+        }
+    }
+}
+
 pub enum ManagerMessage {
     Announced(Vec<Peer>),
     AnnounceFailed {
@@ -407,14 +422,14 @@ impl ConnectionManager {
         let mut gap = MIN_ANNOUNCE_GAP;
 
         loop {
-            tokio::select! {
-                _ = time::sleep(interval) => {}
-                woken = wake.recv() => {
-                    if woken.is_none() {
-                        return;
-                    }
-                }
-            }
+            let trigger = tokio::select! {
+                biased;
+                woken = wake.recv() => match woken {
+                    Some(()) => AnnounceTrigger::PeerShortage,
+                    None => return,
+                },
+                _ = time::sleep(interval) => AnnounceTrigger::TrackerInterval,
+            };
 
             time::sleep(gap.saturating_sub(announced_at.elapsed())).await;
             let started_at = time::Instant::now();
@@ -426,7 +441,7 @@ impl ConnectionManager {
                     interval = Duration::from_secs(info.interval);
                     let current = info.peers.iter().copied().collect::<HashSet<_>>();
                     gap = if current.is_subset(&listed) {
-                        widened_gap(gap, interval)
+                        trigger.gap_after_nobody_new(gap, interval)
                     } else {
                         MIN_ANNOUNCE_GAP
                     };
@@ -435,7 +450,7 @@ impl ConnectionManager {
                 }
                 Err(failure) => {
                     announced_at = started_at;
-                    gap = widened_gap(gap, interval);
+                    gap = trigger.gap_after_nobody_new(gap, interval);
                     tracing::info!(
                         definitive = failure.is_definitive,
                         "Re-announce failed: {}",
@@ -1484,49 +1499,143 @@ mod tests {
         Peer::from(std::net::SocketAddr::from(([192, 0, 2, 1], port)))
     }
 
+    struct AnnounceLoop {
+        wake: mpsc::Sender<()>,
+        calls: mpsc::UnboundedReceiver<time::Instant>,
+        previous: time::Instant,
+        _tasks: JoinSet<()>,
+    }
+
+    impl AnnounceLoop {
+        fn start(
+            interval: u64,
+            response_time: Duration,
+            listed: &[Peer],
+            reply: impl Fn(usize) -> Result<Vec<Peer>, String> + Send + Sync + 'static,
+        ) -> Self {
+            let (wake, wake_rx) = mpsc::channel(1);
+            let (tx, mut discoveries) = mpsc::channel(1);
+            let (transfer_tx, transfer) = watch::channel(Transfer::starting(1));
+            let (called, calls) = mpsc::unbounded_channel();
+            let answered = AtomicUsize::new(0);
+            let announce = async move |_| {
+                let _ = called.send(time::Instant::now());
+                time::sleep(response_time).await;
+                reply(answered.fetch_add(1, Ordering::Relaxed))
+                    .map(|peers| PeerInfo { interval, peers })
+                    .map_err(|reason| AnnounceFailure {
+                        reason,
+                        is_definitive: false,
+                    })
+            };
+            let mut tasks = JoinSet::new();
+            tasks.spawn(ConnectionManager::replenish(
+                announce,
+                transfer,
+                Duration::from_secs(interval),
+                wake_rx,
+                tx,
+                listed.iter().copied().collect(),
+            ));
+            tasks.spawn(async move {
+                while discoveries.recv().await.is_some() {}
+                drop(transfer_tx);
+            });
+
+            Self {
+                wake,
+                calls,
+                previous: time::Instant::now(),
+                _tasks: tasks,
+            }
+        }
+
+        async fn next_gap(&mut self) -> u64 {
+            let at = self.calls.recv().await.unwrap();
+            let gap = (at - self.previous).as_secs();
+            self.previous = at;
+            gap
+        }
+
+        async fn early_gap(&mut self) -> u64 {
+            self.wake.send(()).await.unwrap();
+            self.next_gap().await
+        }
+    }
+
     async fn announce_gaps(
         interval: u64,
         count: usize,
         listed: &[Peer],
         reply: impl Fn(usize) -> Result<Vec<Peer>, String> + Send + Sync + 'static,
     ) -> Vec<u64> {
-        let (wake_tx, wake_rx) = mpsc::channel(1);
-        let (tx, mut discoveries) = mpsc::channel(1);
-        let (_transfer_tx, transfer) = watch::channel(Transfer::starting(1));
-        let (called, mut calls) = mpsc::unbounded_channel();
-        let answered = AtomicUsize::new(0);
-        let announce = async move |_| {
-            let _ = called.send(time::Instant::now());
-            reply(answered.fetch_add(1, Ordering::Relaxed))
-                .map(|peers| PeerInfo { interval, peers })
-                .map_err(|reason| AnnounceFailure {
-                    reason,
-                    is_definitive: false,
-                })
-        };
-        let mut previous = time::Instant::now();
-        let replenisher = tokio::spawn(ConnectionManager::replenish(
-            announce,
-            transfer,
-            Duration::from_secs(interval),
-            wake_rx,
-            tx,
-            listed.iter().copied().collect(),
-        ));
-        let waker = tokio::spawn(async move { while wake_tx.send(()).await.is_ok() {} });
-        let drain = tokio::spawn(async move { while discoveries.recv().await.is_some() {} });
+        let mut announces = AnnounceLoop::start(interval, Duration::ZERO, listed, reply);
         let mut gaps = Vec::new();
 
         while gaps.len() < count {
-            let at = calls.recv().await.unwrap();
-            gaps.push((at - previous).as_secs());
-            previous = at;
+            gaps.push(announces.early_gap().await);
         }
 
-        replenisher.abort();
-        waker.abort();
-        drain.abort();
         gaps
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn regular_announces_that_list_nobody_new_do_not_delay_a_later_early_one() {
+        let mut announces = AnnounceLoop::start(1800, Duration::ZERO, &[], |_| Ok(Vec::new()));
+
+        for _ in 0..5 {
+            assert_eq!(announces.next_gap().await, 1800);
+        }
+
+        assert_eq!(announces.early_gap().await, 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_regular_announces_do_not_delay_a_later_early_one() {
+        let mut announces =
+            AnnounceLoop::start(1800, Duration::ZERO, &[], |_| Err("unreachable".into()));
+
+        for _ in 0..5 {
+            assert_eq!(announces.next_gap().await, 1800);
+        }
+
+        assert_eq!(announces.early_gap().await, 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_regular_announce_forgets_the_gap_that_earlier_early_ones_widened() {
+        let mut announces = AnnounceLoop::start(1800, Duration::ZERO, &[], |_| Ok(Vec::new()));
+
+        assert_eq!(announces.early_gap().await, 60);
+        assert_eq!(announces.early_gap().await, 120);
+        assert_eq!(announces.early_gap().await, 240);
+        assert_eq!(announces.next_gap().await, 1800);
+        assert_eq!(announces.early_gap().await, 60);
+        assert_eq!(announces.early_gap().await, 120);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_during_a_regular_announce_waits_the_shortest_gap_after_it() {
+        let response_time = Duration::from_secs(45);
+        let mut announces = AnnounceLoop::start(1800, response_time, &[], |_| Ok(Vec::new()));
+
+        assert_eq!(announces.next_gap().await, 1800);
+        time::sleep(response_time / 2).await;
+
+        assert_eq!(announces.early_gap().await, 45 + 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waiting_when_a_regular_announce_falls_due_counts_as_early() {
+        for _ in 0..16 {
+            let mut announces = AnnounceLoop::start(1800, Duration::ZERO, &[], |_| Ok(Vec::new()));
+
+            time::sleep(Duration::from_secs(1800)).await;
+            announces.wake.try_send(()).unwrap();
+
+            assert_eq!(announces.next_gap().await, 1800);
+            assert_eq!(announces.early_gap().await, 120);
+        }
     }
 
     #[tokio::test(start_paused = true)]
