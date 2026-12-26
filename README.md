@@ -389,7 +389,7 @@ Tessera keeps up to 50 peers connected or connecting and remembers up to 200 add
 
 When all 50 slots are taken and another address is ready to be dialled, Tessera disconnects a peer that has given it nothing to fetch for three minutes. This covers peers that keep it choked and peers with no piece it needs. It starts with the longest unhelpful peer and rotates out the next one only when no dial is in progress.
 
-While fewer than 20 peers are connected, Tessera asks the tracker for more before the next regular announce. These requests are at least 60 seconds apart. The gap doubles towards the tracker's own interval while requests fail or list no new address, and drops back to 60 seconds when a new one appears.
+While fewer than 20 peers are connected, Tessera asks the tracker for more before the next regular announce. These requests are at least 60 seconds apart. The gap doubles towards the tracker's own interval while requests fail or list no new address. It drops back to 60 seconds when a new address appears, or after a regular announce, which only happens once a full interval passes without a request.
 
 HTTP trackers can return IPv4 and IPv6 peers in compact or dictionary form. Entries that give a host name instead of an IP address are skipped.
 
