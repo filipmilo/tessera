@@ -9,7 +9,7 @@ use tokio::task::JoinSet;
 
 use super::{
     constants::TRACKER_TIMEOUT,
-    tracker::{Event, PeerInfo, TrackerError, TrackerRequest, tracker_url},
+    tracker::{Event, PeerInfo, TrackerError, TrackerRequest, Transfer, tracker_url},
 };
 
 #[derive(Debug)]
@@ -71,12 +71,13 @@ impl TrackerTiers {
         }
     }
 
-    async fn announce_to(&self, url: &Url) -> Result<PeerInfo, String> {
+    async fn announce_to(&self, url: &Url, transfer: Transfer) -> Result<PeerInfo, String> {
         let is_joining = self.roster().joined.insert(url.clone());
+        let current = self.request.with_transfer(transfer);
         let request = if is_joining {
-            self.request.with_event(Event::Started)
+            current.with_event(Event::Started)
         } else {
-            self.request.clone()
+            current
         };
 
         let result = tokio::time::timeout(TRACKER_TIMEOUT, request.fetch_peer_info(url))
@@ -91,13 +92,13 @@ impl TrackerTiers {
         result
     }
 
-    pub async fn announce(&self) -> Result<PeerInfo, String> {
+    pub async fn announce(&self, transfer: Transfer) -> Result<PeerInfo, String> {
         let candidates = self.roster().tiers.concat();
         let mut reasons = Vec::new();
         let mut empty_response: Option<PeerInfo> = None;
 
         for url in candidates {
-            match self.announce_to(&url).await {
+            match self.announce_to(&url, transfer).await {
                 Ok(peer_info) if self.prefer_peers && peer_info.peers.is_empty() => {
                     if empty_response
                         .as_ref()
@@ -129,7 +130,7 @@ impl TrackerTiers {
         })
     }
 
-    pub async fn announce_terminal(&self, event: Event, downloaded: u64, left: u64) {
+    pub async fn announce_terminal(&self, event: Event, transfer: Transfer) {
         let mut announces: JoinSet<()> = self
             .roster()
             .joined
@@ -137,11 +138,7 @@ impl TrackerTiers {
             .cloned()
             .map(|url| {
                 let request = self.request.clone();
-                async move {
-                    request
-                        .announce_terminal(&url, event, downloaded, left)
-                        .await
-                }
+                async move { request.announce_terminal(&url, event, transfer).await }
             })
             .collect();
 
@@ -161,8 +158,24 @@ mod tests {
     const ACCEPTED: &str = "d8:intervali1800e5:peers6:\x7f\x00\x00\x01\x1a\x0ae";
     const EMPTY: &str = "d8:intervali1800e5:peers0:e";
     const REFUSED: &str = "d14:failure reason6:bannede";
-    const PEERS_AS_DICTIONARIES: &str = "d8:intervali1800e5:peerslee";
+    const NO_USABLE_DICTIONARY: &str = "d8:intervali1800e5:peersld2:ip9:localhost4:porti6881eeee";
+    const DICTIONARIES: &str = "d8:intervali1800e5:peersld2:ip9:127.0.0.17:peer id3:abc4:porti6881eed2:ip3:::14:porti6881eeee";
     const UDP_PEERS: &[u8] = b"\0\0\x07\x08\0\0\0\x01\0\0\0\x02\x7f\0\0\x01\x1a\xe1";
+
+    const FRESH: Transfer = Transfer::starting(8);
+    const PROGRESSED: Transfer = Transfer {
+        uploaded: 2,
+        downloaded: 5,
+        left: 3,
+    };
+
+    fn figures(downloaded: u64, left: u64) -> Transfer {
+        Transfer {
+            downloaded,
+            left,
+            ..FRESH
+        }
+    }
 
     async fn answer_udp(socket: &UdpSocket, action: u32, body: &[u8]) -> Vec<u8> {
         let mut buffer = [0; 1024];
@@ -245,7 +258,7 @@ mod tests {
 
     fn tiers(tiers: Vec<Vec<&str>>) -> TrackerTiers {
         TrackerTiers::new(
-            TrackerRequest::from([0xab; 20], "-RS0001-123456789012".into(), 6881, 8),
+            TrackerRequest::from([0xab; 20], "-RS0001-123456789012".into(), 6881),
             tiers
                 .into_iter()
                 .map(|tier| tier.into_iter().map(String::from).collect())
@@ -260,7 +273,7 @@ mod tests {
         let trackers = tiers(vec![vec!["http://127.0.0.1:1/announce"], vec![&url]]);
         let server = tokio::spawn(async move { answer_udp(&socket, 1, UDP_PEERS).await });
 
-        let info = trackers.announce().await.unwrap();
+        let info = trackers.announce(FRESH).await.unwrap();
         assert_eq!(info.interval, 1800);
         assert_eq!(info.peers.len(), 1);
         assert_eq!(info.peers[0].address(), "127.0.0.1:6881");
@@ -292,9 +305,11 @@ mod tests {
                 (first, next, last)
             });
 
-            trackers.announce().await.unwrap();
-            trackers.announce().await.unwrap();
-            trackers.announce_terminal(event, downloaded, left).await;
+            trackers.announce(FRESH).await.unwrap();
+            trackers.announce(FRESH).await.unwrap();
+            trackers
+                .announce_terminal(event, figures(downloaded, left))
+                .await;
             let (first, next, last) = tokio::time::timeout(Duration::from_secs(2), server)
                 .await
                 .unwrap()
@@ -318,7 +333,7 @@ mod tests {
             let trackers = tiers(vec![vec![&url], vec![&backup.url]]);
             let server = tokio::spawn(async move { answer_udp(&socket, action, body).await });
 
-            trackers.announce().await.unwrap();
+            trackers.announce(FRESH).await.unwrap();
             tokio::time::timeout(Duration::from_secs(2), server)
                 .await
                 .unwrap()
@@ -337,7 +352,7 @@ mod tests {
         let trackers = tiers(vec![vec![&url]]);
         let server = tokio::spawn(async move { answer_udp(&socket, 3, b"denied").await });
 
-        let error = trackers.announce().await.unwrap_err();
+        let error = trackers.announce(FRESH).await.unwrap_err();
         assert!(error.contains("denied"), "{error}");
         assert!(!error.contains("secret"), "{error}");
         assert!(trackers.roster().joined.is_empty());
@@ -349,7 +364,7 @@ mod tests {
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = silent.local_addr().unwrap();
         let url = format!("udp://{address}/secret/announce");
-        let error = tiers(vec![vec![&url]]).announce().await.unwrap_err();
+        let error = tiers(vec![vec![&url]]).announce(FRESH).await.unwrap_err();
 
         assert!(error.contains("timed out"), "{error}");
         assert!(error.contains(&address.to_string()), "{error}");
@@ -359,7 +374,7 @@ mod tests {
     #[tokio::test]
     async fn connection_errors_include_the_endpoint_and_cause_without_secrets() {
         let url = "http://user:password@127.0.0.1:1/private-key/announce?passkey=secret";
-        let error = tiers(vec![vec![url]]).announce().await.unwrap_err();
+        let error = tiers(vec![vec![url]]).announce(FRESH).await.unwrap_err();
 
         assert!(error.contains("127.0.0.1:1"), "{error}");
         assert!(error.to_lowercase().contains("refused"), "{error}");
@@ -381,7 +396,7 @@ mod tests {
         let accepting = FakeTracker::start(ACCEPTED).await;
         let trackers = tiers(vec![vec![&refusing.url], vec![&accepting.url]]);
 
-        assert_eq!(trackers.announce().await.unwrap().peers.len(), 1);
+        assert_eq!(trackers.announce(FRESH).await.unwrap().peers.len(), 1);
         assert_eq!(refusing.events(), [event("started")]);
         assert_eq!(accepting.events(), [event("started")]);
     }
@@ -389,7 +404,7 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_peer_list_falls_through_to_the_next_tier() {
         for body in [
-            PEERS_AS_DICTIONARIES,
+            NO_USABLE_DICTIONARY,
             "d8:intervali1800e5:peers1:xe",
             "d8:intervali1800e5:peers7:\x7f\x00\x00\x01\x1a\x0axe",
         ] {
@@ -398,7 +413,7 @@ mod tests {
             let trackers = tiers(vec![vec![&malformed.url], vec![&accepting.url]]);
 
             assert_eq!(
-                trackers.announce().await.unwrap().peers.len(),
+                trackers.announce(FRESH).await.unwrap().peers.len(),
                 1,
                 "{body:?}"
             );
@@ -407,12 +422,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dictionary_peer_list_is_accepted() {
+        let tracker = FakeTracker::start(DICTIONARIES).await;
+
+        let peers = tiers(vec![vec![&tracker.url]])
+            .announce(FRESH)
+            .await
+            .unwrap()
+            .peers;
+
+        assert_eq!(
+            peers.iter().map(|peer| peer.address()).collect::<Vec<_>>(),
+            ["127.0.0.1:6881", "[::1]:6881"]
+        );
+    }
+
+    #[tokio::test]
     async fn an_empty_compact_peer_list_is_a_success() {
         let primary = FakeTracker::start(EMPTY).await;
         let backup = FakeTracker::start(ACCEPTED).await;
         let trackers = tiers(vec![vec![&primary.url], vec![&backup.url]]);
 
-        assert!(trackers.announce().await.unwrap().peers.is_empty());
+        assert!(trackers.announce(FRESH).await.unwrap().peers.is_empty());
         assert!(backup.events().is_empty());
     }
 
@@ -425,13 +456,15 @@ mod tests {
             ..tiers(vec![vec![&primary.url], vec![&backup.url]])
         };
 
-        let response = trackers.announce().await.unwrap();
+        let response = trackers.announce(FRESH).await.unwrap();
         assert!(response.peers.is_empty());
         assert_eq!(response.interval, 300);
 
         backup.reply_with(ACCEPTED);
-        assert_eq!(trackers.announce().await.unwrap().peers.len(), 1);
-        trackers.announce_terminal(Event::Completed, 8, 0).await;
+        assert_eq!(trackers.announce(FRESH).await.unwrap().peers.len(), 1);
+        trackers
+            .announce_terminal(Event::Completed, figures(8, 0))
+            .await;
 
         for tracker in [primary, backup] {
             assert_eq!(
@@ -447,7 +480,7 @@ mod tests {
         let backup = FakeTracker::start(ACCEPTED).await;
         let trackers = tiers(vec![vec![&primary.url], vec![&backup.url]]);
 
-        trackers.announce().await.unwrap();
+        trackers.announce(FRESH).await.unwrap();
 
         assert!(backup.events().is_empty());
     }
@@ -462,7 +495,7 @@ mod tests {
         let working = Url::parse(&accepting.url).unwrap();
         trackers.roster().tiers[0] = vec![first.clone(), second.clone(), working.clone()];
 
-        trackers.announce().await.unwrap();
+        trackers.announce(FRESH).await.unwrap();
 
         assert_eq!(
             trackers.roster().tiers,
@@ -479,10 +512,10 @@ mod tests {
         let backup = FakeTracker::start(ACCEPTED).await;
         let trackers = tiers(vec![vec![&primary.url], vec![&backup.url]]);
 
-        trackers.announce().await.unwrap();
+        trackers.announce(FRESH).await.unwrap();
         primary.reply_with(REFUSED);
-        trackers.announce().await.unwrap();
-        trackers.announce().await.unwrap();
+        trackers.announce(FRESH).await.unwrap();
+        trackers.announce(FRESH).await.unwrap();
 
         assert_eq!(primary.events(), [event("started"), None, None]);
         assert_eq!(backup.events(), [event("started"), None]);
@@ -494,8 +527,10 @@ mod tests {
         let accepting = FakeTracker::start(ACCEPTED).await;
         let trackers = tiers(vec![vec![&refusing.url], vec![&accepting.url]]);
 
-        trackers.announce().await.unwrap();
-        trackers.announce_terminal(Event::Completed, 8, 0).await;
+        trackers.announce(FRESH).await.unwrap();
+        trackers
+            .announce_terminal(Event::Completed, figures(8, 0))
+            .await;
 
         assert_eq!(refusing.events(), [event("started")]);
         assert_eq!(accepting.events(), [event("started"), event("completed")]);
@@ -508,11 +543,11 @@ mod tests {
         let trackers = tiers(vec![vec![&url]]);
 
         tokio::select! {
-            _ = trackers.announce() => panic!("the silent tracker answered"),
+            _ = trackers.announce(FRESH) => panic!("the silent tracker answered"),
             accepted = silent.accept() => drop(accepted.unwrap()),
         }
 
-        let (_, request) = tokio::join!(trackers.announce_terminal(Event::Stopped, 0, 8), async {
+        let (_, request) = tokio::join!(trackers.announce_terminal(Event::Stopped, FRESH), async {
             let (mut stream, _) = silent.accept().await.unwrap();
             let mut buffer = [0; 4096];
             let length = stream.read(&mut buffer).await.unwrap();
@@ -527,7 +562,7 @@ mod tests {
         let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/announce", silent.local_addr().unwrap());
 
-        let error = tiers(vec![vec![&url]]).announce().await.unwrap_err();
+        let error = tiers(vec![vec![&url]]).announce(FRESH).await.unwrap_err();
 
         assert!(error.contains("timed out"), "{error}");
     }
@@ -541,7 +576,7 @@ mod tests {
             vec!["http://127.0.0.1:1/announce"],
         ]);
 
-        let error = trackers.announce().await.unwrap_err();
+        let error = trackers.announce(FRESH).await.unwrap_err();
 
         assert_eq!(error.matches("banned").count(), 1, "{error}");
         assert!(error.contains("could not reach the tracker"), "{error}");
@@ -550,10 +585,48 @@ mod tests {
     #[tokio::test]
     async fn a_torrent_with_only_unsupported_trackers_names_the_problem() {
         let error = tiers(vec![vec!["ws://tracker:80/announce"]])
-            .announce()
+            .announce(FRESH)
             .await
             .unwrap_err();
 
         assert!(error.contains("no supported tracker"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_later_http_announce_carries_the_figures_it_is_given() {
+        let tracker = FakeTracker::start(ACCEPTED).await;
+        let trackers = tiers(vec![vec![&tracker.url]]);
+
+        trackers.announce(FRESH).await.unwrap();
+        trackers.announce(PROGRESSED).await.unwrap();
+
+        let requests = tracker.requests.lock().unwrap();
+        assert!(
+            requests[0].contains("&uploaded=0&downloaded=0&left=8&"),
+            "{requests:?}"
+        );
+        assert!(
+            requests[1].contains("&uploaded=2&downloaded=5&left=3&"),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_udp_announce_carries_the_figures_it_is_given() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("udp://{}", socket.local_addr().unwrap());
+        let trackers = tiers(vec![vec![&url]]);
+        let server = tokio::spawn(async move {
+            answer_udp(&socket, 1, UDP_PEERS).await;
+            answer_udp(&socket, 1, UDP_PEERS).await
+        });
+
+        trackers.announce(FRESH).await.unwrap();
+        trackers.announce(PROGRESSED).await.unwrap();
+
+        let next = server.await.unwrap();
+        assert_eq!(&next[56..64], &5_u64.to_be_bytes());
+        assert_eq!(&next[64..72], &3_u64.to_be_bytes());
+        assert_eq!(&next[72..80], &2_u64.to_be_bytes());
     }
 }

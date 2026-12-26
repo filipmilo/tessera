@@ -383,7 +383,15 @@ Keep both writable mounts to resume across container runs. The state mount also 
 
 The client is leech-only. It connects to peers to download and has no incoming peer listener or upload support.
 
-Tessera tries trackers in tier order. If a tracker fails or takes more than 15 seconds to respond, Tessera tries the next one. UDP tracker URLs need an explicit port. UDP announces go directly to the tracker, so an HTTP proxy does not carry them.
+Tessera tries trackers in tier order. If a tracker fails or takes more than 15 seconds to respond, Tessera tries the next one. UDP tracker URLs need an explicit port. UDP announces go directly to the tracker, so an HTTP proxy does not carry them. Every download announce reports the bytes verified in this session and the bytes left.
+
+Tessera keeps up to 50 peers connected or connecting and remembers up to 200 addresses per download. It redials a peer that fails or disconnects after 15 seconds, doubling the wait after each further failure up to five minutes. A verified piece from that peer resets the wait. A peer that sends nothing for 150 seconds, or leaves a requested block outstanding for 90 seconds without progress, is disconnected. One that keeps sending other messages in the meantime may be given 30 seconds longer. A peer that sends three pieces that fail verification is banned until Tessera exits.
+
+When all 50 slots are taken and another address is ready to be dialled, Tessera disconnects a peer that has given it nothing to fetch for three minutes. This covers peers that keep it choked and peers with no piece it needs. It starts with the longest unhelpful peer and rotates out the next one only when no dial is in progress.
+
+While fewer than 20 peers are connected, Tessera asks the tracker for more before the next regular announce. These requests are at least 60 seconds apart. The gap doubles towards the tracker's own interval while requests fail or list no new address. It drops back to 60 seconds when a new address appears, or after a regular announce, which only happens once a full interval passes without a request.
+
+HTTP trackers can return IPv4 and IPv6 peers in compact or dictionary form. Entries that give a host name instead of an IP address are skipped.
 
 | Feature | BEP | Status |
 | --- | --- | --- |
@@ -391,14 +399,17 @@ Tessera tries trackers in tier order. If a tracker fails or takes more than 15 s
 | Single-file and multi-file torrents | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
 | HTTP and HTTPS tracker announces with periodic re-announces | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
 | IPv4 UDP tracker announces with path and query support | [15](https://www.bittorrent.org/beps/bep_0015.html), [41](https://www.bittorrent.org/beps/bep_0041.html) | ✅ Supported |
+| IPv6 peers from HTTP and HTTPS trackers | [7](https://www.bittorrent.org/beps/bep_0007.html) | ✅ Supported |
+| IPv6 UDP tracker announces | [15](https://www.bittorrent.org/beps/bep_0015.html) | ❌ Missing |
 | Multi-tracker `announce-list` | [12](https://www.bittorrent.org/beps/bep_0012.html) | ✅ Supported |
-| Compact peer lists | [23](https://www.bittorrent.org/beps/bep_0023.html) | ✅ Supported |
+| Compact and dictionary peer lists | [3](https://www.bittorrent.org/beps/bep_0003.html), [23](https://www.bittorrent.org/beps/bep_0023.html) | ✅ Supported |
 | Peer handshake and download-side messages (choke, unchoke, interested, have, bitfield, request, piece, cancel) | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
-| Keep-alives | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
+| Keep-alives and inactivity timeout | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
+| Redialling lost peers with backoff | — | ✅ Supported |
 | Request pipelining | — | ✅ Supported |
 | Rarest-first piece selection (random first pieces) | — | ✅ Supported |
 | End-game mode | — | ✅ Supported |
-| SHA-1 piece verification with retry on mismatch | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
+| SHA-1 piece verification with retry on mismatch and bans for repeat offenders | [3](https://www.bittorrent.org/beps/bep_0003.html) | ✅ Supported |
 | Sparse preallocation of files | — | ✅ Supported |
 | Resume from saved progress | — | ✅ Supported |
 | Incoming connections (nothing listens on the announced port) | [3](https://www.bittorrent.org/beps/bep_0003.html) | ❌ Missing |
@@ -406,7 +417,6 @@ Tessera tries trackers in tier order. If a tracker fails or takes more than 15 s
 | DHT | [5](https://www.bittorrent.org/beps/bep_0005.html) | ❌ Missing |
 | Peer exchange (PEX) | [11](https://www.bittorrent.org/beps/bep_0011.html) | ❌ Missing |
 | BitTorrent v1 magnet links and metadata exchange | [9](https://www.bittorrent.org/beps/bep_0009.html), [10](https://www.bittorrent.org/beps/bep_0010.html) | ✅ Supported with trackers or verified cached metainfo |
-| IPv6 peers (filtered out) | [7](https://www.bittorrent.org/beps/bep_0007.html) | ❌ Missing |
 | Fast extension | [6](https://www.bittorrent.org/beps/bep_0006.html) | ❌ Missing |
 | Protocol encryption (MSE/PE) | — | ❌ Missing |
 | Padding files | [47](https://www.bittorrent.org/beps/bep_0047.html) | ❌ Missing |

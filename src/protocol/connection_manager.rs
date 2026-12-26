@@ -21,14 +21,15 @@ use super::{
     connection::{Connection, ConnectionHandle, ConnectionMessage, QueuedPiece},
     constants::{
         END_GAME_BYTE_BUDGET, END_GAME_MAX_OWNERS, END_GAME_MIN_OWNERS, END_GAME_PIECE_THRESHOLD,
-        MIN_ANNOUNCE_GAP, PEER_FLOOR, REQUEST_WINDOW_BYTES, ROSTER_CAP, TARGET_LIVE_PEERS,
+        MAX_BAD_PIECES, MIN_ANNOUNCE_GAP, PEER_FLOOR, REQUEST_WINDOW_BYTES, ROSTER_CAP,
+        TARGET_LIVE_PEERS,
     },
     download_task::Outcome,
-    peer_roster::{Lifecycle, Roster},
+    peer_roster::Roster,
     piece_layout::PieceLayout,
     state::{Live, STATE_WRITE_INTERVAL, StateRecorder, Status},
     storage::Storage,
-    tracker::{Peer, PeerInfo},
+    tracker::{Peer, PeerInfo, Transfer},
     tracker_tiers::TrackerTiers,
     utils::{hex, sha1},
 };
@@ -64,8 +65,8 @@ impl Dialer {
             )
             .await
             {
-                Ok(mut conn) => {
-                    let connected = ManagerMessage::Connected(address, conn.create_handle());
+                Ok((mut conn, handle)) => {
+                    let connected = ManagerMessage::Connected(address, handle);
 
                     if tx.send(connected).await.is_ok() {
                         conn.serve().await;
@@ -83,6 +84,25 @@ impl Dialer {
 
 fn end_game_owner_cap(piece_size: usize) -> usize {
     (END_GAME_BYTE_BUDGET / piece_size.max(1)).clamp(END_GAME_MIN_OWNERS, END_GAME_MAX_OWNERS)
+}
+
+fn widened_gap(gap: Duration, interval: Duration) -> Duration {
+    gap.saturating_mul(2).min(interval.max(MIN_ANNOUNCE_GAP))
+}
+
+#[derive(Clone, Copy)]
+enum AnnounceTrigger {
+    PeerShortage,
+    TrackerInterval,
+}
+
+impl AnnounceTrigger {
+    fn gap_after_nobody_new(self, gap: Duration, interval: Duration) -> Duration {
+        match self {
+            Self::PeerShortage => widened_gap(gap, interval),
+            Self::TrackerInterval => MIN_ANNOUNCE_GAP,
+        }
+    }
 }
 
 pub enum ManagerMessage {
@@ -108,8 +128,8 @@ struct FinishedTask {
 }
 
 enum Verdict {
-    Verified(Vec<u8>),
-    Mismatch([u8; 20]),
+    Verified(String, Vec<u8>),
+    Mismatch(String, [u8; 20]),
     Stored(u64),
     Unwritable(io::Error),
 }
@@ -119,6 +139,7 @@ pub(super) struct Swarm<'a> {
     pub peers: &'a [Peer],
     pub tracker_interval: u64,
     pub trackers: TrackerTiers,
+    pub transfer: Transfer,
 }
 
 pub struct ConnectionManager {
@@ -126,7 +147,7 @@ pub struct ConnectionManager {
     bitfield: Bitfield,
     state: StateRecorder,
     throughput: Throughput,
-    verified_bytes: u64,
+    transfer: watch::Sender<Transfer>,
     replenisher: tokio::task::JoinHandle<()>,
     shutdown: watch::Receiver<bool>,
 
@@ -166,19 +187,23 @@ impl ConnectionManager {
             peers,
             tracker_interval,
             trackers,
+            transfer,
         } = swarm;
         let (tx, rx) = mpsc::channel::<ManagerMessage>(100);
         let (announce_tx, announce_rx) = mpsc::channel::<()>(1);
 
-        peers
-            .iter()
-            .for_each(|peer| dialer.dial(peer.clone(), tx.clone()));
+        let mut roster = Roster::default();
+        roster.absorb(peers, ROSTER_CAP, time::Instant::now());
 
+        let transfer = watch::Sender::new(transfer);
+        let listed = peers.iter().copied().collect();
         let replenisher = tokio::spawn(Self::replenish(
-            async move || trackers.announce().await,
+            async move |current| trackers.announce(current).await,
+            transfer.subscribe(),
             Duration::from_secs(tracker_interval),
             announce_rx,
             tx.clone(),
+            listed,
         ));
 
         let piece_count = piece_hashes.len();
@@ -191,7 +216,7 @@ impl ConnectionManager {
             announce_tx,
             replenisher,
             throughput: Throughput::new(STATE_WRITE_INTERVAL, Instant::now()),
-            verified_bytes: 0,
+            transfer,
             piece_hashes,
             write_piece: Arc::new(move |index, piece: &[u8]| storage.write_piece(index, piece)),
             piece_tasks: JoinSet::new(),
@@ -201,7 +226,7 @@ impl ConnectionManager {
             bitfield: have,
             state,
             shutdown,
-            roster: Roster::from(peers),
+            roster,
             connections: HashMap::new(),
             piece_availability,
             requested_pieces: Bitfield::new(piece_count),
@@ -215,34 +240,46 @@ impl ConnectionManager {
     // new ones -- and never sooner than MIN_ANNOUNCE_GAP, so a burst of deaths
     // cannot become a burst of announces.
     async fn replenish(
-        announce: impl AsyncFn() -> Result<PeerInfo, String>,
+        announce: impl AsyncFn(Transfer) -> Result<PeerInfo, String>,
+        transfer: watch::Receiver<Transfer>,
         mut interval: Duration,
         mut wake: mpsc::Receiver<()>,
         tx: mpsc::Sender<ManagerMessage>,
+        mut listed: HashSet<Peer>,
     ) {
         let mut announced_at = time::Instant::now();
+        let mut gap = MIN_ANNOUNCE_GAP;
 
         loop {
-            tokio::select! {
-                _ = time::sleep(interval) => {}
-                woken = wake.recv() => {
-                    if woken.is_none() {
-                        return;
-                    }
-                }
-            }
+            let trigger = tokio::select! {
+                biased;
+                woken = wake.recv() => match woken {
+                    Some(()) => AnnounceTrigger::PeerShortage,
+                    None => return,
+                },
+                _ = time::sleep(interval) => AnnounceTrigger::TrackerInterval,
+            };
 
-            time::sleep_until(announced_at + MIN_ANNOUNCE_GAP).await;
+            time::sleep(gap.saturating_sub(announced_at.elapsed())).await;
             let started_at = time::Instant::now();
+            let current = *transfer.borrow();
 
-            let discovered = match announce().await {
+            let discovered = match announce(current).await {
                 Ok(info) => {
                     announced_at = time::Instant::now();
                     interval = Duration::from_secs(info.interval);
-                    info.ip_v4_peers()
+                    let current = info.peers.iter().copied().collect::<HashSet<_>>();
+                    gap = if current.is_subset(&listed) {
+                        trigger.gap_after_nobody_new(gap, interval)
+                    } else {
+                        MIN_ANNOUNCE_GAP
+                    };
+                    listed = current;
+                    info.peers
                 }
                 Err(reason) => {
                     announced_at = started_at;
+                    gap = trigger.gap_after_nobody_new(gap, interval);
                     tracing::info!("Re-announce failed: {reason}");
                     continue;
                 }
@@ -271,7 +308,39 @@ impl ConnectionManager {
         }
     }
 
+    fn rotate_unhelpful_peer(&mut self) -> bool {
+        let now = time::Instant::now();
+        let working = self
+            .connections
+            .values()
+            .filter(|conn| !conn.queue.is_empty())
+            .map(|conn| conn.address.as_str())
+            .collect::<HashSet<_>>();
+
+        self.roster.helpful(&working, now);
+
+        self.roster
+            .peer_to_rotate_out(TARGET_LIVE_PEERS, now)
+            .inspect(|address| {
+                tracing::info!("Rotating out unhelpful peer {address} for a waiting one");
+                self.release_peer(address);
+            })
+            .is_some()
+    }
+
+    fn dial_due_peers(&mut self) -> bool {
+        let due = self
+            .roster
+            .claim_due(TARGET_LIVE_PEERS, time::Instant::now());
+
+        due.iter()
+            .for_each(|&peer| self.dialer.dial(peer, self.tx.clone()));
+
+        !due.is_empty()
+    }
+
     pub async fn download(&mut self) -> Outcome {
+        self.dial_due_peers();
         self.publish_peers();
         let mut sample = tokio::time::interval(Duration::from_millis(500));
 
@@ -280,9 +349,13 @@ impl ConnectionManager {
                 biased;
                 _ = async { let _ = self.shutdown.wait_for(|&stop| stop).await; } => break Outcome::Stopped,
                 _ = sample.tick() => {
-                    if self.sample_transfer() {
+                    let received = self.sample_transfer();
+                    let rotated = self.rotate_unhelpful_peer();
+                    let dialled = self.dial_due_peers();
+                    if received || rotated || dialled {
                         self.publish_peers();
                     }
+                    self.request_peers_if_short();
                 }
                 _ = time::sleep_until(self.state.next_write().into()), if self.checkpoints.is_empty() => {
                     self.begin_checkpoint();
@@ -297,6 +370,9 @@ impl ConnectionManager {
                     let Some(message) = message else { break Outcome::Stopped };
                     if let Some(outcome) = self.handle_message(message) {
                         break outcome;
+                    }
+                    if self.dial_due_peers() {
+                        self.publish_peers();
                     }
                     self.request_peers_if_short();
                 }
@@ -313,8 +389,8 @@ impl ConnectionManager {
         outcome
     }
 
-    pub fn downloaded_bytes(&self) -> u64 {
-        self.verified_bytes
+    pub fn transfer(&self) -> Transfer {
+        *self.transfer.borrow()
     }
 
     fn sample_transfer(&mut self) -> bool {
@@ -362,7 +438,7 @@ impl ConnectionManager {
         self.pending_pieces.len() < MAX_PENDING_PIECES && pending_bytes < MAX_PENDING_BYTES
     }
 
-    fn begin_verification(&mut self, index: u32, piece: Vec<u8>) {
+    fn begin_verification(&mut self, sender: String, index: u32, piece: Vec<u8>) {
         if self.bitfield.check_piece(index) || !self.pending_pieces.insert(index) {
             return;
         }
@@ -371,9 +447,9 @@ impl ConnectionManager {
         self.piece_tasks.spawn_blocking(move || {
             let digest = sha1(&piece);
             let verdict = if digest == expected_hash {
-                Verdict::Verified(piece)
+                Verdict::Verified(sender, piece)
             } else {
-                Verdict::Mismatch(digest)
+                Verdict::Mismatch(sender, digest)
             };
 
             FinishedTask { index, verdict }
@@ -409,7 +485,8 @@ impl ConnectionManager {
         };
 
         match verdict {
-            Verdict::Verified(piece) => {
+            Verdict::Verified(sender, piece) => {
+                self.roster.delivered(&sender, time::Instant::now());
                 self.finalize_piece(index);
                 self.begin_write(index, piece);
 
@@ -417,7 +494,8 @@ impl ConnectionManager {
             }
             Verdict::Stored(length) => {
                 self.pending_pieces.remove(&index);
-                self.verified_bytes += length;
+                self.transfer
+                    .send_modify(|transfer| *transfer = transfer.after_storing(length));
                 self.bitfield.set_downloaded(index as usize);
                 self.requested_pieces.remove(index);
                 self.piece_availability.increment_download_count();
@@ -425,7 +503,7 @@ impl ConnectionManager {
 
                 self.bitfield.is_completed().then_some(Outcome::Completed)
             }
-            Verdict::Mismatch(digest) => {
+            Verdict::Mismatch(sender, digest) => {
                 self.pending_pieces.remove(&index);
                 tracing::info!(
                     "Piece Hash Validation Failed -> {}: {} != {}, discarding and re-requesting",
@@ -436,6 +514,7 @@ impl ConnectionManager {
 
                 let _ = self.progress_tx.send(ProgressEvent::HashMismatch { index });
 
+                self.penalise(&sender);
                 self.release_if_unowned(index);
 
                 None
@@ -469,33 +548,27 @@ impl ConnectionManager {
     fn handle_message(&mut self, message: ManagerMessage) -> Option<Outcome> {
         match message {
             ManagerMessage::PeersDiscovered(peers) => {
-                let shortfall = TARGET_LIVE_PEERS.saturating_sub(self.live_peers());
-                let fresh = self.roster.absorb(&peers, shortfall);
-
-                self.roster.prune(ROSTER_CAP);
+                let count = self.roster.absorb(&peers, ROSTER_CAP, time::Instant::now());
 
                 let _ = self
                     .progress_tx
-                    .send(ProgressEvent::PeersDiscovered { count: fresh.len() });
-
-                fresh
-                    .into_iter()
-                    .for_each(|peer| self.dialer.dial(peer, self.tx.clone()));
+                    .send(ProgressEvent::PeersDiscovered { count });
 
                 self.publish_peers();
 
                 None
             }
             ManagerMessage::Handshaking(peer_ip) => {
-                self.roster.mark(&peer_ip, Lifecycle::Handshaking);
+                self.roster.handshaking(&peer_ip);
                 self.publish_peers();
 
                 None
             }
             ManagerMessage::Connected(peer_ip, handle) => {
-                self.roster.mark(&peer_ip, Lifecycle::Live);
-                self.connections.insert(peer_ip, handle);
-                self.publish_peers();
+                if self.roster.connected(&peer_ip, time::Instant::now()) {
+                    self.connections.insert(peer_ip, handle);
+                    self.publish_peers();
+                }
 
                 None
             }
@@ -551,7 +624,7 @@ impl ConnectionManager {
                 conn.unqueue(index);
 
                 self.disown(index, &from);
-                self.begin_verification(index, piece);
+                self.begin_verification(from, index, piece);
                 self.fill_request_slots();
                 self.publish_peers();
 
@@ -629,8 +702,18 @@ impl ConnectionManager {
     // counts back, availability only ever climbs and rarest-first decays into
     // "whichever piece was announced least early".
     fn release_peer(&mut self, address: &str) {
-        self.roster.mark(address, Lifecycle::Failed);
+        self.roster.fail(address, time::Instant::now());
+        self.release_connection(address);
+    }
 
+    fn penalise(&mut self, address: &str) {
+        if self.roster.penalise(address) {
+            tracing::info!("Banning peer {address}: {MAX_BAD_PIECES} pieces failed verification");
+            self.release_connection(address);
+        }
+    }
+
+    fn release_connection(&mut self, address: &str) {
         self.sample_transfer();
         let Some(conn) = self.connections.remove(address) else {
             return;
@@ -771,32 +854,234 @@ impl ConnectionManager {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU16, AtomicUsize};
+
     use super::*;
     use crate::protocol::{
-        constants::{INSTRUCTION_CAPACITY, MAX_QUEUED_PIECES},
+        constants::{
+            INSTRUCTION_CAPACITY, MAX_QUEUED_PIECES, REDIAL_BASE_DELAY, UNHELPFUL_PEER_PATIENCE,
+        },
         state::{self, StatePaths, TorrentState},
         torrent_file::{Info, Layout},
         tracker::TrackerRequest,
     };
+    use crate::tui::PeerPhase;
     use std::{fs, path::Path};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpSocket, TcpStream},
+    };
+
+    fn listed_peer(port: u16) -> Peer {
+        Peer::from(std::net::SocketAddr::from(([192, 0, 2, 1], port)))
+    }
+
+    struct AnnounceLoop {
+        wake: mpsc::Sender<()>,
+        calls: mpsc::UnboundedReceiver<time::Instant>,
+        previous: time::Instant,
+        _tasks: JoinSet<()>,
+    }
+
+    impl AnnounceLoop {
+        fn start(
+            interval: u64,
+            response_time: Duration,
+            listed: &[Peer],
+            reply: impl Fn(usize) -> Result<Vec<Peer>, String> + Send + Sync + 'static,
+        ) -> Self {
+            let (wake, wake_rx) = mpsc::channel(1);
+            let (tx, mut discoveries) = mpsc::channel(1);
+            let (transfer_tx, transfer) = watch::channel(Transfer::starting(1));
+            let (called, calls) = mpsc::unbounded_channel();
+            let answered = AtomicUsize::new(0);
+            let announce = async move |_| {
+                let _ = called.send(time::Instant::now());
+                time::sleep(response_time).await;
+                reply(answered.fetch_add(1, Ordering::Relaxed))
+                    .map(|peers| PeerInfo { interval, peers })
+            };
+            let mut tasks = JoinSet::new();
+            tasks.spawn(ConnectionManager::replenish(
+                announce,
+                transfer,
+                Duration::from_secs(interval),
+                wake_rx,
+                tx,
+                listed.iter().copied().collect(),
+            ));
+            tasks.spawn(async move {
+                while discoveries.recv().await.is_some() {}
+                drop(transfer_tx);
+            });
+
+            Self {
+                wake,
+                calls,
+                previous: time::Instant::now(),
+                _tasks: tasks,
+            }
+        }
+
+        async fn next_gap(&mut self) -> u64 {
+            let at = self.calls.recv().await.unwrap();
+            let gap = (at - self.previous).as_secs();
+            self.previous = at;
+            gap
+        }
+
+        async fn early_gap(&mut self) -> u64 {
+            self.wake.send(()).await.unwrap();
+            self.next_gap().await
+        }
+    }
+
+    async fn announce_gaps(
+        interval: u64,
+        count: usize,
+        listed: &[Peer],
+        reply: impl Fn(usize) -> Result<Vec<Peer>, String> + Send + Sync + 'static,
+    ) -> Vec<u64> {
+        let mut announces = AnnounceLoop::start(interval, Duration::ZERO, listed, reply);
+        let mut gaps = Vec::new();
+
+        while gaps.len() < count {
+            gaps.push(announces.early_gap().await);
+        }
+
+        gaps
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn regular_announces_that_list_nobody_new_do_not_delay_a_later_early_one() {
+        let mut announces = AnnounceLoop::start(1800, Duration::ZERO, &[], |_| Ok(Vec::new()));
+
+        for _ in 0..5 {
+            assert_eq!(announces.next_gap().await, 1800);
+        }
+
+        assert_eq!(announces.early_gap().await, 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_regular_announces_do_not_delay_a_later_early_one() {
+        let mut announces =
+            AnnounceLoop::start(1800, Duration::ZERO, &[], |_| Err("unreachable".into()));
+
+        for _ in 0..5 {
+            assert_eq!(announces.next_gap().await, 1800);
+        }
+
+        assert_eq!(announces.early_gap().await, 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_regular_announce_forgets_the_gap_that_earlier_early_ones_widened() {
+        let mut announces = AnnounceLoop::start(1800, Duration::ZERO, &[], |_| Ok(Vec::new()));
+
+        assert_eq!(announces.early_gap().await, 60);
+        assert_eq!(announces.early_gap().await, 120);
+        assert_eq!(announces.early_gap().await, 240);
+        assert_eq!(announces.next_gap().await, 1800);
+        assert_eq!(announces.early_gap().await, 60);
+        assert_eq!(announces.early_gap().await, 120);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_during_a_regular_announce_waits_the_shortest_gap_after_it() {
+        let response_time = Duration::from_secs(45);
+        let mut announces = AnnounceLoop::start(1800, response_time, &[], |_| Ok(Vec::new()));
+
+        assert_eq!(announces.next_gap().await, 1800);
+        time::sleep(response_time / 2).await;
+
+        assert_eq!(announces.early_gap().await, 45 + 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waiting_when_a_regular_announce_falls_due_counts_as_early() {
+        for _ in 0..16 {
+            let mut announces = AnnounceLoop::start(1800, Duration::ZERO, &[], |_| Ok(Vec::new()));
+
+            time::sleep(Duration::from_secs(1800)).await;
+            announces.wake.try_send(()).unwrap();
+
+            assert_eq!(announces.next_gap().await, 1800);
+            assert_eq!(announces.early_gap().await, 120);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn announces_that_list_nobody_new_space_out_up_to_the_tracker_interval() {
+        let known = [listed_peer(1), listed_peer(2)];
+
+        let gaps = announce_gaps(1800, 7, &known, move |_| Ok(known.to_vec())).await;
+
+        assert_eq!(gaps, [60, 120, 240, 480, 960, 1800, 1800]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_absent_from_the_previous_announce_restores_the_shortest_gap() {
+        let gaps = announce_gaps(1800, 6, &[listed_peer(1)], |call| {
+            Ok(match call {
+                2 | 3 => vec![listed_peer(1), listed_peer(2)],
+                _ => vec![listed_peer(1)],
+            })
+        })
+        .await;
+
+        assert_eq!(gaps, [60, 120, 240, 60, 120, 240]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_announces_space_out_too() {
+        let gaps = announce_gaps(200, 5, &[], |_| Err("unreachable".into())).await;
+
+        assert_eq!(gaps, [60, 120, 200, 200, 200]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tracker_interval_below_the_shortest_gap_does_not_shorten_it() {
+        let gaps = announce_gaps(10, 4, &[], |_| Ok(Vec::new())).await;
+
+        assert_eq!(gaps, [60; 4]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hostile_tracker_interval_only_lets_the_gap_double() {
+        let gaps = announce_gaps(u64::MAX, 12, &[], |_| Ok(Vec::new())).await;
+
+        assert_eq!(
+            gaps,
+            (0..12).map(|doubling| 60 << doubling).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            widened_gap(Duration::MAX, Duration::from_secs(u64::MAX)),
+            Duration::from_secs(u64::MAX)
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn slow_failover_does_not_shorten_the_next_announce_gap() {
         let (wake_tx, wake_rx) = mpsc::channel(1);
         let (tx, mut discoveries) = mpsc::channel(1);
+        let (_transfer_tx, transfer) = watch::channel(Transfer::starting(1));
         let failover_time = Duration::from_secs(75);
-        let announce = async move || {
+        let next_port = AtomicU16::new(1);
+        let announce = async move |_| {
             time::sleep(failover_time).await;
             Ok(PeerInfo {
                 interval: 1800,
-                peers: Vec::new(),
+                peers: vec![listed_peer(next_port.fetch_add(1, Ordering::Relaxed))],
             })
         };
         let replenisher = tokio::spawn(ConnectionManager::replenish(
             announce,
+            transfer,
             Duration::from_secs(1800),
             wake_rx,
             tx,
+            HashSet::new(),
         ));
 
         discoveries.recv().await.unwrap();
@@ -807,6 +1092,82 @@ mod tests {
         assert_eq!(succeeded_at.elapsed(), MIN_ANNOUNCE_GAP + failover_time);
         drop(wake_tx);
         replenisher.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn figures_that_change_during_the_announce_gap_are_the_ones_announced() {
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        let (tx, mut discoveries) = mpsc::channel(1);
+        let (transfer_tx, transfer) = watch::channel(Transfer::starting(8));
+        let (seen, mut announced) = mpsc::unbounded_channel();
+        let announce = async move |current| {
+            let _ = seen.send(current);
+            Ok(PeerInfo {
+                interval: 1800,
+                peers: Vec::new(),
+            })
+        };
+        let replenisher = tokio::spawn(ConnectionManager::replenish(
+            announce,
+            transfer,
+            Duration::from_secs(1800),
+            wake_rx,
+            tx,
+            HashSet::new(),
+        ));
+
+        discoveries.recv().await.unwrap();
+        wake_tx.send(()).await.unwrap();
+        time::sleep(MIN_ANNOUNCE_GAP / 2).await;
+        transfer_tx.send_modify(|current| *current = current.after_storing(5));
+        discoveries.recv().await.unwrap();
+
+        assert_eq!(announced.recv().await, Some(Transfer::starting(8)));
+        assert_eq!(
+            announced.recv().await,
+            Some(Transfer {
+                uploaded: 0,
+                downloaded: 5,
+                left: 3,
+            })
+        );
+        drop(wake_tx);
+        replenisher.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_pieces_that_reach_storage_count_as_transferred() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 3, shutdown);
+        manager.piece_hashes = vec![sha1(b"abcd"), sha1(b"efgh"), sha1(b"ij")];
+        manager.transfer.send_replace(Transfer::starting(10));
+        manager.write_piece = Arc::new(|_, _| Ok(()));
+        let after = |downloaded, left| Transfer {
+            uploaded: 0,
+            downloaded,
+            left,
+        };
+
+        manager.begin_verification("peer".into(), 0, b"bad!".to_vec());
+        settle_next(&mut manager).await;
+        assert_eq!(manager.transfer(), after(0, 10));
+
+        manager.begin_verification("peer".into(), 2, b"ij".to_vec());
+        manager.begin_verification("peer".into(), 2, b"ij".to_vec());
+        settle_next(&mut manager).await;
+        assert_eq!(manager.transfer(), after(0, 10));
+        settle_next(&mut manager).await;
+        assert_eq!(manager.transfer(), after(2, 8));
+
+        manager.begin_verification("peer".into(), 2, b"ij".to_vec());
+        assert!(manager.piece_tasks.is_empty());
+        assert_eq!(manager.transfer(), after(2, 8));
+
+        manager.begin_verification("peer".into(), 0, b"abcd".to_vec());
+        settle_next(&mut manager).await;
+        settle_next(&mut manager).await;
+        assert_eq!(manager.transfer(), after(6, 4));
     }
 
     fn manager_with_blocked_checkpoint(
@@ -820,6 +1181,33 @@ mod tests {
     fn manager_of(
         dir: &Path,
         piece_count: usize,
+        shutdown: watch::Receiver<bool>,
+    ) -> (ConnectionManager, mpsc::UnboundedReceiver<ProgressEvent>) {
+        manager_announcing_to(dir, piece_count, "http://127.0.0.1:1", shutdown)
+    }
+
+    fn manager_announcing_to(
+        dir: &Path,
+        piece_count: usize,
+        tracker: &str,
+        shutdown: watch::Receiver<bool>,
+    ) -> (ConnectionManager, mpsc::UnboundedReceiver<ProgressEvent>) {
+        manager_of_swarm(
+            dir,
+            piece_count,
+            &[],
+            tracker,
+            STATE_WRITE_INTERVAL,
+            shutdown,
+        )
+    }
+
+    fn manager_of_swarm(
+        dir: &Path,
+        piece_count: usize,
+        peers: &[Peer],
+        tracker: &str,
+        state_interval: Duration,
         shutdown: watch::Receiver<bool>,
     ) -> (ConnectionManager, mpsc::UnboundedReceiver<ProgressEvent>) {
         let info = Info {
@@ -851,7 +1239,7 @@ mod tests {
                 error: None,
             },
             paths,
-            STATE_WRITE_INTERVAL,
+            state_interval,
         );
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
         let manager = ConnectionManager::new(
@@ -859,14 +1247,15 @@ mod tests {
                 dialer: Dialer::new(
                     PieceLayout::new(1, piece_count as u64),
                     [0; 20],
-                    "peer".into(),
+                    "-TS0001-000000000000".into(),
                 ),
-                peers: &[],
+                peers,
                 tracker_interval: 3_600,
                 trackers: TrackerTiers::new(
-                    TrackerRequest::from([0; 20], "peer".into(), 6881, 1),
-                    vec![vec!["http://127.0.0.1:1".into()]],
+                    TrackerRequest::from([0; 20], "peer".into(), 6881),
+                    vec![vec![tracker.into()]],
                 ),
+                transfer: Transfer::starting(piece_count as u64),
             },
             vec![sha1(b"x"); piece_count],
             storage,
@@ -876,6 +1265,52 @@ mod tests {
             shutdown,
         );
         (manager, progress_rx)
+    }
+
+    async fn recording_tracker() -> (String, mpsc::UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/announce", listener.local_addr().unwrap());
+        let (seen, requests) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let body = "d8:intervali1800e5:peers0:e";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0; 4096];
+                let length = stream.read(&mut buffer).await.unwrap();
+                let _ = seen.send(String::from_utf8_lossy(&buffer[..length]).into_owned());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (url, requests)
+    }
+
+    #[tokio::test]
+    async fn the_replenisher_announces_the_pieces_stored_since_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (tracker, mut requests) = recording_tracker().await;
+        let (mut manager, _events) = manager_announcing_to(dir.path(), 2, &tracker, shutdown);
+        manager.request_peers_if_short();
+        tokio::task::yield_now().await;
+
+        manager.begin_verification("peer".into(), 0, b"x".to_vec());
+        settle_next(&mut manager).await;
+        settle_next(&mut manager).await;
+        time::pause();
+        time::advance(MIN_ANNOUNCE_GAP + Duration::from_millis(1)).await;
+        time::resume();
+
+        let request = time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            request.contains("uploaded=0&downloaded=1&left=1&"),
+            "{request}"
+        );
     }
 
     fn assert_checkpoint_failure(
@@ -954,7 +1389,7 @@ mod tests {
         connection.pending_bytes.store(16384, Ordering::Relaxed);
 
         manager.handle_message(ManagerMessage::Disconnected("test-peer".into()));
-        assert_eq!(manager.downloaded_bytes(), 0);
+        assert_eq!(manager.transfer(), Transfer::starting(1));
         assert_eq!(manager.bitfield.count(), 0);
         assert_eq!(manager.throughput.total_bytes(), 16384);
         assert!(matches!(
@@ -1789,6 +2224,452 @@ mod tests {
         assert_eq!((saved.status, saved.have.as_str()), (Status::Stopped, "80"));
     }
 
+    const UNHURRIED_CHECKPOINTS: Duration = Duration::from_secs(86_400);
+    const NO_TRACKER: &str = "http://127.0.0.1:1";
+
+    async fn greet(listener: &TcpListener) -> TcpStream {
+        let (mut stream, _) = time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("no connection arrived")
+            .unwrap();
+        let mut handshake = [0; 68];
+        stream.read_exact(&mut handshake).await.unwrap();
+        stream.write_all(&handshake).await.unwrap();
+        stream
+    }
+
+    async fn skip(duration: Duration) {
+        time::pause();
+        time::advance(duration).await;
+        time::resume();
+    }
+
+    async fn peers_in_phase(events: &mut mpsc::UnboundedReceiver<ProgressEvent>, phase: PeerPhase) {
+        time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if matches!(&event, ProgressEvent::Peers(rows) if rows.iter().any(|row| row.phase == phase))
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the phase was never reported");
+    }
+
+    fn discovered_counts(events: &mut mpsc::UnboundedReceiver<ProgressEvent>) -> Vec<usize> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                ProgressEvent::PeersDiscovered { count } => Some(count),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_only_peer_of_a_swarm_is_dialled_again_after_dropping() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = Peer::from(listener.local_addr().unwrap());
+        let (manager, mut events) = manager_of_swarm(
+            dir.path(),
+            8,
+            &[peer],
+            NO_TRACKER,
+            UNHURRIED_CHECKPOINTS,
+            shutdown,
+        );
+        let messages = manager.tx.clone();
+        let download = run(manager);
+
+        drop(greet(&listener).await);
+        peers_in_phase(&mut events, PeerPhase::Failed).await;
+        skip(REDIAL_BASE_DELAY).await;
+        let _second = greet(&listener).await;
+
+        messages
+            .send(ManagerMessage::PeersDiscovered(vec![peer]))
+            .await
+            .unwrap();
+        settled().await;
+        assert_eq!(discovered_counts(&mut events), [0]);
+        shutdown_tx.send(true).unwrap();
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+    }
+
+    #[tokio::test]
+    async fn a_refused_peer_is_reached_once_it_starts_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = Peer::from(socket.local_addr().unwrap());
+        let (manager, mut events) = manager_of_swarm(
+            dir.path(),
+            8,
+            &[peer],
+            NO_TRACKER,
+            UNHURRIED_CHECKPOINTS,
+            shutdown,
+        );
+        let download = run(manager);
+
+        peers_in_phase(&mut events, PeerPhase::Failed).await;
+        let listener = socket.listen(8).unwrap();
+        skip(REDIAL_BASE_DELAY).await;
+        let _connection = greet(&listener).await;
+
+        peers_in_phase(&mut events, PeerPhase::Choked).await;
+        shutdown_tx.send(true).unwrap();
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+    }
+
+    #[tokio::test]
+    async fn startup_peers_are_dialled_no_more_than_the_target_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let peers = (1..=80)
+            .map(|host| Peer::from(std::net::SocketAddr::from(([192, 0, 2, host], 6881))))
+            .collect::<Vec<_>>();
+        let (manager, mut events) = manager_of_swarm(
+            dir.path(),
+            8,
+            &peers,
+            NO_TRACKER,
+            UNHURRIED_CHECKPOINTS,
+            shutdown,
+        );
+        let download = run(manager);
+
+        let rows = time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(ProgressEvent::Peers(rows)) = events.recv().await {
+                    return rows;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(rows.len(), TARGET_LIVE_PEERS);
+        shutdown_tx.send(true).unwrap();
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+    }
+
+    #[tokio::test]
+    async fn an_empty_swarm_asks_the_tracker_without_waiting_for_a_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (tracker, mut requests) = recording_tracker().await;
+        let (manager, _events) = manager_of_swarm(
+            dir.path(),
+            8,
+            &[],
+            &tracker,
+            UNHURRIED_CHECKPOINTS,
+            shutdown,
+        );
+        let download = run(manager);
+        settled().await;
+
+        skip(MIN_ANNOUNCE_GAP + Duration::from_millis(1)).await;
+
+        time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .expect("the tracker was never asked")
+            .unwrap();
+        shutdown_tx.send(true).unwrap();
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_verified_piece_clears_its_senders_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let peer = Peer::from(std::net::SocketAddr::from(([192, 0, 2, 1], 6881)));
+        let (mut manager, _events) = manager_of_swarm(
+            dir.path(),
+            8,
+            &[peer],
+            NO_TRACKER,
+            UNHURRIED_CHECKPOINTS,
+            shutdown,
+        );
+        let start = time::Instant::now();
+        manager.roster.claim_due(TARGET_LIVE_PEERS, start);
+        manager.roster.fail(&peer.address(), start);
+        manager
+            .roster
+            .claim_due(TARGET_LIVE_PEERS, start + REDIAL_BASE_DELAY);
+        manager
+            .roster
+            .connected(&peer.address(), start + REDIAL_BASE_DELAY);
+
+        manager.begin_verification(peer.address(), 0, b"x".to_vec());
+        settle_next(&mut manager).await;
+        manager.roster.fail(&peer.address(), start);
+
+        assert_eq!(
+            manager
+                .roster
+                .claim_due(TARGET_LIVE_PEERS, start + REDIAL_BASE_DELAY),
+            [peer]
+        );
+    }
+
+    const BANNED: &str = "192.0.2.1:6881";
+    const HONEST: &str = "192.0.2.2:6881";
+
+    async fn verify(manager: &mut ConnectionManager, from: &str, index: u32, piece: &[u8]) {
+        manager.begin_verification(from.into(), index, piece.to_vec());
+        settle_next(manager).await;
+    }
+
+    async fn send_bad_pieces(manager: &mut ConnectionManager, from: &str, count: u32) {
+        for index in 0..count {
+            verify(manager, from, index, b"bad").await;
+        }
+    }
+
+    fn is_closed(requests: &mut mpsc::Receiver<ConnectionMessage>) -> bool {
+        while requests.try_recv().is_ok() {}
+        matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        )
+    }
+
+    fn dial(manager: &mut ConnectionManager, address: &str) {
+        let peer = Peer::from(address.parse::<std::net::SocketAddr>().unwrap());
+        let now = time::Instant::now();
+        manager.roster.absorb(&[peer], ROSTER_CAP, now);
+        manager.roster.claim_due(TARGET_LIVE_PEERS, now);
+    }
+
+    fn banning_manager(dir: &Path) -> (ConnectionManager, mpsc::UnboundedReceiver<ProgressEvent>) {
+        let (_, shutdown) = watch::channel(false);
+        manager_of(dir, 8, shutdown)
+    }
+
+    #[tokio::test]
+    async fn the_third_bad_piece_bans_the_sender_and_drops_its_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let mut requests = add_peer(&mut manager, BANNED, &every_piece(8));
+
+        send_bad_pieces(&mut manager, BANNED, 2).await;
+        assert!(manager.connections.contains_key(BANNED));
+        verify(&mut manager, BANNED, 2, b"bad").await;
+
+        assert!(!manager.connections.contains_key(BANNED));
+        assert!(is_closed(&mut requests));
+        assert!(manager.piece_owners.is_empty());
+        assert_eq!(manager.requested_pieces.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn offences_survive_a_disconnect_and_a_redial() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let _first = add_peer(&mut manager, BANNED, &every_piece(8));
+        send_bad_pieces(&mut manager, BANNED, 2).await;
+        manager.handle_message(ManagerMessage::Disconnected(BANNED.into()));
+        let mut second = add_peer(&mut manager, BANNED, &every_piece(8));
+
+        verify(&mut manager, BANNED, 2, b"bad").await;
+
+        assert!(!manager.connections.contains_key(BANNED));
+        assert!(is_closed(&mut second));
+    }
+
+    #[tokio::test]
+    async fn a_verdict_arriving_after_the_sender_left_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, BANNED);
+        send_bad_pieces(&mut manager, BANNED, 3).await;
+        let (handle_tx, mut requests) = mpsc::channel(1);
+
+        manager.handle_message(ManagerMessage::Connected(
+            BANNED.into(),
+            ConnectionHandle {
+                address: BANNED.into(),
+                choked: true,
+                queue: Default::default(),
+                pending_bytes: Default::default(),
+                receiving: Default::default(),
+                available_pieces: Bitfield::new(8),
+                tx: handle_tx,
+            },
+        ));
+
+        assert!(!manager.connections.contains_key(BANNED));
+        assert!(is_closed(&mut requests));
+    }
+
+    #[tokio::test]
+    async fn a_banned_peers_pieces_move_to_another_holder_and_its_availability_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (mut manager, _events) = manager_of(dir.path(), 20, shutdown);
+        let first_eight = |from: &str| {
+            ManagerMessage::BitfieldReceived(from.into(), Bitfield::from(vec![0xFF, 0, 0], 20))
+        };
+        let _bad = add_peer(&mut manager, BANNED, &[]);
+        manager.handle_message(first_eight(BANNED));
+        let sorted_queue = |manager: &ConnectionManager, address: &str| {
+            let mut pieces = queued(manager, address);
+            pieces.sort();
+            pieces
+        };
+        assert_eq!(sorted_queue(&manager, BANNED), every_piece(8));
+        let _honest = add_peer(&mut manager, HONEST, &[]);
+        manager.handle_message(first_eight(HONEST));
+
+        send_bad_pieces(&mut manager, BANNED, 2).await;
+        assert!(queued(&manager, HONEST).is_empty());
+        verify(&mut manager, BANNED, 2, b"bad").await;
+
+        assert_eq!(sorted_queue(&manager, HONEST), every_piece(8));
+        let counts = [[1; 8].as_slice(), &[0; 12]].concat();
+        assert_eq!(manager.piece_availability, availability(&counts));
+    }
+
+    #[tokio::test]
+    async fn nothing_a_banned_peer_sends_afterwards_changes_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, mut events) = banning_manager(dir.path());
+        let _bad = add_peer(&mut manager, BANNED, &every_piece(8));
+        send_bad_pieces(&mut manager, BANNED, 3).await;
+        while events.try_recv().is_ok() {}
+
+        [
+            ManagerMessage::Handshaking(BANNED.into()),
+            ManagerMessage::ConnectionFailed(BANNED.into()),
+            ManagerMessage::Disconnected(BANNED.into()),
+            piece_from(BANNED, 3, b"bad"),
+            ManagerMessage::PieceAvailable(BANNED.into(), 0),
+            ManagerMessage::BitfieldReceived(BANNED.into(), Bitfield::from(vec![0xFF], 8)),
+            ManagerMessage::PeersDiscovered(vec![Peer::from(
+                BANNED.parse::<std::net::SocketAddr>().unwrap(),
+            )]),
+        ]
+        .into_iter()
+        .for_each(|message| {
+            manager.handle_message(message);
+        });
+
+        assert!(manager.connections.is_empty());
+        assert!(manager.piece_tasks.is_empty());
+        assert_eq!(manager.piece_availability, availability(&[0; 8]));
+        assert!(!manager.dial_due_peers());
+        assert_eq!(discovered_counts(&mut events), [0]);
+    }
+
+    #[tokio::test]
+    async fn one_peers_offences_do_not_affect_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let _bad = add_peer(&mut manager, BANNED, &every_piece(8));
+        let _honest = add_peer(&mut manager, HONEST, &every_piece(8));
+
+        send_bad_pieces(&mut manager, BANNED, 2).await;
+        send_bad_pieces(&mut manager, HONEST, 2).await;
+        assert_eq!(manager.connections.len(), 2);
+        verify(&mut manager, BANNED, 2, b"bad").await;
+
+        assert_eq!(manager.connections.keys().collect::<Vec<_>>(), [HONEST]);
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_dropped_before_verification_blames_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        let _bad = add_peer(&mut manager, BANNED, &every_piece(8));
+        let _honest = add_peer(&mut manager, HONEST, &every_piece(8));
+
+        for index in 0..3 {
+            manager.begin_verification(BANNED.into(), index, b"bad".to_vec());
+            manager.begin_verification(HONEST.into(), index, b"bad".to_vec());
+            settle_next(&mut manager).await;
+        }
+
+        assert_eq!(manager.connections.keys().collect::<Vec<_>>(), [HONEST]);
+    }
+
+    async fn seed(mut stream: TcpStream, piece: u8, unchoke: impl Future<Output = ()>) {
+        stream.write_all(&[0, 0, 0, 2, 5, 0xFF]).await.unwrap();
+        unchoke.await;
+        stream.write_all(&[0, 0, 0, 1, 1]).await.unwrap();
+
+        let mut prefix = [0; 4];
+        while stream.read_exact(&mut prefix).await.is_ok() {
+            let mut body = vec![0; u32::from_be_bytes(prefix) as usize];
+            if stream.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            if body.first() == Some(&6) {
+                let reply = [&[0, 0, 0, 10, 7][..], &body[1..9], &[piece]].concat();
+                if stream.write_all(&reply).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_only_sends_corrupt_data_is_banned_and_the_download_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let corrupt = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let honest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let corrupt_peer = Peer::from(corrupt.local_addr().unwrap());
+        let (manager, mut events) = manager_of_swarm(
+            dir.path(),
+            8,
+            &[corrupt_peer, Peer::from(honest.local_addr().unwrap())],
+            NO_TRACKER,
+            UNHURRIED_CHECKPOINTS,
+            shutdown,
+        );
+        let messages = manager.tx.clone();
+        let download = run(manager);
+        let corrupt_side = greet(&corrupt).await;
+        let honest_side = greet(&honest).await;
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let honest_seed = tokio::spawn(seed(honest_side, b'x', async {
+            released.await.unwrap();
+        }));
+
+        time::timeout(
+            Duration::from_secs(5),
+            seed(corrupt_side, b'y', std::future::ready(())),
+        )
+        .await
+        .expect("the corrupt peer was never disconnected");
+        messages
+            .send(ManagerMessage::PeersDiscovered(vec![corrupt_peer]))
+            .await
+            .unwrap();
+        skip(REDIAL_BASE_DELAY).await;
+        assert!(
+            time::timeout(Duration::from_millis(700), corrupt.accept())
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+
+        let outcome = time::timeout(Duration::from_secs(10), download)
+            .await
+            .expect("the download never finished")
+            .unwrap();
+        assert_eq!(outcome, Outcome::Completed);
+        assert_eq!(fs::read(dir.path().join("payload")).unwrap(), b"xxxxxxxx");
+        assert_eq!(discovered_counts(&mut events), [0]);
+        honest_seed.abort();
+    }
+
     fn with_piece_length(manager: &mut ConnectionManager, piece_length: u64) {
         let total_length = piece_length * manager.piece_hashes.len() as u64;
         manager.dialer = Dialer::new(
@@ -1907,5 +2788,109 @@ mod tests {
                 piece.to_vec(),
             ))
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_disconnect_during_a_redial_leaves_no_uncounted_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _events) = banning_manager(dir.path());
+        dial(&mut manager, HONEST);
+        let (handle_tx, mut requests) = mpsc::channel(1);
+
+        manager.handle_message(ManagerMessage::Disconnected(HONEST.into()));
+        manager.handle_message(ManagerMessage::Connected(
+            HONEST.into(),
+            ConnectionHandle {
+                address: HONEST.into(),
+                choked: true,
+                queue: Default::default(),
+                pending_bytes: Default::default(),
+                receiving: Default::default(),
+                available_pieces: Bitfield::new(8),
+                tx: handle_tx,
+            },
+        ));
+
+        assert!(manager.connections.is_empty());
+        assert!(is_closed(&mut requests));
+        assert_eq!(
+            manager
+                .roster
+                .claim_due(TARGET_LIVE_PEERS, time::Instant::now() + REDIAL_BASE_DELAY),
+            [Peer::from(HONEST.parse::<std::net::SocketAddr>().unwrap())]
+        );
+    }
+
+    async fn choke_and_keep_alive(listener: TcpListener) {
+        let mut stream = greet(&listener).await;
+        stream.write_all(&[0, 0, 0, 2, 5, 0xFF]).await.unwrap();
+        while stream.write_all(&[0; 4]).await.is_ok() {
+            time::sleep(Duration::from_secs(20)).await;
+        }
+    }
+
+    async fn live_rows(events: &mut mpsc::UnboundedReceiver<ProgressEvent>, wanted: usize) {
+        time::timeout(Duration::from_secs(20), async {
+            while let Some(event) = events.recv().await {
+                if let ProgressEvent::Peers(rows) = event
+                    && rows
+                        .iter()
+                        .filter(|row| row.phase == PeerPhase::Choked && row.available_pieces == 8)
+                        .count()
+                        == wanted
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the slots never filled");
+    }
+
+    #[tokio::test]
+    async fn peers_that_never_unchoke_make_way_for_one_that_is_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let mut listeners = Vec::new();
+        for _ in 0..=TARGET_LIVE_PEERS {
+            listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
+        let peers = listeners
+            .iter()
+            .map(|listener| Peer::from(listener.local_addr().unwrap()))
+            .collect::<Vec<_>>();
+        let extra = listeners.pop().unwrap();
+        let chokers = listeners
+            .into_iter()
+            .map(|listener| tokio::spawn(choke_and_keep_alive(listener)))
+            .collect::<Vec<_>>();
+        let (manager, mut events) = manager_of_swarm(
+            dir.path(),
+            8,
+            &peers,
+            NO_TRACKER,
+            UNHURRIED_CHECKPOINTS,
+            shutdown,
+        );
+        let download = run(manager);
+        live_rows(&mut events, TARGET_LIVE_PEERS).await;
+        let filled_at = time::Instant::now();
+        let reached = tokio::spawn(async move { extra.accept().await.unwrap() });
+
+        while !reached.is_finished() && filled_at.elapsed() < 3 * UNHELPFUL_PEER_PATIENCE {
+            skip(Duration::from_secs(10)).await;
+            time::sleep(Duration::from_millis(50)).await;
+        }
+        let waited = filled_at.elapsed();
+
+        assert!(reached.is_finished(), "the extra peer was never dialled");
+        assert!(
+            waited >= UNHELPFUL_PEER_PATIENCE - Duration::from_secs(10)
+                && waited < UNHELPFUL_PEER_PATIENCE + Duration::from_secs(30),
+            "{waited:?}"
+        );
+        chokers.iter().for_each(tokio::task::JoinHandle::abort);
+        shutdown_tx.send(true).unwrap();
+        assert_eq!(download.await.unwrap(), Outcome::Stopped);
     }
 }

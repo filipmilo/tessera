@@ -64,9 +64,9 @@ fn announce_payload(request: &TrackerRequest, url: &Url) -> Vec<u8> {
     let mut payload = [
         request.info_hash.as_slice(),
         request.peer_id.as_bytes(),
-        &request.downloaded.to_be_bytes(),
-        &request.left.to_be_bytes(),
-        &request.uploaded.to_be_bytes(),
+        &request.transfer.downloaded.to_be_bytes(),
+        &request.transfer.left.to_be_bytes(),
+        &request.transfer.uploaded.to_be_bytes(),
         &event.to_be_bytes(),
         &0_u32.to_be_bytes(),
         &request.key.to_be_bytes(),

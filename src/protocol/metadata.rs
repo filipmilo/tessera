@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
@@ -26,7 +26,7 @@ use super::{
         read_extended, write_extended,
     },
     magnet::Magnet,
-    tracker::{Event, TrackerError, TrackerRequest, tracker_url},
+    tracker::{Event, Peer, TrackerError, TrackerRequest, Transfer, tracker_url},
     utils::sha1,
 };
 
@@ -89,13 +89,9 @@ where
 
     let info_hash = magnet.info_hash;
     let peer_id = format!("-RS0001-{}", nanoid!(12));
-    let request = TrackerRequest::from(
-        info_hash,
-        peer_id.clone(),
-        ANNOUNCE_PORT,
-        UNKNOWN_BYTES_LEFT,
-    )
-    .with_event(Event::Started);
+    let request = TrackerRequest::from(info_hash, peer_id.clone(), ANNOUNCE_PORT)
+        .with_transfer(Transfer::starting(UNKNOWN_BYTES_LEFT))
+        .with_event(Event::Started);
     let peer_id: [u8; 20] = peer_id.into_bytes().try_into().expect("20-byte peer ID");
 
     let mut trackers = JoinSet::new();
@@ -212,10 +208,7 @@ async fn announce(request: TrackerRequest, url: Url) -> Result<Vec<SocketAddr>, 
     Ok(response
         .peers
         .into_iter()
-        .filter_map(|peer| {
-            let ip = peer.ip.parse::<IpAddr>().ok()?.to_canonical();
-            (peer.port != 0).then(|| SocketAddr::new(ip, peer.port))
-        })
+        .map(Peer::socket_address)
         .filter(discovery::allowed_peer)
         .collect())
 }
@@ -560,6 +553,34 @@ mod tests {
         assert_eq!(result.unwrap().unwrap(), raw);
         assert!(started.elapsed() < RESOLUTION_TIMEOUT / 2);
         assert_eq!(dialled.into_inner()[..100], (1..=100).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn magnet_trackers_are_told_the_download_is_starting_with_one_byte_left() {
+        let magnet = Magnet {
+            info_hash: [0xab; 20],
+            display_name: None,
+            trackers: vec!["http://tracker.example/announce".into()],
+            has_tracker_parameters: true,
+            uri: String::new(),
+        };
+        let (seen, mut announced) = mpsc::unbounded_channel();
+
+        let result = discover_and_fetch(
+            &magnet,
+            |_, _| {},
+            |request, url| {
+                let _ = seen.send(request.announce_url(&url));
+                std::future::ready(Ok(Vec::new()))
+            },
+            |_| std::future::pending::<io::Result<DuplexStream>>(),
+        )
+        .await;
+
+        assert!(result.is_err());
+        let url = announced.recv().await.unwrap();
+        assert!(url.contains("&uploaded=0&downloaded=0&left=1&"), "{url}");
+        assert!(url.ends_with("&event=started"), "{url}");
     }
 
     #[tokio::test(start_paused = true)]
